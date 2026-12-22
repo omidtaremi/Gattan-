@@ -31,6 +31,8 @@ import {
   updateRoleAdminInPg,
   deleteRoleAdminInPg,
   getCollectionVersionsFromPg,
+  loadCollectionManifestFromPg,
+  loadCollectionPageFromPg,
   loadCollectionsFromPg,
   loadCollectionDeltasFromPg,
   exportFullDatabaseFromPg,
@@ -1000,6 +1002,56 @@ async function startServer() {
     }
   });
 
+  app.get('/api/db/manifest', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      void reconcileOnlineStoreCustomersInErp(req.branchId).catch((reconcileErr: any) => {
+        console.warn(
+          '[OnlineStore] Background customer reconcile warning:',
+          reconcileErr?.message || reconcileErr
+        );
+      });
+      const manifest = await loadCollectionManifestFromPg(req.branchId);
+      res.json({ ok: true, ...manifest });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست جداول پایگاه داده' });
+    }
+  });
+
+  app.get('/api/db/collection-page', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+      if (!key) {
+        res.status(400).json({ ok: false, error: 'پارامتر key الزامی است.' });
+        return;
+      }
+      const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+      const afterSortOrder =
+        req.query.afterSortOrder !== undefined && String(req.query.afterSortOrder).trim() !== ''
+          ? Number(req.query.afterSortOrder)
+          : undefined;
+      const afterRecordId =
+        typeof req.query.afterRecordId === 'string' && req.query.afterRecordId.trim() !== ''
+          ? req.query.afterRecordId.trim()
+          : undefined;
+      const afterChunkIndex =
+        req.query.afterChunkIndex !== undefined && String(req.query.afterChunkIndex).trim() !== ''
+          ? Number(req.query.afterChunkIndex)
+          : undefined;
+
+      const page = await loadCollectionPageFromPg(req.authUser!, key, req.branchId, {
+        limit: Number.isFinite(limit) ? limit : undefined,
+        afterSortOrder: Number.isFinite(afterSortOrder) ? afterSortOrder : undefined,
+        afterRecordId,
+        afterChunkIndex: Number.isFinite(afterChunkIndex) ? afterChunkIndex : undefined,
+      });
+      res.json({ ok: true, ...page });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت صفحه رکوردهای پایگاه داده' });
+    }
+  });
+
   app.get('/api/db/delta', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1020,7 +1072,10 @@ async function startServer() {
           return;
         }
       }
-      const delta = await loadCollectionDeltasFromPg(req.authUser!, clientVersions, req.branchId);
+      const deferLargeFullKeys = req.query.deferLarge === '1' || req.query.deferLarge === 'true';
+      const delta = await loadCollectionDeltasFromPg(req.authUser!, clientVersions, req.branchId, {
+        deferLargeFullKeys,
+      });
       res.json({ ok: true, ...delta });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تغییرات تفاضلی' });

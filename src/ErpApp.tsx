@@ -112,7 +112,7 @@ import {
   fetchCurrentUser,
   getCachedAuthUser,
   logoutFromPostgres,
-  loadSharedDatabaseFromPostgres,
+  loadDatabaseBatchedFromPostgres,
   fetchDatabaseDeltasFromPostgres,
   fetchPostgresVersions,
   syncDeltaToPostgres,
@@ -787,16 +787,34 @@ function ErpApplication({
         return false;
       }
 
+      const mergedFullCollections: Record<string, unknown> = {
+        ...deltaRes.fullCollections,
+      };
+      const mergedRemoteVersions: Record<string, number> = {
+        ...deltaRes.versions,
+      };
+      if (deltaRes.deferredFullKeys && deltaRes.deferredFullKeys.length > 0) {
+        const deferredRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+          keysToLoad: deltaRes.deferredFullKeys,
+          includeUsersAndRoles: false,
+        });
+        if (!deferredRes.ok || activeBranchIdRef.current !== targetBranchId) {
+          return false;
+        }
+        Object.assign(mergedFullCollections, deferredRes.collections);
+        Object.assign(mergedRemoteVersions, deferredRes.versions);
+      }
+
       const latestBase = latestDbRef.current || base;
       const { nextDb, changedKeys } = applyServerDeltasToDb(
         latestBase,
         deltaRes.recordDeltas,
-        deltaRes.fullCollections
+        mergedFullCollections
       );
 
       const mergedVersions = {
         ...collectionVersionsRef.current,
-        ...deltaRes.versions,
+        ...mergedRemoteVersions,
       };
       collectionVersionsRef.current = mergedVersions;
 
@@ -1059,45 +1077,98 @@ function ErpApplication({
           (!deltaRes.branchId || deltaRes.branchId === targetBranchId) &&
           Object.keys(deltaRes.versions || {}).length > 0
         ) {
-          options?.onStage?.('workspace', 'تطبیق نسخه‌ها و آماده‌سازی دوره مالی فعال...', 90);
-          const { nextDb, changedKeys } = applyServerDeltasToDb(
-            cachedLocal,
-            deltaRes.recordDeltas,
-            deltaRes.fullCollections
-          );
-          const merged =
-            changedKeys.length > 0
-              ? sanitizeChangedCollections(cachedLocal, nextDb)
-              : cachedLocal;
+          const combinedFullCollections: Record<string, unknown> = {
+            ...deltaRes.fullCollections,
+          };
+          const combinedVersions: Record<string, number> = {
+            ...cachedMeta.versions,
+            ...deltaRes.versions,
+          };
 
-          const nextVersions = { ...cachedMeta.versions, ...deltaRes.versions };
-          lastSyncedDbRef.current = merged;
-          latestDbRef.current = merged;
-          collectionVersionsRef.current = nextVersions;
-          setDb(merged);
-          await persistBranchDbAndMetaAtomically(targetBranchId, merged, nextVersions, true);
-          setShowLocalMigrationBanner(false);
-          setPgSyncState('synced');
-          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-
-          if (merged.periods && merged.periods.length > 0) {
-            selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
+          let deferredOk = true;
+          if (deltaRes.deferredFullKeys && deltaRes.deferredFullKeys.length > 0) {
+            options?.onStage?.(
+              'load_data',
+              `دریافت ${toPersianDigits(deltaRes.deferredFullKeys.length)} بخش به‌روزرسانی‌شده از PostgreSQL...`,
+              78
+            );
+            const deferredRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+              keysToLoad: deltaRes.deferredFullKeys,
+              includeUsersAndRoles: false,
+              onProgress: (done, total) => {
+                const pct = 78 + Math.round((done / Math.max(1, total)) * 11);
+                options?.onStage?.(
+                  'load_data',
+                  `دریافت بخش‌های تغییریافته (${toPersianDigits(done)} از ${toPersianDigits(total)})...`,
+                  pct
+                );
+              },
+            });
+            if (isStaleHydration()) {
+              return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+            }
+            if (deferredRes.status === 401) {
+              return {
+                ok: false,
+                status: 401,
+                error: deferredRes.error || 'نشست کاربری منقضی شده است. لطفاً مجدداً وارد شوید.',
+              };
+            }
+            if (deferredRes.ok) {
+              Object.assign(combinedFullCollections, deferredRes.collections);
+              Object.assign(combinedVersions, deferredRes.versions);
+            } else {
+              deferredOk = false;
+            }
           }
-          const statsDetail = formatDbSummary(merged);
-          options?.onStage?.('workspace', statsDetail, 96);
-          return { ok: true, mode: 'delta', statsDetail };
+
+          if (deferredOk) {
+            options?.onStage?.('workspace', 'تطبیق نسخه‌ها و آماده‌سازی دوره مالی فعال...', 90);
+            const { nextDb, changedKeys } = applyServerDeltasToDb(
+              cachedLocal,
+              deltaRes.recordDeltas,
+              combinedFullCollections
+            );
+            const merged =
+              changedKeys.length > 0
+                ? sanitizeChangedCollections(cachedLocal, nextDb)
+                : cachedLocal;
+
+            lastSyncedDbRef.current = merged;
+            latestDbRef.current = merged;
+            collectionVersionsRef.current = combinedVersions;
+            setDb(merged);
+            await persistBranchDbAndMetaAtomically(targetBranchId, merged, combinedVersions, true);
+            setShowLocalMigrationBanner(false);
+            setPgSyncState('synced');
+            setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+
+            if (merged.periods && merged.periods.length > 0) {
+              selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
+            }
+            const statsDetail = formatDbSummary(merged);
+            options?.onStage?.('workspace', statsDetail, 96);
+            return { ok: true, mode: 'delta', statsDetail };
+          }
         }
       }
 
-      // 4) Complete Branch Hydration from PostgreSQL (never partial p-1-only load that can leave active periods empty)
+      // 4) Low-RAM Batched & Paginated Full Branch Hydration from PostgreSQL
       options?.onStage?.(
         'load_data',
-        'بارگذاری کامل جداول، کالاها، مشتریان و دوره‌های مالی از PostgreSQL...',
-        70
+        'دریافت فهرست جداول و بارگذاری مرحله‌ای داده‌ها از PostgreSQL...',
+        58
       );
 
-      const res = await loadSharedDatabaseFromPostgres(undefined, {
-        branchId: targetBranchId,
+      const res = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+        onProgress: (done, total) => {
+          const pct = 60 + Math.round((done / Math.max(1, total)) * 28);
+          options?.onStage?.(
+            'load_data',
+            `دریافت مرحله‌ای جداول از PostgreSQL (${toPersianDigits(done)} از ${toPersianDigits(total)})...`,
+            pct
+          );
+        },
       });
       if (isStaleHydration()) {
         return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
@@ -1203,7 +1274,7 @@ function ErpApplication({
 
       const statsDetail = formatDbSummary(merged);
       options?.onStage?.('workspace', statsDetail, 96);
-      return { ok: true, mode: res.partialPeriodId ? 'partial' : 'full', statsDetail };
+      return { ok: true, mode: 'full', statsDetail };
     } catch (err: any) {
       console.warn('Postgres hydration notice:', err);
       setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');

@@ -565,6 +565,368 @@ export interface DbRealtimeEventMessage {
   timestamp?: string;
 }
 
+export interface DbCollectionManifestItem {
+  key: string;
+  version: number;
+  itemCount: number;
+  isChunked: boolean;
+  isRecordStore: boolean;
+  inlineBytes: number;
+}
+
+function formatPgHttpError(fallback: string, serverError: unknown, status?: number): string {
+  const cleanServer = typeof serverError === 'string' ? serverError.trim() : '';
+  if (cleanServer) return cleanServer;
+  if (status) {
+    if (status === 502) return `${fallback} (کد ۵۰۲ - خطای موقت سرویس سرور)`;
+    if (status === 504) return `${fallback} (کد ۵۰۴ - اتمام زمان انتظار سرور)`;
+    if (status === 503) return `${fallback} (کد ۵۰۳ - پایگاه داده در دسترس نیست)`;
+    return `${fallback} (کد ${status})`;
+  }
+  return fallback;
+}
+
+export async function fetchDatabaseManifestFromPostgres(branchId?: string): Promise<{
+  ok: boolean;
+  branchId?: string;
+  isEmpty: boolean;
+  collections: DbCollectionManifestItem[];
+  versions: Record<string, number>;
+  status?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTransientRetry(
+      '/api/db/manifest',
+      {
+        method: 'GET',
+        headers: authHeaders(undefined, branchId),
+        cache: 'no-store',
+      },
+      { timeoutMs: 20_000, maxRetries: 2, retryDelayMs: 600 }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        isEmpty: false,
+        collections: [],
+        versions: {},
+        status: res.status,
+        error: formatPgHttpError('خطا در دریافت فهرست جداول PostgreSQL', data.error, res.status),
+      };
+    }
+    return {
+      ok: true,
+      branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
+      isEmpty: Boolean(data.isEmpty),
+      collections: Array.isArray(data.collections) ? data.collections : [],
+      versions: data.versions || {},
+    };
+  } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      isEmpty: false,
+      collections: [],
+      versions: {},
+      error: isTimeout
+        ? 'زمان دریافت فهرست پایگاه داده به پایان رسید.'
+        : (err?.message || 'خطای شبکه در دریافت فهرست جداول PostgreSQL'),
+    };
+  }
+}
+
+export async function fetchCollectionPageFromPostgres(
+  key: string,
+  options?: {
+    branchId?: string;
+    limit?: number;
+    afterSortOrder?: number;
+    afterRecordId?: string;
+    afterChunkIndex?: number;
+  }
+): Promise<{
+  ok: boolean;
+  branchId?: string;
+  key: string;
+  version?: number;
+  storageType?: 'records' | 'chunks' | 'inline' | 'missing';
+  items?: unknown[];
+  value?: unknown;
+  hasMore: boolean;
+  nextCursor: {
+    afterSortOrder?: number;
+    afterRecordId?: string;
+    afterChunkIndex?: number;
+  } | null;
+  status?: number;
+  error?: string;
+}> {
+  try {
+    const params = new URLSearchParams();
+    params.set('key', key);
+    if (options?.limit) params.set('limit', String(options.limit));
+    if (options?.afterSortOrder !== undefined) params.set('afterSortOrder', String(options.afterSortOrder));
+    if (options?.afterRecordId) params.set('afterRecordId', options.afterRecordId);
+    if (options?.afterChunkIndex !== undefined) params.set('afterChunkIndex', String(options.afterChunkIndex));
+
+    const res = await fetchWithTransientRetry(
+      `/api/db/collection-page?${params.toString()}`,
+      {
+        method: 'GET',
+        headers: authHeaders(undefined, options?.branchId),
+        cache: 'no-store',
+      },
+      { timeoutMs: 35_000, maxRetries: 2, retryDelayMs: 650 }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        key,
+        hasMore: false,
+        nextCursor: null,
+        status: res.status,
+        error: formatPgHttpError(`خطا در دریافت داده‌های بخش ${key} از PostgreSQL`, data.error, res.status),
+      };
+    }
+    return {
+      ok: true,
+      branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
+      key: String(data.key || key),
+      version: typeof data.version === 'number' ? data.version : undefined,
+      storageType: data.storageType,
+      items: Array.isArray(data.items) ? data.items : undefined,
+      value: data.value,
+      hasMore: Boolean(data.hasMore),
+      nextCursor: data.nextCursor || null,
+    };
+  } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      key,
+      hasMore: false,
+      nextCursor: null,
+      error: isTimeout
+        ? `زمان دریافت داده‌های بخش ${key} از پایگاه داده به پایان رسید.`
+        : (err?.message || `خطای شبکه در دریافت بخش ${key} از PostgreSQL`),
+    };
+  }
+}
+
+/**
+ * Low-RAM, Nginx-timeout-safe batched & paginated database loader.
+ * Loads small inline collections in compact batches and streams large record/chunk collections
+ * page-by-page using PostgreSQL's (collection_key, sort_order, record_id) index.
+ */
+export async function loadDatabaseBatchedFromPostgres(
+  branchId?: string,
+  options?: {
+    keysToLoad?: DbCollectionManifestItem[];
+    includeUsersAndRoles?: boolean;
+    onProgress?: (completed: number, total: number, currentKey?: string) => void;
+  }
+): Promise<{
+  ok: boolean;
+  branchId?: string;
+  collections: Record<string, unknown>;
+  versions: Record<string, number>;
+  isEmpty: boolean;
+  status?: number;
+  error?: string;
+}> {
+  let resolvedBranchId = branchId;
+  let manifestItems: DbCollectionManifestItem[] = [];
+  const versions: Record<string, number> = {};
+  const collections: Record<string, unknown> = {};
+
+  if (options?.keysToLoad) {
+    manifestItems = options.keysToLoad;
+    for (const item of manifestItems) {
+      versions[item.key] = item.version;
+    }
+  } else {
+    const manifest = await fetchDatabaseManifestFromPostgres(branchId);
+    if (!manifest.ok) {
+      // Fallback if talking to an older server without /api/db/manifest
+      if (manifest.status === 404) {
+        return loadSharedDatabaseFromPostgres(undefined, { branchId });
+      }
+      return {
+        ok: false,
+        collections: {},
+        versions: {},
+        isEmpty: false,
+        status: manifest.status,
+        error: manifest.error || 'خطا در دریافت فهرست پایگاه داده PostgreSQL',
+      };
+    }
+    resolvedBranchId = manifest.branchId || branchId;
+    Object.assign(versions, manifest.versions || {});
+    if (manifest.isEmpty) {
+      const authRes = await loadSharedDatabaseFromPostgres(['users', 'roles'], { branchId: resolvedBranchId });
+      return {
+        ok: true,
+        branchId: resolvedBranchId,
+        collections: authRes.ok ? authRes.collections : {},
+        versions,
+        isEmpty: true,
+      };
+    }
+    manifestItems = manifest.collections;
+  }
+
+  // Group small inline collections into compact batches (<= 6 keys & <= 1.2 MB each)
+  const smallBatches: string[][] = [];
+  const paginatedItems: DbCollectionManifestItem[] = [];
+  let currentBatch: string[] = [];
+  let currentBatchBytes = 0;
+  const includeAuth = options?.includeUsersAndRoles !== false;
+  const seenKeys = new Set<string>();
+
+  for (const item of manifestItems) {
+    seenKeys.add(item.key);
+    if (item.isRecordStore || item.isChunked) {
+      paginatedItems.push(item);
+      continue;
+    }
+    const estBytes = Math.max(0, Number(item.inlineBytes || 0));
+    if (estBytes > 1_200_000) {
+      smallBatches.push([item.key]);
+      continue;
+    }
+    if (currentBatch.length >= 6 || currentBatchBytes + estBytes > 1_200_000) {
+      if (currentBatch.length > 0) smallBatches.push(currentBatch);
+      currentBatch = [item.key];
+      currentBatchBytes = estBytes;
+    } else {
+      currentBatch.push(item.key);
+      currentBatchBytes += estBytes;
+    }
+  }
+  if (includeAuth) {
+    if (!seenKeys.has('users')) currentBatch.push('users');
+    if (!seenKeys.has('roles')) currentBatch.push('roles');
+  }
+  if (currentBatch.length > 0) {
+    smallBatches.push(currentBatch);
+  }
+
+  type LoadTask =
+    | { kind: 'batch'; keys: string[] }
+    | { kind: 'paged'; item: DbCollectionManifestItem };
+
+  const tasks: LoadTask[] = [
+    ...smallBatches.map((keys): LoadTask => ({ kind: 'batch', keys })),
+    ...paginatedItems.map((item): LoadTask => ({ kind: 'paged', item })),
+  ];
+
+  const totalUnits = Math.max(1, tasks.length);
+  let completedUnits = 0;
+  let failure: { status?: number; error: string } | null = null;
+  let nextIdx = 0;
+
+  const runWorker = async () => {
+    while (!failure) {
+      const idx = nextIdx++;
+      if (idx >= tasks.length) break;
+      const task = tasks[idx];
+
+      if (task.kind === 'batch') {
+        const res = await loadSharedDatabaseFromPostgres(task.keys, { branchId: resolvedBranchId });
+        if (!res.ok) {
+          failure = {
+            status: res.status,
+            error: res.error || 'خطا در دریافت داده‌ها از PostgreSQL',
+          };
+          return;
+        }
+        if (res.branchId && !resolvedBranchId) resolvedBranchId = res.branchId;
+        Object.assign(collections, res.collections);
+        Object.assign(versions, res.versions);
+        completedUnits += 1;
+        options?.onProgress?.(completedUnits, totalUnits, task.keys[0]);
+      } else {
+        const key = task.item.key;
+        const pageLimit = task.item.isChunked ? 4 : 1500;
+        const assembled: unknown[] = [];
+        let cursor: {
+          afterSortOrder?: number;
+          afterRecordId?: string;
+          afterChunkIndex?: number;
+        } | null = null;
+        let isInlineFallback = false;
+        let inlineValue: unknown = undefined;
+
+        for (let pageNo = 0; pageNo < 500; pageNo++) {
+          if (failure) return;
+          const pageRes = await fetchCollectionPageFromPostgres(key, {
+            branchId: resolvedBranchId,
+            limit: pageLimit,
+            ...(cursor || {}),
+          });
+          if (!pageRes.ok) {
+            failure = {
+              status: pageRes.status,
+              error: pageRes.error || `خطا در دریافت داده‌های بخش ${key} از PostgreSQL`,
+            };
+            return;
+          }
+          if (pageRes.branchId && !resolvedBranchId) resolvedBranchId = pageRes.branchId;
+          if (typeof pageRes.version === 'number') {
+            versions[key] = pageRes.version;
+          }
+          if (pageRes.storageType === 'inline') {
+            isInlineFallback = true;
+            inlineValue = pageRes.value;
+            break;
+          }
+          if (pageRes.storageType === 'missing') {
+            break;
+          }
+          if (Array.isArray(pageRes.items) && pageRes.items.length > 0) {
+            for (let i = 0; i < pageRes.items.length; i++) {
+              assembled.push(pageRes.items[i]);
+            }
+          }
+          if (!pageRes.hasMore || !pageRes.nextCursor) {
+            break;
+          }
+          cursor = pageRes.nextCursor;
+        }
+
+        collections[key] = isInlineFallback ? inlineValue : assembled;
+        completedUnits += 1;
+        options?.onProgress?.(completedUnits, totalUnits, key);
+      }
+    }
+  };
+
+  const workerCount = Math.min(3, Math.max(1, tasks.length));
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (failure) {
+    return {
+      ok: false,
+      collections: {},
+      versions: {},
+      isEmpty: false,
+      status: failure.status,
+      error: failure.error,
+    };
+  }
+
+  return {
+    ok: true,
+    branchId: resolvedBranchId,
+    collections,
+    versions,
+    isEmpty: false,
+  };
+}
+
 export async function loadSharedDatabaseFromPostgres(
   keys?: string[],
   options?: { periodId?: string; branchId?: string }
@@ -590,7 +952,7 @@ export async function loadSharedDatabaseFromPostgres(
         headers: authHeaders(undefined, options?.branchId),
         cache: 'no-store',
       },
-      { timeoutMs: 60_000, maxRetries: 2, retryDelayMs: 800 }
+      { timeoutMs: 45_000, maxRetries: 2, retryDelayMs: 700 }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -600,7 +962,7 @@ export async function loadSharedDatabaseFromPostgres(
         versions: {},
         isEmpty: false,
         status: res.status,
-        error: data.error || 'خطا در دریافت داده‌ها از PostgreSQL',
+        error: formatPgHttpError('خطا در دریافت داده‌ها از PostgreSQL', data.error, res.status),
       };
     }
     return {
@@ -633,12 +995,13 @@ export async function fetchDatabaseDeltasFromPostgres(
   branchId?: string;
   recordDeltas: Record<string, CollectionRecordDelta>;
   fullCollections: Record<string, unknown>;
+  deferredFullKeys?: DbCollectionManifestItem[];
   versions: Record<string, number>;
   status?: number;
   error?: string;
 }> {
   try {
-    const qs = `?versions=${encodeURIComponent(JSON.stringify(clientVersions || {}))}`;
+    const qs = `?deferLarge=1&versions=${encodeURIComponent(JSON.stringify(clientVersions || {}))}`;
     const res = await fetchWithTransientRetry(
       `/api/db/delta${qs}`,
       {
@@ -654,9 +1017,10 @@ export async function fetchDatabaseDeltasFromPostgres(
         ok: false,
         recordDeltas: {},
         fullCollections: {},
+        deferredFullKeys: [],
         versions: {},
         status: res.status,
-        error: data.error || 'خطا در دریافت تغییرات تفاضلی',
+        error: formatPgHttpError('خطا در دریافت تغییرات تفاضلی', data.error, res.status),
       };
     }
     return {
@@ -664,6 +1028,7 @@ export async function fetchDatabaseDeltasFromPostgres(
       branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
       recordDeltas: data.recordDeltas || {},
       fullCollections: data.fullCollections || {},
+      deferredFullKeys: Array.isArray(data.deferredFullKeys) ? data.deferredFullKeys : [],
       versions: data.versions || {},
     };
   } catch (err: any) {
@@ -672,6 +1037,7 @@ export async function fetchDatabaseDeltasFromPostgres(
       ok: false,
       recordDeltas: {},
       fullCollections: {},
+      deferredFullKeys: [],
       versions: {},
       error: isTimeout
         ? 'زمان بررسی تغییرات سرور به پایان رسید.'

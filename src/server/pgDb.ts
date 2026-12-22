@@ -2001,37 +2001,333 @@ export interface CollectionRecordDelta {
   version: number;
 }
 
+export interface PgCollectionManifestItem {
+  key: string;
+  version: number;
+  itemCount: number;
+  isChunked: boolean;
+  isRecordStore: boolean;
+  inlineBytes: number;
+}
+
+export async function loadCollectionManifestFromPg(branchId?: string): Promise<{
+  branchId: string;
+  isEmpty: boolean;
+  collections: PgCollectionManifestItem[];
+  versions: Record<string, number>;
+}> {
+  if (!pool) {
+    return {
+      branchId: String(branchId || DEFAULT_BRANCH_ID),
+      isEmpty: true,
+      collections: [],
+      versions: {},
+    };
+  }
+  const { targetPool, branch } = await getBranchContext(branchId);
+  const { rows } = await targetPool.query<{
+    collection_key: string;
+    item_count: number;
+    is_chunked: boolean;
+    version: string;
+    is_record_store: boolean;
+    inline_bytes: string;
+  }>(
+    `SELECT
+       collection_key,
+       item_count,
+       is_chunked,
+       version::text AS version,
+       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store,
+       CASE
+         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__')
+         THEN 0
+         ELSE pg_column_size(data)
+       END::text AS inline_bytes
+     FROM app_collections
+     ORDER BY collection_key ASC`
+  );
+
+  const versions: Record<string, number> = {};
+  const collections: PgCollectionManifestItem[] = rows.map((r) => {
+    const key = String(r.collection_key);
+    const version = Number(r.version || 1);
+    versions[key] = version;
+    return {
+      key,
+      version,
+      itemCount: Number(r.item_count || 0),
+      isChunked: Boolean(r.is_chunked),
+      isRecordStore: Boolean(r.is_record_store),
+      inlineBytes: Number(r.inline_bytes || 0),
+    };
+  });
+
+  return {
+    branchId: branch.id,
+    isEmpty: collections.length === 0,
+    collections,
+    versions,
+  };
+}
+
+export async function loadCollectionPageFromPg(
+  actor: AuthUserLike,
+  collectionKey: string,
+  branchId?: string,
+  options?: {
+    limit?: number;
+    afterSortOrder?: number;
+    afterRecordId?: string;
+    afterChunkIndex?: number;
+  }
+): Promise<{
+  branchId: string;
+  key: string;
+  version: number;
+  storageType: 'records' | 'chunks' | 'inline' | 'missing';
+  items?: unknown[];
+  value?: unknown;
+  hasMore: boolean;
+  nextCursor: {
+    afterSortOrder?: number;
+    afterRecordId?: string;
+    afterChunkIndex?: number;
+  } | null;
+}> {
+  const cleanKey = String(collectionKey || '').trim();
+  if (!cleanKey || cleanKey.length > 120) {
+    throw new Error('نام کالکشن نامعتبر است.');
+  }
+  if (!pool) {
+    throw new Error('پایگاه داده PostgreSQL متصل نیست.');
+  }
+
+  const { targetPool, branch } = await getBranchContext(branchId);
+
+  if (cleanKey === 'users') {
+    const { rows: userRows } = await pool.query(
+      `SELECT * FROM app_users ORDER BY CASE WHEN username = 'admin' THEN 0 ELSE 1 END, created_at ASC`
+    );
+    const adminView = isAdminUser(actor);
+    return {
+      branchId: branch.id,
+      key: 'users',
+      version: 1,
+      storageType: 'inline',
+      value: userRows.map((u) => ({
+        ...mapUserRow(u, adminView),
+        password: '',
+      })),
+      hasMore: false,
+      nextCursor: null,
+    };
+  }
+
+  if (cleanKey === 'roles') {
+    const roles = await getRolesAdminFromPg();
+    return {
+      branchId: branch.id,
+      key: 'roles',
+      version: 1,
+      storageType: 'inline',
+      value: roles,
+      hasMore: false,
+      nextCursor: null,
+    };
+  }
+
+  const { rows: metaRows } = await targetPool.query<{
+    is_chunked: boolean;
+    version: string;
+    is_record_store: boolean;
+  }>(
+    `SELECT
+       is_chunked,
+       version::text AS version,
+       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store
+     FROM app_collections
+     WHERE collection_key = $1
+     LIMIT 1`,
+    [cleanKey]
+  );
+
+  if (metaRows.length === 0) {
+    return {
+      branchId: branch.id,
+      key: cleanKey,
+      version: 1,
+      storageType: 'missing',
+      value: undefined,
+      hasMore: false,
+      nextCursor: null,
+    };
+  }
+
+  const meta = metaRows[0];
+  const version = Number(meta.version || 1);
+
+  if (meta.is_record_store) {
+    const rawLimit = Number(options?.limit || 1500);
+    const limit = Math.max(100, Math.min(3000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 1500));
+    const hasCursor =
+      typeof options?.afterSortOrder === 'number' &&
+      Number.isFinite(options.afterSortOrder) &&
+      typeof options?.afterRecordId === 'string' &&
+      options.afterRecordId.length > 0;
+
+    const { rows: recRows } = hasCursor
+      ? await targetPool.query<{ record_id: string; sort_order: number; data: unknown }>(
+          `SELECT record_id, sort_order, data
+           FROM app_collection_records
+           WHERE collection_key = $1
+             AND (sort_order > $2::int OR (sort_order = $2::int AND record_id > $3::text))
+           ORDER BY sort_order ASC, record_id ASC
+           LIMIT $4`,
+          [cleanKey, Math.floor(options!.afterSortOrder!), options!.afterRecordId!, limit + 1]
+        )
+      : await targetPool.query<{ record_id: string; sort_order: number; data: unknown }>(
+          `SELECT record_id, sort_order, data
+           FROM app_collection_records
+           WHERE collection_key = $1
+           ORDER BY sort_order ASC, record_id ASC
+           LIMIT $2`,
+          [cleanKey, limit + 1]
+        );
+
+    const hasMore = recRows.length > limit;
+    const pageRows = hasMore ? recRows.slice(0, limit) : recRows;
+    const lastRow = pageRows[pageRows.length - 1];
+    return {
+      branchId: branch.id,
+      key: cleanKey,
+      version,
+      storageType: 'records',
+      items: pageRows.map((r) => r.data),
+      hasMore,
+      nextCursor:
+        hasMore && lastRow
+          ? {
+              afterSortOrder: Number(lastRow.sort_order ?? 0),
+              afterRecordId: String(lastRow.record_id),
+            }
+          : null,
+    };
+  }
+
+  if (meta.is_chunked) {
+    const rawLimit = Number(options?.limit || 4);
+    const chunkLimit = Math.max(1, Math.min(8, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 4));
+    const afterChunk =
+      typeof options?.afterChunkIndex === 'number' && Number.isFinite(options.afterChunkIndex)
+        ? Math.floor(options.afterChunkIndex)
+        : -1;
+
+    const { rows: chunkRows } = await targetPool.query<{ chunk_index: number; data: unknown[] }>(
+      `SELECT chunk_index, data
+       FROM app_collection_chunks
+       WHERE collection_key = $1 AND chunk_index > $2::int
+       ORDER BY chunk_index ASC
+       LIMIT $3`,
+      [cleanKey, afterChunk, chunkLimit + 1]
+    );
+
+    const hasMore = chunkRows.length > chunkLimit;
+    const pageChunks = hasMore ? chunkRows.slice(0, chunkLimit) : chunkRows;
+    const items: unknown[] = [];
+    for (const ch of pageChunks) {
+      if (Array.isArray(ch.data)) {
+        for (let i = 0; i < ch.data.length; i++) {
+          items.push(ch.data[i]);
+        }
+      }
+    }
+    const lastChunk = pageChunks[pageChunks.length - 1];
+    return {
+      branchId: branch.id,
+      key: cleanKey,
+      version,
+      storageType: 'chunks',
+      items,
+      hasMore,
+      nextCursor:
+        hasMore && lastChunk
+          ? { afterChunkIndex: Number(lastChunk.chunk_index) }
+          : null,
+    };
+  }
+
+  const { rows: inlineRows } = await targetPool.query<{ data: unknown }>(
+    'SELECT data FROM app_collections WHERE collection_key = $1 LIMIT 1',
+    [cleanKey]
+  );
+  return {
+    branchId: branch.id,
+    key: cleanKey,
+    version,
+    storageType: 'inline',
+    value: inlineRows[0]?.data,
+    hasMore: false,
+    nextCursor: null,
+  };
+}
+
 /**
  * Incremental Record-Level Delta Pull:
- * Compares client's known collection versions against PostgreSQL and returns ONLY
- * records changed/deleted since clientVer for record-backed collections.
+ * Compares client's known collection versions against PostgreSQL WITHOUT reading unchanged JSONB blobs,
+ * and returns ONLY records changed/deleted since clientVer for record-backed collections.
  */
 export async function loadCollectionDeltasFromPg(
   actor: AuthUserLike,
   clientVersions: Record<string, number>,
-  branchId?: string
+  branchId?: string,
+  options?: { deferLargeFullKeys?: boolean }
 ): Promise<{
   branchId?: string;
   recordDeltas: Record<string, CollectionRecordDelta>;
   fullCollections: Record<string, unknown>;
+  deferredFullKeys?: PgCollectionManifestItem[];
   versions: Record<string, number>;
 }> {
   if (!pool) {
-    return { recordDeltas: {}, fullCollections: {}, versions: {} };
+    return { recordDeltas: {}, fullCollections: {}, deferredFullKeys: [], versions: {} };
   }
 
   const { targetPool, branch } = await getBranchContext(branchId);
   const { rows } = await targetPool.query<{
     collection_key: string;
-    data: unknown;
+    item_count: number;
     is_chunked: boolean;
     version: string;
-  }>('SELECT collection_key, data, is_chunked, version::text AS version FROM app_collections');
+    is_record_store: boolean;
+    full_reset_version: string;
+    inline_bytes: string;
+  }>(
+    `SELECT
+       collection_key,
+       item_count,
+       is_chunked,
+       version::text AS version,
+       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store,
+       CASE
+         WHEN jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__'
+         THEN COALESCE((data->>'fullResetVersion')::bigint, 0)
+         ELSE 0
+       END::text AS full_reset_version,
+       CASE
+         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__')
+         THEN 0
+         ELSE pg_column_size(data)
+       END::text AS inline_bytes
+     FROM app_collections`
+  );
 
   const versions: Record<string, number> = {};
   const recordDeltas: Record<string, CollectionRecordDelta> = {};
   const deltaCandidates: Array<{ key: string; sinceVersion: number; serverVersion: number }> = [];
-  const fullKeys: string[] = [];
+  const inlineFullKeys: string[] = [];
+  const deferredFullKeys: PgCollectionManifestItem[] = [];
+  const deferLarge = Boolean(options?.deferLargeFullKeys);
 
   for (const row of rows) {
     const key = String(row.collection_key);
@@ -2047,19 +2343,31 @@ export async function loadCollectionDeltasFromPg(
     // Only skip when versions match EXACTLY; if clientVer > serverVer (e.g. after restore or stale cache), reload full collection
     if (clientVer === serverVer) continue;
 
-    const markerData = isRecordStoreMarker(row.data) ? (row.data as Record<string, unknown>) : null;
-    const fullResetVer = markerData ? Number(markerData.fullResetVersion || 0) : 0;
+    const isRecordStore = Boolean(row.is_record_store);
+    const isChunked = Boolean(row.is_chunked);
+    const fullResetVer = Number(row.full_reset_version || 0);
+    const itemCount = Number(row.item_count || 0);
+    const inlineBytes = Number(row.inline_bytes || 0);
 
     if (
-      markerData &&
+      isRecordStore &&
       clientVer > 0 &&
       clientVer < serverVer &&
       clientVer >= fullResetVer &&
       serverVer - clientVer <= 300
     ) {
       deltaCandidates.push({ key, sinceVersion: clientVer, serverVersion: serverVer });
+    } else if (deferLarge && (isRecordStore || isChunked || inlineBytes > 1_000_000)) {
+      deferredFullKeys.push({
+        key,
+        version: serverVer,
+        itemCount,
+        isChunked,
+        isRecordStore,
+        inlineBytes,
+      });
     } else {
-      fullKeys.push(key);
+      inlineFullKeys.push(key);
     }
   }
 
@@ -2097,12 +2405,18 @@ export async function loadCollectionDeltasFromPg(
   }
 
   let fullCollections: Record<string, unknown> = {};
-  if (fullKeys.length > 0) {
-    const loaded = await loadCollectionsFromPg(actor, fullKeys, branchId);
+  if (inlineFullKeys.length > 0) {
+    const loaded = await loadCollectionsFromPg(actor, inlineFullKeys, branchId);
     fullCollections = loaded.collections;
   }
 
-  return { branchId: branch.id, recordDeltas, fullCollections, versions };
+  return {
+    branchId: branch.id,
+    recordDeltas,
+    fullCollections,
+    ...(deferLarge ? { deferredFullKeys } : {}),
+    versions,
+  };
 }
 
 export async function loadCollectionsFromPg(
