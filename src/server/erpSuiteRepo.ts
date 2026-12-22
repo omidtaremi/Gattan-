@@ -415,9 +415,9 @@ export async function allocateFormattedDocumentNumbersBatch(
     const executor = txClient || pool;
     const res = await executor.query<{ last_value: string }>(
       `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
-       VALUES ($1, $2, $3, $4 + $5, NOW())
+       VALUES ($1, $2, $3, $4::bigint + $5::bigint, NOW())
        ON CONFLICT (branch_id, period_id, seq_type)
-       DO UPDATE SET last_value = GREATEST(erp_doc_sequences.last_value, $4) + $5, updated_at = NOW()
+       DO UPDATE SET last_value = GREATEST(erp_doc_sequences.last_value, $4::bigint) + $5::bigint, updated_at = NOW()
        RETURNING last_value`,
       [branchId, seqPeriod, `doc_${docType}`, floor, safeCount]
     );

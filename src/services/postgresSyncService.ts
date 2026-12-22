@@ -850,7 +850,7 @@ export async function loadDatabaseBatchedFromPostgres(
         options?.onProgress?.(completedUnits, totalUnits, task.keys[0]);
       } else {
         const key = task.item.key;
-        const pageLimit = task.item.isChunked ? 4 : 1500;
+        const pageLimit = task.item.isChunked ? 2 : 500;
         const assembled: unknown[] = [];
         let cursor: {
           afterSortOrder?: number;
@@ -860,7 +860,7 @@ export async function loadDatabaseBatchedFromPostgres(
         let isInlineFallback = false;
         let inlineValue: unknown = undefined;
 
-        for (let pageNo = 0; pageNo < 500; pageNo++) {
+        for (let pageNo = 0; pageNo < 2000; pageNo++) {
           if (failure) return;
           const pageRes = await fetchCollectionPageFromPostgres(key, {
             branchId: resolvedBranchId,
@@ -904,7 +904,7 @@ export async function loadDatabaseBatchedFromPostgres(
     }
   };
 
-  const workerCount = Math.min(3, Math.max(1, tasks.length));
+  const workerCount = Math.min(2, Math.max(1, tasks.length));
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   if (failure) {

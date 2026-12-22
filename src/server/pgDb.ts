@@ -2168,8 +2168,9 @@ export async function loadCollectionPageFromPg(
   const version = Number(meta.version || 1);
 
   if (meta.is_record_store) {
-    const rawLimit = Number(options?.limit || 1500);
-    const limit = Math.max(100, Math.min(3000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 1500));
+    const rawLimit = Number(options?.limit || 500);
+    const limit = Math.max(50, Math.min(1000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 500));
+    const maxPageBytes = 1_500_000; // ~1.5 MB Postgres column bytes (~2-3 MB JSON in Node) to stay safely under 512 MB heaps
     const hasCursor =
       typeof options?.afterSortOrder === 'number' &&
       Number.isFinite(options.afterSortOrder) &&
@@ -2177,33 +2178,75 @@ export async function loadCollectionPageFromPg(
       options.afterRecordId.length > 0;
 
     const { rows: recRows } = hasCursor
-      ? await targetPool.query<{ record_id: string; sort_order: number; data: unknown }>(
-          `SELECT record_id, sort_order, data
-           FROM app_collection_records
-           WHERE collection_key = $1
-             AND (sort_order > $2::int OR (sort_order = $2::int AND record_id > $3::text))
-           ORDER BY sort_order ASC, record_id ASC
-           LIMIT $4`,
-          [cleanKey, Math.floor(options!.afterSortOrder!), options!.afterRecordId!, limit + 1]
+      ? await targetPool.query<{
+          record_id: string;
+          sort_order: number;
+          data: unknown;
+          candidate_count: string;
+        }>(
+          `WITH candidates AS (
+             SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+             FROM app_collection_records
+             WHERE collection_key = $1
+               AND (sort_order > $2::int OR (sort_order = $2::int AND record_id > $3::text))
+             ORDER BY sort_order ASC, record_id ASC
+             LIMIT $4::int
+           ),
+           budgeted AS (
+             SELECT
+               record_id,
+               sort_order,
+               data,
+               SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+               ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+               COUNT(*) OVER () AS candidate_count
+             FROM candidates
+           )
+           SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+           FROM budgeted
+           WHERE rn = 1 OR (rn <= $5::int AND cum_bytes <= $6::bigint)
+           ORDER BY sort_order ASC, record_id ASC`,
+          [cleanKey, Math.floor(options!.afterSortOrder!), options!.afterRecordId!, limit + 1, limit, maxPageBytes]
         )
-      : await targetPool.query<{ record_id: string; sort_order: number; data: unknown }>(
-          `SELECT record_id, sort_order, data
-           FROM app_collection_records
-           WHERE collection_key = $1
-           ORDER BY sort_order ASC, record_id ASC
-           LIMIT $2`,
-          [cleanKey, limit + 1]
+      : await targetPool.query<{
+          record_id: string;
+          sort_order: number;
+          data: unknown;
+          candidate_count: string;
+        }>(
+          `WITH candidates AS (
+             SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+             FROM app_collection_records
+             WHERE collection_key = $1
+             ORDER BY sort_order ASC, record_id ASC
+             LIMIT $2::int
+           ),
+           budgeted AS (
+             SELECT
+               record_id,
+               sort_order,
+               data,
+               SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+               ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+               COUNT(*) OVER () AS candidate_count
+             FROM candidates
+           )
+           SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+           FROM budgeted
+           WHERE rn = 1 OR (rn <= $3::int AND cum_bytes <= $4::bigint)
+           ORDER BY sort_order ASC, record_id ASC`,
+          [cleanKey, limit + 1, limit, maxPageBytes]
         );
 
-    const hasMore = recRows.length > limit;
-    const pageRows = hasMore ? recRows.slice(0, limit) : recRows;
-    const lastRow = pageRows[pageRows.length - 1];
+    const candidateCount = Number(recRows[0]?.candidate_count || 0);
+    const hasMore = recRows.length > 0 && (recRows.length < candidateCount || candidateCount > limit);
+    const lastRow = recRows[recRows.length - 1];
     return {
       branchId: branch.id,
       key: cleanKey,
       version,
       storageType: 'records',
-      items: pageRows.map((r) => r.data),
+      items: recRows.map((r) => r.data),
       hasMore,
       nextCursor:
         hasMore && lastRow
@@ -2216,8 +2259,8 @@ export async function loadCollectionPageFromPg(
   }
 
   if (meta.is_chunked) {
-    const rawLimit = Number(options?.limit || 4);
-    const chunkLimit = Math.max(1, Math.min(8, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 4));
+    const rawLimit = Number(options?.limit || 2);
+    const chunkLimit = Math.max(1, Math.min(4, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 2));
     const afterChunk =
       typeof options?.afterChunkIndex === 'number' && Number.isFinite(options.afterChunkIndex)
         ? Math.floor(options.afterChunkIndex)

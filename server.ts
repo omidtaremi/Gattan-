@@ -108,7 +108,6 @@ import { mountSamanRoutes } from './src/server/samanRoutes.ts';
 import { mountAccountingRoutes } from './src/server/accountingRoutes.ts';
 import { mountErpOperationsRoutes } from './src/server/erpOperationsRoutes.ts';
 import { mountErpSuiteRoutes } from './src/server/erpSuiteRoutes.ts';
-import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -981,15 +980,6 @@ async function startServer() {
         .map((s) => s.trim())
         .filter(Boolean);
       const periodId = typeof req.query.periodId === 'string' ? req.query.periodId.trim() : undefined;
-      if (keys.length === 0 || keys.includes('customers')) {
-        // Run online-store customer reconciliation asynchronously so login DB loads never block or fail on it
-        void reconcileOnlineStoreCustomersInErp(req.branchId, periodId).catch((reconcileErr: any) => {
-          console.warn(
-            '[OnlineStore] Background customer reconcile warning:',
-            reconcileErr?.message || reconcileErr
-          );
-        });
-      }
       const data = await loadCollectionsFromPg(
         req.authUser!,
         keys.length > 0 ? keys : undefined,
@@ -1005,12 +995,6 @@ async function startServer() {
   app.get('/api/db/manifest', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      void reconcileOnlineStoreCustomersInErp(req.branchId).catch((reconcileErr: any) => {
-        console.warn(
-          '[OnlineStore] Background customer reconcile warning:',
-          reconcileErr?.message || reconcileErr
-        );
-      });
       const manifest = await loadCollectionManifestFromPg(req.branchId);
       res.json({ ok: true, ...manifest });
     } catch (err: any) {
