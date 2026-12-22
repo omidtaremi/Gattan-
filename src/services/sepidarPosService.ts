@@ -31,6 +31,9 @@ import type {
   SepidarMasterOverrideFields,
   SepidarMonthlyControlFigures,
   SepidarMonthlyReconciliationReport,
+  SepidarPeriodPurgeOptions,
+  SepidarPeriodPurgePreview,
+  SepidarPeriodPurgeResult,
   SepidarPriceHistoryRecord,
   SepidarProductPricingWorkspaceResponse,
   SepidarProductTitleSyncPreview,
@@ -902,6 +905,7 @@ export async function pollSepidarAutoSyncJobApi(
   const maxWaitMs = options?.maxWaitMs ?? 10 * 60 * 1000;
   const startedAt = Date.now();
   let consecutiveTransientErrors = 0;
+  let consecutiveIdlePolls = 0;
 
   while (Date.now() - startedAt < maxWaitMs) {
     try {
@@ -918,12 +922,17 @@ export async function pollSepidarAutoSyncJobApi(
         throw new SepidarApiError(job.error || 'خطا در اجرای همگام‌سازی خودکار سپیدار', 400);
       }
       if (job.status === 'idle') {
-        throw new SepidarApiError('فرآیند همگام‌سازی خودکار متوقف شده است. لطفاً مجدداً تلاش کنید.', 400);
+        consecutiveIdlePolls++;
+        if (consecutiveIdlePolls >= 3) {
+          throw new SepidarApiError('فرآیند همگام‌سازی خودکار متوقف شده است. لطفاً مجدداً تلاش کنید.', 400);
+        }
+      } else {
+        consecutiveIdlePolls = 0;
       }
     } catch (err: any) {
       const status = Number(err?.status || 0);
       const isTransient = status === 0 || status === 502 || status === 503 || status === 504;
-      if (isTransient && consecutiveTransientErrors < 3) {
+      if (isTransient && consecutiveTransientErrors < 5) {
         consecutiveTransientErrors++;
         await new Promise((resolve) => setTimeout(resolve, intervalMs * 2));
         continue;
@@ -966,3 +975,26 @@ export async function runSepidarAutoSyncApi(
   }
   return pollSepidarAutoSyncJobApi(branchId, { onProgress: options?.onProgress });
 }
+
+export async function previewSepidarPeriodPurgeApi(
+  options: SepidarPeriodPurgeOptions,
+  branchId?: string
+): Promise<{ ok: true; preview: SepidarPeriodPurgePreview }> {
+  return sepidarFetch('/api/sepidar/period-purge/preview', {
+    method: 'POST',
+    body: options,
+    branchId,
+  });
+}
+
+export async function executeSepidarPeriodPurgeApi(
+  params: SepidarPeriodPurgeOptions & { confirmPurge: boolean; confirmPhrase?: string },
+  branchId?: string
+): Promise<{ ok: true; result: SepidarPeriodPurgeResult }> {
+  return sepidarFetch('/api/sepidar/period-purge/execute', {
+    method: 'POST',
+    body: params,
+    branchId,
+  });
+}
+

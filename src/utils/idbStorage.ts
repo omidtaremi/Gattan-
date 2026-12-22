@@ -27,7 +27,7 @@ export function getBranchRecordKey(branchId?: string): string {
   return `gatan_branch_db_${clean}`;
 }
 
-export const BRANCH_SYNC_META_CACHE_VERSION = 2;
+export const BRANCH_SYNC_META_CACHE_VERSION = 3;
 
 export interface BranchSyncMeta {
   branchId: string;
@@ -112,16 +112,15 @@ export async function saveToIndexedDB(database: AppDatabase, branchId?: string):
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
 
-        let request: IDBRequest<IDBValidKey>;
         try {
-          request = store.put(database, recordKey);
+          store.put(database, recordKey);
         } catch (_cloneErr) {
           const cleanCopy = JSON.parse(JSON.stringify(database));
-          request = store.put(cleanCopy, recordKey);
+          store.put(cleanCopy, recordKey);
         }
 
-        request.onsuccess = () => resolve(true);
-        request.onerror = (e) => {
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = (e) => {
           console.warn('IndexedDB put error:', e);
           resolve(false);
         };
@@ -133,6 +132,51 @@ export async function saveToIndexedDB(database: AppDatabase, branchId?: string):
     });
   } catch (err) {
     console.warn('IndexedDB unavailable for save:', err);
+    return false;
+  }
+}
+
+/**
+ * ذخیره اتمیک اسنپ‌شات دیتابیس شعبه و متادیتای نسخه‌ها در یک تراکنش واحد IndexedDB
+ * تا هرگز sync_meta (نسخه‌ها و hydratedFull) از دیتای واقعی جلوتر نیفتد.
+ */
+export async function saveBranchSnapshotAndMetaToIDB(
+  branchId: string,
+  database: AppDatabase,
+  meta: BranchSyncMeta
+): Promise<boolean> {
+  try {
+    const db = await getGatanIDB();
+    const cleanBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+    const recordKey = getBranchRecordKey(cleanBranch);
+    const metaKey = `sync_meta_${cleanBranch}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction([STORE_NAME, SYNC_META_STORE], 'readwrite');
+        const appStore = tx.objectStore(STORE_NAME);
+        const metaStore = tx.objectStore(SYNC_META_STORE);
+
+        try {
+          appStore.put(database, recordKey);
+        } catch (_cloneErr) {
+          const cleanCopy = JSON.parse(JSON.stringify(database));
+          appStore.put(cleanCopy, recordKey);
+        }
+        metaStore.put(meta, metaKey);
+
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = (e) => {
+          console.warn('IndexedDB atomic snapshot+meta error:', e);
+          resolve(false);
+        };
+        tx.onabort = () => resolve(false);
+      } catch (innerErr) {
+        console.warn('IndexedDB atomic transaction error:', innerErr);
+        resolve(false);
+      }
+    });
+  } catch (err) {
+    console.warn('IndexedDB unavailable for atomic snapshot+meta save:', err);
     return false;
   }
 }
@@ -284,9 +328,9 @@ export async function saveBranchSyncMetaToIDB(
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(SYNC_META_STORE, 'readwrite');
-        const req = tx.objectStore(SYNC_META_STORE).put(meta, key);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => resolve(false);
+        tx.objectStore(SYNC_META_STORE).put(meta, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
       } catch {
         resolve(false);

@@ -116,14 +116,24 @@ const ALL_DOC_TYPES: ErpDocumentType[] = [
   'waste_surplus',
   'waste_sale_invoice',
   'expense_voucher',
+  'online_order',
   'item_catalog',
   'product_catalog',
   'customer_profile',
   'supplier_profile',
   'customer_order',
+  'daily_production_order',
   'procurement_order',
   'treasury_receipt',
   'treasury_payment',
+  'treasury_barter',
+  'treasury_barter_contract',
+  'treasury_settlement',
+  'treasury_shift_closeout',
+  'treasury_cash_drawer',
+  'treasury_cashier',
+  'personnel_code',
+  'personnel_settlement',
   'stock_count_audit',
 ];
 
@@ -354,7 +364,10 @@ export async function allocateFormattedDocumentNumber(
   minFloor?: number
 ): Promise<{ docNo: string; seqNumber: number }> {
   const configs = await listDocSequenceConfigs(branchId, periodId);
-  const cfg = configs.find((c) => c.docType === docType)!;
+  const cfg = configs.find((c) => c.docType === docType);
+  if (!cfg) {
+    throw new Error(`نوع سند نامعتبر برای شماره‌گذاری: ${docType}`);
+  }
   const seqPeriod = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
   const floor = Math.max(0, cfg.startNumber - 1, minFloor || 0);
   const seqNumber = await nextAtomicDocSeq(branchId, seqPeriod, `doc_${docType}`, floor, txClient);
@@ -365,6 +378,63 @@ export async function allocateFormattedDocumentNumber(
     sequenceNumber: seqNumber,
   });
   return { docNo, seqNumber };
+}
+
+/**
+ * Atomically reserves `count` consecutive formatted document numbers in a single DB query.
+ * Ideal for bulk imports (e.g. Sepidar POS auto-sync) so thousands of invoices/receipts/payments
+ * receive unique formatted numbers in O(1) DB round-trips without N+1 queries.
+ */
+export async function allocateFormattedDocumentNumbersBatch(
+  branchId: string,
+  periodId: string,
+  docType: ErpDocumentType,
+  count: number,
+  txClient?: PoolClient,
+  minFloor?: number
+): Promise<{ docNos: string[]; startSeq: number; endSeq: number }> {
+  const safeCount = Math.max(0, Math.floor(count || 0));
+  if (safeCount === 0) return { docNos: [], startSeq: 0, endSeq: 0 };
+
+  const configs = await listDocSequenceConfigs(branchId, periodId);
+  const cfg = configs.find((c) => c.docType === docType);
+  if (!cfg) {
+    throw new Error(`نوع سند نامعتبر برای شماره‌گذاری: ${docType}`);
+  }
+  const seqPeriod = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+  const floor = Math.max(0, cfg.startNumber - 1, minFloor || 0);
+
+  let endSeq = 0;
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const key = `doc_${docType}:${branchId}:${seqPeriod}`;
+    const cur = Math.max(localOps.seq.get(key) || 0, floor);
+    endSeq = cur + safeCount;
+    localOps.seq.set(key, endSeq);
+  } else {
+    const executor = txClient || pool;
+    const res = await executor.query<{ last_value: string }>(
+      `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+       VALUES ($1, $2, $3, $4 + $5, NOW())
+       ON CONFLICT (branch_id, period_id, seq_type)
+       DO UPDATE SET last_value = GREATEST(erp_doc_sequences.last_value, $4) + $5, updated_at = NOW()
+       RETURNING last_value`,
+      [branchId, seqPeriod, `doc_${docType}`, floor, safeCount]
+    );
+    endSeq = Number(res.rows[0]?.last_value || floor + safeCount);
+  }
+
+  const startSeq = endSeq - safeCount + 1;
+  const docNos: string[] = new Array(safeCount);
+  for (let i = 0; i < safeCount; i++) {
+    docNos[i] = formatDocumentNumber({
+      prefix: cfg.prefix,
+      separator: cfg.separator,
+      padLength: cfg.padLength,
+      sequenceNumber: startSeq + i,
+    });
+  }
+  return { docNos, startSeq, endSeq };
 }
 
 // ============================================================================
@@ -4249,6 +4319,8 @@ export async function resequenceServerDocuments(
     noCol: string;
     dateCol: string;
     extraWhere?: string;
+    noPeriodCol?: boolean;
+    integerNo?: boolean;
     cascades: Array<{ label: string; table: string; col: string }>;
   }
 
@@ -4325,6 +4397,7 @@ export async function resequenceServerDocuments(
       table: 'acc_journal_vouchers',
       noCol: 'voucher_no',
       dateCol: 'effective_date',
+      integerNo: true,
       cascades: [
         { label: 'فاکتورهای خرید (سند اصلی)', table: 'erp_purchase_invoices', col: 'journal_voucher_no' },
         { label: 'فاکتورهای خرید (سند برگشتی)', table: 'erp_purchase_invoices', col: 'reversal_voucher_no' },
@@ -4376,6 +4449,15 @@ export async function resequenceServerDocuments(
       dateCol: 'effective_date',
       cascades: [
         { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+      ],
+    },
+    online_order: {
+      table: 'online_orders',
+      noCol: 'public_order_code',
+      dateCol: 'created_at',
+      noPeriodCol: true,
+      cascades: [
+        { label: 'فاکتورهای فروش یکپارچه', table: 'pos_invoices', col: 'external_source_code' },
       ],
     },
   };
@@ -4499,16 +4581,23 @@ export async function resequenceServerDocuments(
   // PostgreSQL atomic re-sequencing with two-phase collision-safe rename + cascade
   const client = await pool.connect();
   try {
-    const querySql = `
-      SELECT id, ${spec.noCol} AS doc_no, COALESCE(${spec.dateCol}::text, '') AS eff_date
-      FROM ${spec.table}
-      WHERE branch_id = $1 AND period_id = $2 ${spec.extraWhere || ''}
-      ORDER BY ${spec.dateCol} ASC NULLS LAST, created_at ASC NULLS LAST, id ASC
-    `;
+    const querySql = spec.noPeriodCol
+      ? `
+        SELECT id, ${spec.noCol}::text AS doc_no, COALESCE(${spec.dateCol}::text, '') AS eff_date
+        FROM ${spec.table}
+        WHERE branch_id = $1 ${spec.extraWhere || ''}
+        ORDER BY ${spec.dateCol} ASC NULLS LAST, created_at ASC NULLS LAST, id ASC
+      `
+      : `
+        SELECT id, ${spec.noCol}::text AS doc_no, COALESCE(${spec.dateCol}::text, '') AS eff_date
+        FROM ${spec.table}
+        WHERE branch_id = $1 AND period_id = $2 ${spec.extraWhere || ''}
+        ORDER BY ${spec.dateCol} ASC NULLS LAST, created_at ASC NULLS LAST, id ASC
+      `;
 
     let rows: Array<{ id: string; doc_no: string; eff_date: string }> = [];
     try {
-      const res = await client.query(querySql, [branchId, periodId]);
+      const res = await client.query(querySql, spec.noPeriodCol ? [branchId] : [branchId, periodId]);
       rows = res.rows;
     } catch (err: any) {
       if (err?.code === '42P01' || err?.code === '42703') {
@@ -4527,11 +4616,14 @@ export async function resequenceServerDocuments(
 
     const plan = rows.map((r, idx) => {
       const seqNum = startNumber + idx;
-      const newNo = formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: seqNum });
+      const newNo = spec.integerNo
+        ? String(seqNum)
+        : formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: seqNum });
       return {
         id: String(r.id),
         oldNo: String(r.doc_no || ''),
         newNo,
+        seqNum,
         date: String(r.eff_date || ''),
       };
     });
@@ -4581,7 +4673,7 @@ export async function resequenceServerDocuments(
       const ch = changedRows[i];
       await client.query(
         `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
-        [`__RSQ_${stageToken}_${i}`, ch.id, branchId]
+        [spec.integerNo ? -(1_000_000 + i) : `__RSQ_${stageToken}_${i}`, ch.id, branchId]
       );
     }
 
@@ -4589,7 +4681,7 @@ export async function resequenceServerDocuments(
     for (const ch of changedRows) {
       await client.query(
         `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
-        [ch.newNo, ch.id, branchId]
+        [spec.integerNo ? ch.seqNum : ch.newNo, ch.id, branchId]
       );
     }
 

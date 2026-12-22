@@ -6268,8 +6268,24 @@ async function syncPosInvoiceToTreasuryReceipt(
     const posTerminals = Array.isArray(loaded.collections.posTerminals)
       ? (loaded.collections.posTerminals as Array<{ id: string; bankAccountId?: string }>)
       : [];
+    const existingReceipts = Array.isArray(loaded.collections.treasuryReceipts)
+      ? (loaded.collections.treasuryReceipts as Array<{ id?: string; receiptNo?: string }>)
+      : [];
     const receiptRecord = buildTreasuryReceiptFromPosInvoice(periodId, inv, posTerminals);
     if (!receiptRecord) return null;
+
+    const existingMirrored = existingReceipts.find((r) => r && r.id === receiptRecord.id);
+    if (existingMirrored?.receiptNo) {
+      receiptRecord.receiptNo = existingMirrored.receiptNo;
+    } else {
+      try {
+        const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+        const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'treasury_receipt');
+        if (alloc?.docNo) receiptRecord.receiptNo = alloc.docNo;
+      } catch {
+        // Fallback to POS- prefixed receiptNo
+      }
+    }
 
     const syncRes = await syncCollectionsDeltaToPg(
       systemActor,
@@ -7012,6 +7028,8 @@ export interface UpsertExternalPosInvoiceInput {
   notes?: string | null;
   linkedTreasuryReceiptId?: string | null;
   linkedTreasuryReceiptNo?: string | null;
+  /** When true, newly inserted invoices allocate their invoice_no from ERP unique document numbering while storing the external reference in external_source_code. */
+  useDocSequence?: boolean;
 }
 
 /**
@@ -7043,9 +7061,10 @@ export async function upsertExternalPosInvoice(
         i.externalSourceId === input.externalSourceId
     );
     const existing = existingIdx >= 0 ? localOps.posInvoices[existingIdx] : undefined;
+    const resolvedInvoiceNo = existing?.invoiceNo || input.invoiceNo;
     const record: PosInvoiceRecord = {
       id: existing?.id || deterministicId,
-      invoiceNo: input.invoiceNo,
+      invoiceNo: resolvedInvoiceNo,
       branchId,
       periodId,
       shiftId: null,
@@ -7124,6 +7143,7 @@ export async function upsertExternalPosInvoice(
   const linkedReceiptNo = existing?.linkedTreasuryReceiptNo || input.linkedTreasuryReceiptNo || null;
 
   if (existing) {
+    const preservedInvoiceNo = existing.invoiceNo || input.invoiceNo;
     const res = await pool.query(
       `UPDATE pos_invoices SET
          invoice_no = $1,
@@ -7157,7 +7177,7 @@ export async function upsertExternalPosInvoice(
        WHERE id = $28 AND branch_id = $29
        RETURNING *`,
       [
-        input.invoiceNo,
+        preservedInvoiceNo,
         input.status,
         sourceLabel,
         input.externalSourceCode || input.invoiceNo,
@@ -7189,6 +7209,17 @@ export async function upsertExternalPosInvoice(
       ]
     );
     return { invoice: mapPosInvoiceRow(res.rows[0]), created: false, updated: true };
+  }
+
+  let insertInvoiceNo = input.invoiceNo;
+  if (input.useDocSequence) {
+    try {
+      const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'sale_invoice');
+      if (alloc?.docNo) insertInvoiceNo = alloc.docNo;
+    } catch {
+      // Fallback to provided invoiceNo if sequence allocation fails
+    }
   }
 
   const history = [{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }];
@@ -7246,7 +7277,7 @@ export async function upsertExternalPosInvoice(
      RETURNING *`,
     [
       deterministicId,
-      input.invoiceNo,
+      insertInvoiceNo,
       branchId,
       periodId,
       input.status,
@@ -7298,12 +7329,14 @@ export async function upsertExternalPosInvoicesBulk(
   actor?: AuthUserLike
 ): Promise<{
   idByExternalSourceId: Map<string, string>;
+  invoiceNoByExternalSourceId: Map<string, string>;
   createdCount: number;
   updatedCount: number;
 }> {
   const idByExternalSourceId = new Map<string, string>();
+  const invoiceNoByExternalSourceId = new Map<string, string>();
   if (!inputs || inputs.length === 0) {
-    return { idByExternalSourceId, createdCount: 0, updatedCount: 0 };
+    return { idByExternalSourceId, invoiceNoByExternalSourceId, createdCount: 0, updatedCount: 0 };
   }
 
   // Deduplicate inputs by (sourceSystem, externalSourceId), preserving the latest occurrence
@@ -7314,7 +7347,7 @@ export async function upsertExternalPosInvoicesBulk(
   }
   const uniqueInputs = Array.from(dedupMap.values());
   if (uniqueInputs.length === 0) {
-    return { idByExternalSourceId, createdCount: 0, updatedCount: 0 };
+    return { idByExternalSourceId, invoiceNoByExternalSourceId, createdCount: 0, updatedCount: 0 };
   }
 
   const { pg, pool } = await getOpsPool(branchId);
@@ -7324,10 +7357,11 @@ export async function upsertExternalPosInvoicesBulk(
     for (const inp of uniqueInputs) {
       const res = await upsertExternalPosInvoice(branchId, periodId, inp, actor);
       idByExternalSourceId.set(inp.externalSourceId, res.invoice.id);
+      invoiceNoByExternalSourceId.set(inp.externalSourceId, res.invoice.invoiceNo);
       if (res.created) createdCount++;
       else updatedCount++;
     }
-    return { idByExternalSourceId, createdCount, updatedCount };
+    return { idByExternalSourceId, invoiceNoByExternalSourceId, createdCount, updatedCount };
   }
 
   const actorStr = actorName(actor);
@@ -7439,7 +7473,44 @@ export async function upsertExternalPosInvoicesBulk(
     const toUpdateMap = new Map<string, PreparedRow>();
     const toInsertMap = new Map<string, PreparedRow>();
 
+    // Pre-allocate unique ERP document numbers in ONE O(1) batch for newly inserted invoices
     const periodPrefix = clampStr(periodId, 40);
+    let newSaleSeqCount = 0;
+    for (const input of uniqueInputs) {
+      if (!input.useDocSequence) continue;
+      const extKey = `${input.sourceSystem}:${input.externalSourceId}`;
+      const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
+      const defaultDeterministicId = `${input.sourceSystem === 'sepidar' ? 'sep-posinv' : 'onl-posinv'}-${periodPrefix}-${input.externalSourceId}`.slice(
+        0,
+        120
+      );
+      const existing =
+        existingByExtKey.get(extKey) ||
+        existingBySourceKey.get(sourceKey) ||
+        existingById.get(defaultDeterministicId);
+      if (!existing) {
+        newSaleSeqCount++;
+      }
+    }
+
+    let allocatedSaleNos: string[] = [];
+    if (newSaleSeqCount > 0) {
+      try {
+        const { allocateFormattedDocumentNumbersBatch } = await import('./erpSuiteRepo.ts');
+        const batchRes = await allocateFormattedDocumentNumbersBatch(
+          branchId,
+          periodId,
+          'sale_invoice',
+          newSaleSeqCount,
+          client
+        );
+        allocatedSaleNos = batchRes.docNos;
+      } catch (seqErr: any) {
+        console.warn('[upsertExternalPosInvoicesBulk] Sequence batch fallback:', seqErr?.message || seqErr);
+      }
+    }
+    let saleSeqCursor = 0;
+
     for (const input of uniqueInputs) {
       const extKey = `${input.sourceSystem}:${input.externalSourceId}`;
       const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
@@ -7455,8 +7526,18 @@ export async function upsertExternalPosInvoicesBulk(
       const sourceLabel = input.sourceLabel || getSourceLabelForSystem(input.sourceSystem);
       const normDate = normalizeAccountingJalaliDate(input.saleDate) || input.saleDate;
       const normTime = clampStr(input.saleTime || '12:00', 16);
+
+      // Existing records ALWAYS preserve their previously assigned ERP invoiceNo;
+      // new records with useDocSequence receive the unique ERP formatted number while storing
+      // the external reference in external_source_code.
+      let desiredInvoiceNo = existing?.invoiceNo || input.invoiceNo;
+      if (!existing && input.useDocSequence) {
+        const allocated = allocatedSaleNos[saleSeqCursor++];
+        if (allocated) desiredInvoiceNo = allocated;
+      }
+
       const safeInvoiceNo = resolveSafeInvoiceNo(
-        input.invoiceNo,
+        desiredInvoiceNo,
         deterministicId,
         input.externalSourceId,
         existing?.invoiceNo
@@ -7498,6 +7579,7 @@ export async function upsertExternalPosInvoicesBulk(
       };
 
       idByExternalSourceId.set(input.externalSourceId, deterministicId);
+      invoiceNoByExternalSourceId.set(input.externalSourceId, safeInvoiceNo);
       if (existing) toUpdateMap.set(deterministicId, prepared);
       else toInsertMap.set(deterministicId, prepared);
     }
@@ -7706,6 +7788,7 @@ export async function upsertExternalPosInvoicesBulk(
     await client.query('COMMIT');
     return {
       idByExternalSourceId,
+      invoiceNoByExternalSourceId,
       createdCount: toInsert.length,
       updatedCount: toUpdate.length,
     };

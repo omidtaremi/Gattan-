@@ -138,6 +138,19 @@ export async function syncClientDocSequenceLastValueApi(
   );
 }
 
+export async function allocateNextDocumentNumberApi(
+  periodId: string,
+  docType: ErpDocumentType,
+  branchId?: string,
+  minFloor?: number
+) {
+  return suiteFetch<{ ok: boolean; docNo: string; seqNumber: number }>(
+    '/api/erp-suite/doc-sequences/next',
+    { method: 'POST', body: JSON.stringify({ docType, periodId, minFloor }) },
+    branchId
+  );
+}
+
 // 1b. Chart of Accounts (گروه / کل / معین / تفصیلی) Numbering
 export async function fetchCoaNumberingConfigApi(branchId?: string) {
   return suiteFetch<{ ok: boolean; config: ErpCoaNumberingConfig }>(

@@ -89,6 +89,10 @@ import {
   getSepidarAutoSyncJobStatus,
   startSepidarAutoSyncJob,
 } from './sepidarAutoSyncEngine.ts';
+import {
+  executeSepidarPeriodPurge,
+  previewSepidarPeriodPurge,
+} from './sepidarPeriodPurge.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -1970,7 +1974,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
-        const job = getSepidarAutoSyncJobStatus(branchId);
+        const job = await getSepidarAutoSyncJobStatus(branchId);
         res.json({ ok: true, job });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت وضعیت همگام‌سازی خودکار سپیدار' });
@@ -2048,6 +2052,84 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار' });
+      }
+    }
+  );
+
+  // 19) Global Period-Scoped Purge of Sepidar-Imported ERP Data (Admin only: preview + execute)
+  app.post(
+    '/api/sepidar/period-purge/preview',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const preview = await previewSepidarPeriodPurge({
+          branchId,
+          options: {
+            periodId: String(body.periodId || '').trim(),
+            purgeSalesInvoices: body.purgeSalesInvoices !== false,
+            purgePurchaseInvoices: body.purgePurchaseInvoices !== false,
+            purgeTreasuryReceipts: body.purgeTreasuryReceipts !== false,
+            purgeTreasuryPayments: body.purgeTreasuryPayments !== false,
+            purgeSettlements: body.purgeSettlements !== false,
+            purgeImportedArchive: body.purgeImportedArchive !== false,
+            purgeMasterData: Boolean(body.purgeMasterData),
+            purgeAccountingDrafts: Boolean(body.purgeAccountingDrafts),
+            purgeStagingAndCheckpoints: Boolean(body.purgeStagingAndCheckpoints),
+          },
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          error: err?.message || 'خطا در تهیه پیش‌نمایش پاک‌سازی سراسری اطلاعات سپیدار',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/period-purge/execute',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const result = await executeSepidarPeriodPurge({
+          branchId,
+          options: {
+            periodId: String(body.periodId || '').trim(),
+            purgeSalesInvoices: body.purgeSalesInvoices !== false,
+            purgePurchaseInvoices: body.purgePurchaseInvoices !== false,
+            purgeTreasuryReceipts: body.purgeTreasuryReceipts !== false,
+            purgeTreasuryPayments: body.purgeTreasuryPayments !== false,
+            purgeSettlements: body.purgeSettlements !== false,
+            purgeImportedArchive: body.purgeImportedArchive !== false,
+            purgeMasterData: Boolean(body.purgeMasterData),
+            purgeAccountingDrafts: Boolean(body.purgeAccountingDrafts),
+            purgeStagingAndCheckpoints: Boolean(body.purgeStagingAndCheckpoints),
+          },
+          confirmPurge: body.confirmPurge === true,
+          confirmPhrase: typeof body.confirmPhrase === 'string' ? body.confirmPhrase : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, result });
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          error: err?.message || 'خطا در اجرای پاک‌سازی سراسری اطلاعات سپیدار در دوره',
+        });
       }
     }
   );

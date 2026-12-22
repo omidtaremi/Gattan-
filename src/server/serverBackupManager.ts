@@ -19,11 +19,11 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import type { Pool } from 'pg';
 import {
-  exportFullDatabaseFromPg,
   getPgPoolAsync,
   getPublicBranchesFromPg,
   importStreamedCollectionsToPg,
   isPostgresModeActive,
+  streamExportBranchCollectionsFromPg,
 } from './pgDb.ts';
 import {
   streamSplitBackupFile,
@@ -921,8 +921,10 @@ export async function createServerBackupOnDisk(options: {
     }
   }
 
-  options.onProgress?.({ stage: 'استخراج کالکشن‌های اصلی ERP', percent: 15 });
-  const exported = await exportFullDatabaseFromPg(options.actor, options.ipAddress, branchId);
+  // Resolve branch name cleanly before opening the output stream
+  const branchesList = await getPublicBranchesFromPg().catch(() => []);
+  const matchedBranch = branchesList.find((b) => b.id === branchId);
+  const resolvedBranchName = matchedBranch?.name || branchId;
 
   const { rows: tblRows } = await branchPool.query<{ table_name: string }>(
     `SELECT table_name FROM information_schema.tables
@@ -935,7 +937,7 @@ export async function createServerBackupOnDisk(options: {
 
   const now = new Date();
   const tehran = getTehranClockParts(now);
-  const safeBranchSlug = exported.branchId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeBranchSlug = branchId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const kindTagMap: Record<ServerBackupKind, string> = {
     manual: 'manual',
     scheduled_0600: '0600',
@@ -966,15 +968,23 @@ export async function createServerBackupOnDisk(options: {
 
   let relationalTablesCount = 0;
   let relationalRowsCount = 0;
+  let streamedMeta = {
+    branchId,
+    branchName: resolvedBranchName,
+    collectionsCount: 0,
+    itemsCount: 0,
+    productsCount: 0,
+    personnelCount: 0,
+  };
 
   try {
-    // 1) Stream envelope header + collections object key-by-key to avoid giant peak string allocation
+    // 1) Stream envelope header + collections object key-by-key via PostgreSQL server-side cursors (O(1) RAM)
     const headerMeta = {
       format: 'gatan-db-backup',
       version: '3.1',
       kind: options.kind,
-      branchId: exported.branchId,
-      branchName: exported.branchName,
+      branchId,
+      branchName: resolvedBranchName,
       createdAt: now.toISOString(),
       tehranTime: tehran.fullLabel,
       createdBy: options.actor.username || 'system',
@@ -985,12 +995,23 @@ export async function createServerBackupOnDisk(options: {
     const headerJson = JSON.stringify(headerMeta);
     await writeJsonText(`${headerJson.slice(0, -1)},"database":{`);
 
-    const dbEntries = Object.entries(exported.database || {});
-    for (let i = 0; i < dbEntries.length; i++) {
-      const [k, v] = dbEntries[i];
-      const prefix = i === 0 ? '' : ',';
-      await writeJsonText(`${prefix}${JSON.stringify(k)}:${JSON.stringify(v)}`);
-    }
+    options.onProgress?.({ stage: 'استخراج جریانی کالکشن‌های اصلی ERP', percent: 10 });
+    streamedMeta = await streamExportBranchCollectionsFromPg({
+      actor: options.actor,
+      ipAddress: options.ipAddress,
+      branchId,
+      writeJsonText,
+      onProgress: ({ index, total, collectionKey, rowsWritten }) => {
+        const pct = 10 + Math.round((index / Math.max(1, total)) * 15);
+        options.onProgress?.({
+          stage: 'استخراج جریانی کالکشن‌های اصلی ERP',
+          percent: Math.min(24, pct),
+          detail: rowsWritten
+            ? `${collectionKey} (${rowsWritten.toLocaleString('fa-IR')} رکورد · ${index}/${total})`
+            : `${collectionKey} (${index}/${total})`,
+        });
+      },
+    });
     await writeJsonText('},"relationalTables":{');
 
     // 2) Stream each relational table directly into gzip using a PostgreSQL server-side cursor
@@ -1072,12 +1093,12 @@ export async function createServerBackupOnDisk(options: {
     }
 
     const stats = {
-      collectionsCount: dbEntries.length,
+      collectionsCount: streamedMeta.collectionsCount,
       relationalTablesCount,
       relationalRowsCount,
-      items: Array.isArray((exported.database as any)?.items) ? (exported.database as any).items.length : 0,
-      products: Array.isArray((exported.database as any)?.products) ? (exported.database as any).products.length : 0,
-      personnel: Array.isArray((exported.database as any)?.personnel) ? (exported.database as any).personnel.length : 0,
+      items: streamedMeta.itemsCount,
+      products: streamedMeta.productsCount,
+      personnel: streamedMeta.personnelCount,
     };
 
     await writeJsonText(`},"stats":${JSON.stringify(stats)}}`);
@@ -1092,8 +1113,8 @@ export async function createServerBackupOnDisk(options: {
     const meta: ServerBackupMetaEntry = {
       filename,
       kind: options.kind,
-      branchId: exported.branchId,
-      branchName: exported.branchName,
+      branchId: streamedMeta.branchId,
+      branchName: streamedMeta.branchName,
       sizeBytes: finalStat.size,
       createdAt: now.toISOString(),
       createdBy: options.actor.username || 'system',
@@ -1112,7 +1133,7 @@ export async function createServerBackupOnDisk(options: {
     const state = readSchedulerState();
     state.lastFingerprintByBranch = {
       ...(state.lastFingerprintByBranch || {}),
-      [exported.branchId]: fingerprint,
+      [streamedMeta.branchId]: fingerprint,
     };
     writeSchedulerState(state);
 

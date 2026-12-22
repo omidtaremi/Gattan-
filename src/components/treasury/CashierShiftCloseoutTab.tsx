@@ -17,6 +17,11 @@ import {
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
 import { getReceiptPaymentLines } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
@@ -211,8 +216,12 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
 
   const handleOpenNew = () => {
     setEditingCloseout(null);
-    const seq = (closeouts.length + 1).toString().padStart(3, '0');
-    setCloseoutNo(`CLS-140501-${seq}`);
+    const existingNos = (db.cashierShiftCloseouts || []).map((c) => c.closeoutNo);
+    const initialNo = buildNextDocNumberSync('treasury_shift_closeout', activePeriodId, existingNos);
+    setCloseoutNo(initialNo);
+    void previewNextDocNumber('treasury_shift_closeout', activePeriodId, existingNos).then((previewNo) => {
+      setCloseoutNo((prev) => (prev === initialNo ? previewNo : prev));
+    });
     const today = getTodayJalali();
     setDate(today);
     setShift('morning');
@@ -305,7 +314,7 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cashierName.trim()) {
       alert('لطفاً صندوق‌دار و صندوق مربوطه را مشخص فرمایید.');
@@ -314,6 +323,15 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
 
     const currentList = db.cashierShiftCloseouts || [];
     let updatedList: CashierShiftCloseout[];
+
+    let finalCloseoutNo = closeoutNo.trim();
+    if (!editingCloseout) {
+      const existingNos = currentList.map((c) => c.closeoutNo);
+      const expectedAuto = buildNextDocNumberSync('treasury_shift_closeout', activePeriodId, existingNos);
+      if (!finalCloseoutNo || finalCloseoutNo === expectedAuto || existingNos.includes(finalCloseoutNo)) {
+        finalCloseoutNo = await allocateNextDocNumber('treasury_shift_closeout', activePeriodId, existingNos);
+      }
+    }
 
     const finalDiff = (Number(actualCashCount) || 0) - expectedCash;
     let finalStatus = status;
@@ -324,7 +342,7 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
     const closeoutObj: CashierShiftCloseout = {
       id: editingCloseout ? editingCloseout.id : nextSimpleId(currentList, getPrefixForCollection('cashierShiftCloseouts')),
       periodId: activePeriodId,
-      closeoutNo: closeoutNo.trim(),
+      closeoutNo: finalCloseoutNo,
       date,
       shift,
       cashierId,

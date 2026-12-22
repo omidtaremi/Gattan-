@@ -17,6 +17,11 @@ import {
 import TreasuryDateFilterBar from './TreasuryDateFilterBar';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
+import {
   buildUnifiedReceiptFieldsFromLines,
   createDefaultPaymentLine,
   formatReceiptMethodLabelFa,
@@ -181,8 +186,12 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
   const handleOpenNew = () => {
     setEditingReceipt(null);
     setFormError(null);
-    const seq = (receipts.length + 1).toString().padStart(3, '0');
-    setReceiptNo(`REC-140501-${seq}`);
+    const existingNos = (db.treasuryReceipts || []).map((r) => r.receiptNo);
+    const initialNo = buildNextDocNumberSync('treasury_receipt', activePeriodId, existingNos);
+    setReceiptNo(initialNo);
+    void previewNextDocNumber('treasury_receipt', activePeriodId, existingNos).then((previewNo) => {
+      setReceiptNo((prev) => (prev === initialNo ? previewNo : prev));
+    });
     setDate(getTodayJalali());
     setTime(new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }));
     setCounterpartyType('customer');
@@ -233,7 +242,7 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
@@ -259,11 +268,20 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
     const currentList = db.treasuryReceipts || [];
     let updatedList: TreasuryReceipt[];
 
+    let finalReceiptNo = receiptNo.trim();
+    if (!editingReceipt) {
+      const existingNos = currentList.map((r) => r.receiptNo);
+      const expectedAuto = buildNextDocNumberSync('treasury_receipt', activePeriodId, existingNos);
+      if (!finalReceiptNo || finalReceiptNo === expectedAuto || existingNos.includes(finalReceiptNo)) {
+        finalReceiptNo = await allocateNextDocNumber('treasury_receipt', activePeriodId, existingNos);
+      }
+    }
+
     const receiptObj: TreasuryReceipt = {
       ...(editingReceipt || {}),
       id: editingReceipt ? editingReceipt.id : nextSimpleId(currentList, getPrefixForCollection('treasuryReceipts')),
       periodId: activePeriodId,
-      receiptNo: receiptNo.trim(),
+      receiptNo: finalReceiptNo,
       date,
       time,
       counterpartyType,

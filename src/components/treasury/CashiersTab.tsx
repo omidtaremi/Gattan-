@@ -15,6 +15,11 @@ import {
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
+import {
   KpiStrip,
   UnifiedToolbar,
   UnifiedFilterBar,
@@ -118,8 +123,12 @@ export default function CashiersTab({ db, onUpdateDb, activePeriodId, askConfirm
 
   const handleOpenNew = () => {
     setEditingCashier(null);
-    const nextNum = (cashiers.length + 101).toString();
-    setCode(`CSHR-${nextNum}`);
+    const existingCodes = (db.cashiers || []).map((c) => c.code);
+    const initialCode = buildNextDocNumberSync('treasury_cashier', activePeriodId, existingCodes);
+    setCode(initialCode);
+    void previewNextDocNumber('treasury_cashier', activePeriodId, existingCodes).then((previewCode) => {
+      setCode((prev) => (prev === initialCode ? previewCode : prev));
+    });
     setFullName('');
     setNationalId('');
     setPhone('');
@@ -159,7 +168,7 @@ export default function CashiersTab({ db, onUpdateDb, activePeriodId, askConfirm
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !code.trim()) {
       alert('لطفاً نام کامل و کد صندوق‌دار را وارد نمایید.');
@@ -186,10 +195,16 @@ export default function CashiersTab({ db, onUpdateDb, activePeriodId, askConfirm
         notes: notes.trim()
       } : c);
     } else {
+      const existingCodes = currentList.map((c) => c.code);
+      let finalCode = code.trim();
+      const expectedAuto = buildNextDocNumberSync('treasury_cashier', activePeriodId, existingCodes);
+      if (!finalCode || finalCode === expectedAuto || existingCodes.includes(finalCode)) {
+        finalCode = await allocateNextDocNumber('treasury_cashier', activePeriodId, existingCodes);
+      }
       const newCashier: Cashier = {
         id: nextSimpleId(currentList, getPrefixForCollection('cashiers')),
         periodId: activePeriodId,
-        code: code.trim(),
+        code: finalCode,
         fullName: fullName.trim(),
         nationalId: nationalId.trim(),
         phone: phone.trim(),

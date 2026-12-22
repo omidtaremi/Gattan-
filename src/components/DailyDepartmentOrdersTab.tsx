@@ -37,6 +37,7 @@ import {
   Building2,
   Receipt,
 } from 'lucide-react';
+import { allocateNextDocNumber } from '../services/documentNumberingClient';
 import type {
   AppDatabase,
   DailyDepartmentOrder,
@@ -674,7 +675,7 @@ export default function DailyDepartmentOrdersTab({
     return `${prefix}${String(maxSeq + 1).padStart(2, '0')}`;
   };
 
-  const handleSaveOrder = () => {
+  const handleSaveOrder = async () => {
     const cleanDate = normalizeJalaliDate(formDate);
     if (!cleanDate) {
       setFormError('انتخاب تاریخ سفارش الزامی است.');
@@ -741,7 +742,11 @@ export default function DailyDepartmentOrdersTab({
       toast.success(`سفارش روزانه ${toPersianDigits(updatedOrder.orderNumber)} با موفقیت ویرایش شد.`);
     } else {
       const newId = nextSimpleId(allOrders, 'ddo');
-      const orderNumber = generateNextOrderNumber(cleanDate);
+      const orderNumber = await allocateNextDocNumber(
+        'daily_production_order',
+        activePeriodId,
+        allOrders.map((o) => o.orderNumber)
+      );
       const syncedTracking = syncDepartmentTracking(builtItems, {});
       const newOrder: DailyDepartmentOrder = {
         id: newId,

@@ -17,6 +17,11 @@ import {
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
+import {
   KpiStrip,
   UnifiedToolbar,
   UnifiedFilterBar,
@@ -121,8 +126,14 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
 
   const handleOpenNew = () => {
     setEditingBarter(null);
-    const seq = (barters.length + 1).toString().padStart(3, '0');
-    setBarterNo(`BTR-1405-${seq}`);
+    const existingBarterNos = (db.barterTransactions || []).map((b) => b.barterNo);
+    const existingContractNos = (db.barterTransactions || []).map((b) => b.contractNo);
+    const initialBarterNo = buildNextDocNumberSync('treasury_barter', activePeriodId, existingBarterNos);
+    const initialContractNo = buildNextDocNumberSync('treasury_barter_contract', activePeriodId, existingContractNos);
+    setBarterNo(initialBarterNo);
+    void previewNextDocNumber('treasury_barter', activePeriodId, existingBarterNos).then((previewNo) => {
+      setBarterNo((prev) => (prev === initialBarterNo ? previewNo : prev));
+    });
     setDate(getTodayJalali());
     setPartyAType('customer');
     setPartyAId(customers[0]?.id || '');
@@ -134,7 +145,10 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
     setItemsDescription('تحویل محصولات نهایی در قبال دریافت مواد اولیه');
     setSettlementDiffAmount(0);
     setSettlementDiffMethod('on_account');
-    setContractNo(`CTR-BTR-${seq}`);
+    setContractNo(initialContractNo);
+    void previewNextDocNumber('treasury_barter_contract', activePeriodId, existingContractNos).then((previewNo) => {
+      setContractNo((prev) => (prev === initialContractNo ? previewNo : prev));
+    });
     setDescription('');
     setStatus('completed');
     setActiveSubView('form');
@@ -182,7 +196,7 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!partyAName.trim() || !partyBName.trim() || amount <= 0) {
       alert('لطفاً مشخصات هر دو طرف تهاتر و مبلغ معتبر را وارد فرمایید.');
@@ -192,10 +206,25 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
     const currentList = db.barterTransactions || [];
     let updatedList: BarterTransaction[];
 
+    let finalBarterNo = barterNo.trim();
+    let finalContractNo = contractNo.trim();
+    if (!editingBarter) {
+      const existingBarterNos = currentList.map((b) => b.barterNo);
+      const expectedBarterAuto = buildNextDocNumberSync('treasury_barter', activePeriodId, existingBarterNos);
+      if (!finalBarterNo || finalBarterNo === expectedBarterAuto || existingBarterNos.includes(finalBarterNo)) {
+        finalBarterNo = await allocateNextDocNumber('treasury_barter', activePeriodId, existingBarterNos);
+      }
+      const existingContractNos = currentList.map((b) => b.contractNo);
+      const expectedContractAuto = buildNextDocNumberSync('treasury_barter_contract', activePeriodId, existingContractNos);
+      if (!finalContractNo || finalContractNo === expectedContractAuto || existingContractNos.includes(finalContractNo)) {
+        finalContractNo = await allocateNextDocNumber('treasury_barter_contract', activePeriodId, existingContractNos);
+      }
+    }
+
     const barterObj: BarterTransaction = {
       id: editingBarter ? editingBarter.id : nextSimpleId(currentList, getPrefixForCollection('barterTransactions')),
       periodId: activePeriodId,
-      barterNo: barterNo.trim(),
+      barterNo: finalBarterNo,
       date,
       partyAType,
       partyAId: partyAId || undefined,
@@ -207,7 +236,7 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
       itemsDescription: itemsDescription.trim(),
       settlementDiffAmount: Number(settlementDiffAmount) || 0,
       settlementDiffMethod,
-      contractNo: contractNo.trim(),
+      contractNo: finalContractNo,
       description: description.trim(),
       registeredBy: 'مدیر کل سامانه گاتان',
       status,

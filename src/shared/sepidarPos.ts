@@ -2560,6 +2560,80 @@ export interface SepidarAutoSyncRunResult {
   message: string;
 }
 
+export interface SepidarPeriodPurgeOptions {
+  periodId: string;
+  purgeSalesInvoices: boolean;
+  purgePurchaseInvoices: boolean;
+  purgeTreasuryReceipts: boolean;
+  purgeTreasuryPayments: boolean;
+  purgeSettlements: boolean;
+  purgeImportedArchive: boolean;
+  purgeMasterData: boolean;
+  purgeAccountingDrafts: boolean;
+  purgeStagingAndCheckpoints: boolean;
+  resetDocSequences?: boolean;
+}
 
+export const DEFAULT_SEPIDAR_PERIOD_PURGE_OPTIONS: Omit<SepidarPeriodPurgeOptions, 'periodId'> = {
+  purgeSalesInvoices: true,
+  purgePurchaseInvoices: true,
+  purgeTreasuryReceipts: true,
+  purgeTreasuryPayments: true,
+  purgeSettlements: true,
+  purgeImportedArchive: true,
+  purgeMasterData: false,
+  purgeAccountingDrafts: false,
+  purgeStagingAndCheckpoints: false,
+  resetDocSequences: false,
+};
 
+export interface SepidarPeriodPurgeCounts {
+  posInvoices: number;
+  salesTransactions: number;
+  productSales: number;
+  purchaseInvoices: number;
+  treasuryReceipts: number;
+  treasuryPayments: number;
+  counterpartySettlements: number;
+  importedDocuments: number;
+  transferHistory: number;
+  stagingResetToPending: number;
+  productsDeleted: number;
+  productsUnlinked: number;
+  protectedProductsSkipped: number;
+  customersDeleted: number;
+  customersUnlinked: number;
+  suppliersDeleted: number;
+  suppliersUnlinked: number;
+  bankAccountsDeleted: number;
+  bankAccountsUnlinked: number;
+  cashDrawersDeleted: number;
+  cashDrawersUnlinked: number;
+  posTerminalsDeleted: number;
+  posTerminalsUnlinked: number;
+  accountingDraftVouchers: number;
+  accountingPostLinks: number;
+  accountingLockedVouchersSkipped: number;
+  stagingRecordsDeleted: number;
+  syncCheckpointsDeleted: number;
+  docSequencesReset?: number;
+  totalOperationalDeleted: number;
+  totalMastersDeleted: number;
+  totalMastersUnlinked: number;
+}
 
+export interface SepidarPeriodPurgePreview {
+  branchId: string;
+  periodId: string;
+  periodName: string;
+  options: SepidarPeriodPurgeOptions;
+  counts: SepidarPeriodPurgeCounts;
+  warnings: string[];
+  hasAnyTarget: boolean;
+}
+
+export interface SepidarPeriodPurgeResult extends SepidarPeriodPurgePreview {
+  executedAt: string;
+  touchedCollections: string[];
+  message: string;
+}

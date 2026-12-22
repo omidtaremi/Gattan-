@@ -258,32 +258,83 @@ function sliceStringSafely(text: string, maxChars: number): string[] {
   return parts;
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  options?: { timeoutMs?: number; maxRetries?: number; retryDelayMs?: number }
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const maxRetries = options?.maxRetries ?? 2;
+  const baseDelayMs = options?.retryDelayMs ?? 600;
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      clearTimeout(timer);
+      if (TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * (attempt + 1)));
+        continue;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('خطای شبکه در ارتباط با سرور');
+}
+
 export async function fetchPostgresStatus(
   branchId?: string,
   options?: { light?: boolean }
 ): Promise<ServerDbStatus> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const targetBranch = branchId || getSyncBranchId();
     const qs = options?.light ? '?light=1' : '';
-    const res = await fetch(`/api/db/status${qs}`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'X-Branch-Id': targetBranch,
+    const res = await fetchWithTransientRetry(
+      `/api/db/status${qs}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-Branch-Id': targetBranch,
+        },
+        cache: 'no-store',
       },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+      { timeoutMs: 12_000, maxRetries: 1, retryDelayMs: 650 }
+    );
+    const data = await res.json().catch(() => null);
     if (!res.ok) {
-      return { mode: 'local', configured: false, connected: false };
+      if (data && typeof data === 'object' && 'mode' in data) {
+        return data as ServerDbStatus;
+      }
+      return {
+        mode: 'local',
+        configured: false,
+        connected: false,
+        error: `HTTP ${res.status}`,
+      };
     }
-    const data = await res.json();
-    return data as ServerDbStatus;
-  } catch {
-    clearTimeout(timer);
-    return { mode: 'local', configured: false, connected: false };
+    if (data && typeof data === 'object' && 'mode' in data) {
+      return data as ServerDbStatus;
+    }
+    return { mode: 'local', configured: false, connected: false, error: 'پاسخ نامعتبر از سرور' };
+  } catch (err: any) {
+    return {
+      mode: 'local',
+      configured: false,
+      connected: false,
+      error: err?.name === 'AbortError' ? 'پاسخ‌گویی سرور با تأخیر مواجه شد.' : (err?.message || 'سرور در دسترس نیست.'),
+    };
   }
 }
 
@@ -527,34 +578,51 @@ export async function loadSharedDatabaseFromPostgres(
   status?: number;
   error?: string;
 }> {
-  const params = new URLSearchParams();
-  if (keys && keys.length > 0) params.set('keys', keys.join(','));
-  if (options?.periodId) params.set('periodId', options.periodId);
-  const qs = params.toString() ? `?${params.toString()}` : '';
-  const res = await fetch(`/api/db${qs}`, {
-    method: 'GET',
-    headers: authHeaders(undefined, options?.branchId),
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  try {
+    const params = new URLSearchParams();
+    if (keys && keys.length > 0) params.set('keys', keys.join(','));
+    if (options?.periodId) params.set('periodId', options.periodId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetchWithTransientRetry(
+      `/api/db${qs}`,
+      {
+        method: 'GET',
+        headers: authHeaders(undefined, options?.branchId),
+        cache: 'no-store',
+      },
+      { timeoutMs: 60_000, maxRetries: 2, retryDelayMs: 800 }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        collections: {},
+        versions: {},
+        isEmpty: false,
+        status: res.status,
+        error: data.error || 'خطا در دریافت داده‌ها از PostgreSQL',
+      };
+    }
+    return {
+      ok: true,
+      branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
+      collections: data.collections || {},
+      versions: data.versions || {},
+      isEmpty: Boolean(data.isEmpty),
+      partialPeriodId: data.partialPeriodId,
+    };
+  } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError';
     return {
       ok: false,
       collections: {},
       versions: {},
       isEmpty: false,
-      status: res.status,
-      error: data.error || 'خطا در دریافت داده‌ها از PostgreSQL',
+      error: isTimeout
+        ? 'زمان دریافت اطلاعات از پایگاه داده به پایان رسید. لطفاً مجدداً تلاش کنید.'
+        : (err?.message || 'خطای شبکه در دریافت داده‌ها از PostgreSQL'),
     };
   }
-  return {
-    ok: true,
-    branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
-    collections: data.collections || {},
-    versions: data.versions || {},
-    isEmpty: Boolean(data.isEmpty),
-    partialPeriodId: data.partialPeriodId,
-  };
 }
 
 export async function fetchDatabaseDeltasFromPostgres(
@@ -571,11 +639,15 @@ export async function fetchDatabaseDeltasFromPostgres(
 }> {
   try {
     const qs = `?versions=${encodeURIComponent(JSON.stringify(clientVersions || {}))}`;
-    const res = await fetch(`/api/db/delta${qs}`, {
-      method: 'GET',
-      headers: authHeaders(undefined, branchIdOverride),
-      cache: 'no-store',
-    });
+    const res = await fetchWithTransientRetry(
+      `/api/db/delta${qs}`,
+      {
+        method: 'GET',
+        headers: authHeaders(undefined, branchIdOverride),
+        cache: 'no-store',
+      },
+      { timeoutMs: 30_000, maxRetries: 2, retryDelayMs: 700 }
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -595,12 +667,15 @@ export async function fetchDatabaseDeltasFromPostgres(
       versions: data.versions || {},
     };
   } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError';
     return {
       ok: false,
       recordDeltas: {},
       fullCollections: {},
       versions: {},
-      error: err?.message || 'خطای شبکه در دریافت تغییرات تفاضلی',
+      error: isTimeout
+        ? 'زمان بررسی تغییرات سرور به پایان رسید.'
+        : (err?.message || 'خطای شبکه در دریافت تغییرات تفاضلی'),
     };
   }
 }

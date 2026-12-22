@@ -18,6 +18,11 @@ import {
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
+import {
   KpiStrip,
   UnifiedToolbar,
   UnifiedFilterBar,
@@ -269,8 +274,12 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
 
   const handleOpenNew = () => {
     setEditingPayment(null);
-    const seq = (payments.length + 1).toString().padStart(3, '0');
-    setPaymentNo(`PAY-140501-${seq}`);
+    const existingNos = (db.treasuryPayments || []).map((p) => p.paymentNo);
+    const initialNo = buildNextDocNumberSync('treasury_payment', activePeriodId, existingNos);
+    setPaymentNo(initialNo);
+    void previewNextDocNumber('treasury_payment', activePeriodId, existingNos).then((previewNo) => {
+      setPaymentNo((prev) => (prev === initialNo ? previewNo : prev));
+    });
     setDate(getTodayJalali());
     setTime(new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }));
     setBeneficiaryType('supplier');
@@ -377,7 +386,7 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!beneficiaryName.trim() || amount <= 0) {
       alert('لطفاً نام ذینفع و مبلغ پرداختی معتبر را وارد نمایید.');
@@ -412,11 +421,20 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
       };
     }
 
+    let finalPaymentNo = paymentNo.trim();
+    if (!editingPayment) {
+      const existingNos = currentList.map((p) => p.paymentNo);
+      const expectedAuto = buildNextDocNumberSync('treasury_payment', activePeriodId, existingNos);
+      if (!finalPaymentNo || finalPaymentNo === expectedAuto || existingNos.includes(finalPaymentNo)) {
+        finalPaymentNo = await allocateNextDocNumber('treasury_payment', activePeriodId, existingNos);
+      }
+    }
+
     const paymentId = editingPayment ? editingPayment.id : nextSimpleId(currentList, getPrefixForCollection('treasuryPayments'));
     const paymentObj: TreasuryPayment = {
       id: paymentId,
       periodId: activePeriodId,
-      paymentNo: paymentNo.trim(),
+      paymentNo: finalPaymentNo,
       date,
       time,
       beneficiaryType,

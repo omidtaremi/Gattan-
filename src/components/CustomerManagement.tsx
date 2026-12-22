@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppDatabase, Customer, CustomerAddress, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
 import { 
   ArrowRight, Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
@@ -23,6 +23,12 @@ import CashbackCampaignAdminPanel from './CashbackCampaignAdminPanel';
 import CustomerPhoneDirectoryPanel from './CustomerPhoneDirectoryPanel';
 import { nextSimpleId } from '../utils/simpleId';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton, ERP_BUTTON_LABELS } from './ui/UnifiedErpUi';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  loadDocNumberingConfigsCached,
+  previewNextDocNumber,
+} from '../services/documentNumberingClient';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import { useErpFeedback } from './ui/ToastContext';
@@ -311,18 +317,18 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       });
   }, [customers, searchQuery, categoryFilter, typeFilter, sourceFilter, statusFilter, sortBy, sortOrder]);
 
-  // Suggest Next Customer Code
+  useEffect(() => {
+    void loadDocNumberingConfigsCached(activePeriodId);
+  }, [activePeriodId]);
+
+  // Suggest Next Customer Code (follows central Unique Document Numbering settings)
   const nextCustomerCode = useMemo(() => {
-    const existingNumbers = customers
-      .map(c => {
-        const num = parseInt(c.code.replace(/\D/g, ''), 10);
-        return isNaN(num) ? 0 : num;
-      })
-      .filter(n => n > 0);
-    
-    const max = existingNumbers.length > 0 ? Math.max(...existingNumbers) : 1000;
-    return `C-${max + 1}`;
-  }, [customers]);
+    return buildNextDocNumberSync(
+      'customer_profile',
+      activePeriodId,
+      customers.map((c) => c.code)
+    );
+  }, [customers, activePeriodId]);
 
   // --- FORM STATE ---
   const [formData, setFormData] = useState<Partial<Customer>>({
@@ -650,10 +656,19 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       bankAccounts: []
     });
     setActiveSubTab('form');
+    void previewNextDocNumber(
+      'customer_profile',
+      activePeriodId,
+      customers.map((c) => c.code)
+    ).then((suggested) => {
+      setFormData((prev) =>
+        !prev.code || prev.code === nextCustomerCode ? { ...prev, code: suggested } : prev
+      );
+    });
   };
 
   // Save Customer
-  const handleSaveCustomer = (e: React.FormEvent) => {
+  const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
 
     if (!formData.name?.trim()) {
@@ -672,10 +687,21 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     const isOnlineOnly = resolvedSource === 'online_store';
     const nowIso = new Date().toISOString();
 
+    const rawInputCode = (formData.code || '').trim();
+    const resolvedCustomerCode = isEdit
+      ? rawInputCode || editingCustomer.code || nextCustomerCode
+      : !rawInputCode || rawInputCode === nextCustomerCode
+        ? await allocateNextDocNumber(
+            'customer_profile',
+            activePeriodId,
+            customers.map((c) => c.code)
+          )
+        : rawInputCode;
+
     const finalCustomer: Customer = {
       id: isEdit ? editingCustomer.id : nextSimpleId(db.customers || [], 'cust'),
       periodId: activePeriodId,
-      code: formData.code?.trim() || nextCustomerCode,
+      code: resolvedCustomerCode,
       accountingCode: formData.accountingCode?.trim() || '',
       name: formData.name.trim(),
       type: formData.type || 'حقیقی',

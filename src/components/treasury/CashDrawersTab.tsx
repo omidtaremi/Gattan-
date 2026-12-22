@@ -14,6 +14,11 @@ import {
   toPersianDigits, formatWithCommas, parseNumber, printElement, matchPersianString 
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
 import { getReceiptCashDrawerInflow, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
@@ -117,7 +122,12 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
   const handleOpenNew = () => {
     setEditingDrawer(null);
     const nextNum = (drawers.length + 1).toString().padStart(2, '0');
-    setCode(`CSH-${nextNum}`);
+    const existingCodes = (db.cashDrawers || []).map((d) => d.code);
+    const initialCode = buildNextDocNumberSync('treasury_cash_drawer', activePeriodId, existingCodes);
+    setCode(initialCode);
+    void previewNextDocNumber('treasury_cash_drawer', activePeriodId, existingCodes).then((previewCode) => {
+      setCode((prev) => (prev === initialCode ? previewCode : prev));
+    });
     setName('');
     setLocation('پیشخوان فروشگاه');
     setCashierId('');
@@ -143,7 +153,7 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
     setActiveSubView('form');
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !code.trim()) {
       alert('لطفاً نام و کد صندوق را تکمیل فرمایید.');
@@ -167,10 +177,16 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
         notes: notes.trim()
       } : d);
     } else {
+      const existingCodes = currentList.map((d) => d.code);
+      let finalCode = code.trim();
+      const expectedAuto = buildNextDocNumberSync('treasury_cash_drawer', activePeriodId, existingCodes);
+      if (!finalCode || finalCode === expectedAuto || existingCodes.includes(finalCode)) {
+        finalCode = await allocateNextDocNumber('treasury_cash_drawer', activePeriodId, existingCodes);
+      }
       const newDrawer: CashDrawer = {
         id: nextSimpleId(currentList, getPrefixForCollection('cashDrawers')),
         periodId: activePeriodId,
-        code: code.trim(),
+        code: finalCode,
         name: name.trim(),
         location: location.trim(),
         cashierId: cashierId || undefined,

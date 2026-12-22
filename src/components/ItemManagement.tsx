@@ -23,6 +23,12 @@ import {
 import SearchableSelect from './SearchableSelect';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import { generateCode128SvgString, generateNextSystemBarcode } from '../utils/barcodeSvg';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  loadDocNumberingConfigsCached,
+  previewNextDocNumber,
+} from '../services/documentNumberingClient';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
 import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
 import {
@@ -92,75 +98,14 @@ export function roundTo2Decimals(val: number | undefined | null): number {
   return Math.round((val + Number.EPSILON) * 100) / 100;
 }
 
-// Intelligent item code generator: takes the last item's code, increments by +1, and ensures uniqueness
-export function generateNextItemCode(existingItems: Item[]): string {
-  if (!existingItems || existingItems.length === 0) {
-    return '1001';
-  }
-
-  const existingCodes = new Set(
-    existingItems
-      .map(i => (i.code || '').trim().toLowerCase())
-      .filter(Boolean)
+// Intelligent item code generator aligned with central Unique Document Numbering settings
+export function generateNextItemCode(existingItems: Item[], periodId?: string): string {
+  const resolvedPeriodId = periodId || existingItems[0]?.periodId || 'default';
+  return buildNextDocNumberSync(
+    'item_catalog',
+    resolvedPeriodId,
+    (existingItems || []).map((i) => i.code)
   );
-
-  // Take the last registered item in the list
-  const lastItem = existingItems[existingItems.length - 1];
-  const lastCode = (lastItem?.code || '').trim();
-
-  if (lastCode) {
-    // 1. If purely numeric: add 1 directly
-    if (/^\d+$/.test(lastCode)) {
-      const num = parseInt(lastCode, 10);
-      if (!isNaN(num)) {
-        let candidateNum = num + 1;
-        let candidate = String(candidateNum).padStart(lastCode.length, '0');
-        while (existingCodes.has(candidate.toLowerCase())) {
-          candidateNum++;
-          candidate = String(candidateNum).padStart(lastCode.length, '0');
-        }
-        return candidate;
-      }
-    }
-
-    // 2. If code has a prefix and ends with digits (e.g. "R-101", "ITM-005", "K-10")
-    const match = lastCode.match(/^(.*?)(\d+)$/);
-    if (match) {
-      const prefix = match[1];
-      const digits = match[2];
-      const num = parseInt(digits, 10);
-      if (!isNaN(num)) {
-        let candidateNum = num + 1;
-        let candidate = `${prefix}${String(candidateNum).padStart(digits.length, '0')}`;
-        while (existingCodes.has(candidate.toLowerCase())) {
-          candidateNum++;
-          candidate = `${prefix}${String(candidateNum).padStart(digits.length, '0')}`;
-        }
-        return candidate;
-      }
-    }
-  }
-
-  // 3. Fallback if last item has no numeric part: find highest numeric code or fallback
-  const numericCodes = existingItems
-    .map(i => (i.code || '').trim())
-    .filter(c => /^\d+$/.test(c))
-    .map(c => parseInt(c, 10))
-    .filter(n => !isNaN(n) && n > 0);
-
-  if (numericCodes.length > 0) {
-    let nextNum = Math.max(...numericCodes) + 1;
-    while (existingCodes.has(String(nextNum).toLowerCase())) {
-      nextNum++;
-    }
-    return String(nextNum);
-  }
-
-  let fallbackNum = Math.max(1001, existingItems.length + 1001);
-  while (existingCodes.has(String(fallbackNum).toLowerCase())) {
-    fallbackNum++;
-  }
-  return String(fallbackNum);
 }
 
 // Reusable Persian Pagination Bar Component
@@ -734,11 +679,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
   // Auto-fill suggested code when adding a new item if code is not set
   React.useEffect(() => {
+    void loadDocNumberingConfigsCached(activePeriodId);
+  }, [activePeriodId]);
+
+  React.useEffect(() => {
     if (!editingItem && (!newItem.code || newItem.code.trim() === '')) {
-      const suggested = generateNextItemCode(items);
+      const suggested = generateNextItemCode(items, activePeriodId);
       setNewItem(prev => ({ ...prev, code: suggested }));
+      void previewNextDocNumber('item_catalog', activePeriodId, items.map(i => i.code)).then((previewCode) => {
+        setNewItem(prev => (!prev.code || prev.code === suggested ? { ...prev, code: previewCode } : prev));
+      });
     }
-  }, [items, editingItem]);
+  }, [items, editingItem, activePeriodId]);
 
   // Real-time check for duplicate item code
   const activeItemCode = (editingItem ? editingItem.code : newItem.code) || '';
@@ -1060,7 +1012,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     return searchedItems.slice(start, start + catalogPageSize);
   }, [searchedItems, catalogPage, catalogPageSize]);
 
-  const handleCreateOrUpdateItem = (e: React.FormEvent) => {
+  const handleCreateOrUpdateItem = async (e: React.FormEvent) => {
     e.preventDefault();
     const isEdit = !!editingItem;
     const stableId = isEdit 
@@ -1118,6 +1070,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           : undefined,
     };
 
+    const suggestedPreviewCode = !isEdit ? generateNextItemCode(items, activePeriodId) : '';
+    const rawInputCode = (rawTarget.code || '').trim();
+    const resolvedItemCode = isEdit
+      ? rawInputCode
+      : !rawInputCode || rawInputCode === suggestedPreviewCode
+        ? await allocateNextDocNumber('item_catalog', activePeriodId, items.map(i => i.code))
+        : rawInputCode;
+
     const targetItem = isEdit
       ? {
           ...editingItem!,
@@ -1128,6 +1088,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       : ({
           ...newItem,
           ...normalizedExtendedFields,
+          code: resolvedItemCode,
           categoryId: resolvedCategoryId,
           systemBarcode: rawSystemBarcode || undefined,
           id: stableId,
@@ -1203,7 +1164,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     } else {
       updatedItems.push(targetItem);
       // Reset builder with newly computed next available code
-      const nextSuggestedCode = generateNextItemCode(updatedItems);
+      const nextSuggestedCode = generateNextItemCode(updatedItems, activePeriodId);
       setNewItem({
         code: nextSuggestedCode,
         accountId: '',
@@ -2299,7 +2260,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     setPackCountInput(0);
   };
 
-  const saveFullInvoice = () => {
+  const saveFullInvoice = async () => {
     if (!selectedSupplierId) {
       alert('انتخاب تامین کننده اجباری است.');
       return;
@@ -2313,12 +2274,20 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       return;
     }
 
+    const allocatedInvoiceNo =
+      invoiceNo.trim() ||
+      (await allocateNextDocNumber(
+        'purchase_invoice',
+        activePeriodId,
+        purchases.map((p) => p.invoiceNumber)
+      ));
+
     const newInvoice: PurchaseInvoice = {
       id: nextSimpleId(db.purchaseInvoices, 'pinv'),
       periodId: activePeriodId,
       supplierId: selectedSupplierId,
       date: invoiceDate,
-      invoiceNumber: invoiceNo || `F-${purchases.length + 1}`,
+      invoiceNumber: allocatedInvoiceNo,
       items: invoiceItems
     };
 
@@ -2982,7 +2951,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     return { qty: roundedQty, val };
   }, [countEntityKind, selectedCountProductData, selectedCountItemData, countPacks, countLoose, countUnitMode, countOpenRemainderQty]);
 
-  const createNewAudit = (e: React.FormEvent) => {
+  const createNewAudit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAuditTitle.trim()) return;
     if (!newAuditDate.trim()) {
@@ -2990,9 +2959,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       return;
     }
     const parsedYear = Number(toEnglishDigits(newAuditDate).split('/')[0]) || 1405;
+    const allocatedAuditNo = await allocateNextDocNumber(
+      'stock_count_audit',
+      activePeriodId,
+      (db.stockCountAudits || []).filter((a) => a.periodId === activePeriodId).map((a) => a.auditNo)
+    );
 
     const newAuditObj: StockCountAudit = {
       id: nextSimpleId(db.stockCountAudits, 'aud'),
+      auditNo: allocatedAuditNo,
       periodId: activePeriodId,
       title: newAuditTitle.trim(),
       date: newAuditDate,

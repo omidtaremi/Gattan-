@@ -40,18 +40,74 @@ export type ErpDocumentType =
   | 'waste_surplus'
   | 'waste_sale_invoice'
   | 'expense_voucher'
+  | 'online_order'
   | 'item_catalog'
   | 'product_catalog'
   | 'customer_profile'
   | 'supplier_profile'
   | 'customer_order'
+  | 'daily_production_order'
   | 'procurement_order'
   | 'treasury_receipt'
   | 'treasury_payment'
+  | 'treasury_barter'
+  | 'treasury_barter_contract'
+  | 'treasury_settlement'
+  | 'treasury_shift_closeout'
+  | 'treasury_cash_drawer'
+  | 'treasury_cashier'
+  | 'personnel_code'
+  | 'personnel_settlement'
   | 'stock_count_audit';
 
+export type ErpDocumentCategory = 'treasury' | 'accounting' | 'sales' | 'inventory_prod' | 'hr' | 'master';
+
+export const ERP_DOCUMENT_CATEGORY_LABELS_FA: Record<ErpDocumentCategory, string> = {
+  treasury: 'خزانه‌داری و صندوق',
+  accounting: 'حسابداری و هزینه',
+  sales: 'فروش و سفارشات',
+  inventory_prod: 'انبار، خرید و تولید',
+  hr: 'منابع انسانی و پرسنل',
+  master: 'اطلاعات پایه و کدینگ',
+};
+
+export const ERP_DOCUMENT_TYPE_CATEGORY: Record<ErpDocumentType, ErpDocumentCategory> = {
+  sale_invoice: 'sales',
+  online_order: 'sales',
+  customer_order: 'sales',
+  purchase_invoice: 'inventory_prod',
+  purchase_receipt: 'inventory_prod',
+  procurement_order: 'inventory_prod',
+  inventory_issue: 'inventory_prod',
+  warehouse_transfer: 'inventory_prod',
+  production_order: 'inventory_prod',
+  production_receipt: 'inventory_prod',
+  daily_production_order: 'inventory_prod',
+  stock_count: 'inventory_prod',
+  stock_count_audit: 'inventory_prod',
+  waste_surplus: 'inventory_prod',
+  waste_sale_invoice: 'inventory_prod',
+  journal_voucher: 'accounting',
+  expense_voucher: 'accounting',
+  treasury_receipt: 'treasury',
+  treasury_payment: 'treasury',
+  treasury_barter: 'treasury',
+  treasury_barter_contract: 'treasury',
+  treasury_settlement: 'treasury',
+  treasury_shift_closeout: 'treasury',
+  treasury_cash_drawer: 'treasury',
+  treasury_cashier: 'treasury',
+  personnel_code: 'hr',
+  personnel_settlement: 'hr',
+  item_catalog: 'master',
+  product_catalog: 'master',
+  customer_profile: 'master',
+  supplier_profile: 'master',
+};
+
 export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
-  sale_invoice: 'فاکتور فروش (POS / فروش)',
+  sale_invoice: 'فاکتور فروش (POS / سپیدار / فروشگاه)',
+  online_order: 'سفارش فروشگاه آنلاین',
   purchase_invoice: 'فاکتور خرید',
   purchase_receipt: 'رسید انبار (خرید)',
   inventory_issue: 'حواله خروج انبار',
@@ -59,6 +115,7 @@ export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   journal_voucher: 'سند حسابداری',
   production_order: 'سفارش تولید واقعی',
   production_receipt: 'رسید تولید (محصول نهایی)',
+  daily_production_order: 'سفارش تولید روزانه بخش‌ها',
   stock_count: 'سند تعدیل انبارگردانی',
   waste_surplus: 'ضایعات، مازاد و برگشتی',
   waste_sale_invoice: 'فاکتور فروش ضایعات',
@@ -71,11 +128,20 @@ export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   procurement_order: 'سفارش تدارکات و خرید',
   treasury_receipt: 'سند دریافت خزانه‌داری',
   treasury_payment: 'سند پرداخت خزانه‌داری',
+  treasury_barter: 'سند تهاتر خزانه‌داری',
+  treasury_barter_contract: 'قرارداد تهاتر خزانه‌داری',
+  treasury_settlement: 'سند تسویه حساب طرف‌های حساب',
+  treasury_shift_closeout: 'برگه بستن شیفت صندوق‌دار',
+  treasury_cash_drawer: 'کد صندوق خزانه‌داری',
+  treasury_cashier: 'کد صندوق‌دار خزانه‌داری',
+  personnel_code: 'کد پرسنلی کارکنان',
+  personnel_settlement: 'سند تسویه حساب پرسنل',
   stock_count_audit: 'برگه انبارگردانی دوره‌ای',
 };
 
 export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'client'> = {
   sale_invoice: 'server',
+  online_order: 'server',
   purchase_invoice: 'server',
   purchase_receipt: 'server',
   inventory_issue: 'server',
@@ -92,9 +158,18 @@ export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'clie
   customer_profile: 'client',
   supplier_profile: 'client',
   customer_order: 'client',
+  daily_production_order: 'client',
   procurement_order: 'client',
   treasury_receipt: 'client',
   treasury_payment: 'client',
+  treasury_barter: 'client',
+  treasury_barter_contract: 'client',
+  treasury_settlement: 'client',
+  treasury_shift_closeout: 'client',
+  treasury_cash_drawer: 'client',
+  treasury_cashier: 'client',
+  personnel_code: 'client',
+  personnel_settlement: 'client',
   stock_count_audit: 'client',
 };
 
@@ -103,6 +178,7 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   { prefix: string; separator: string; padLength: number; startNumber: number; scopeMode: 'branch_period' | 'branch_global' }
 > = {
   sale_invoice: { prefix: 'POS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  online_order: { prefix: 'ONL', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_global' },
   purchase_invoice: { prefix: 'PI', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   purchase_receipt: { prefix: 'GRN', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   inventory_issue: { prefix: 'ISS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
@@ -110,6 +186,7 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   journal_voucher: { prefix: 'JV', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   production_order: { prefix: 'PRD', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   production_receipt: { prefix: 'PRC', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  daily_production_order: { prefix: 'DPO', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   stock_count: { prefix: 'STK', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   waste_surplus: { prefix: 'WSP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   waste_sale_invoice: { prefix: 'WSL', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
@@ -122,6 +199,14 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   procurement_order: { prefix: 'PO', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   treasury_receipt: { prefix: 'RCV', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   treasury_payment: { prefix: 'PAY', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_barter: { prefix: 'BTR', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_barter_contract: { prefix: 'CTR', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_settlement: { prefix: 'SET', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_shift_closeout: { prefix: 'CLS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_cash_drawer: { prefix: 'CSH', separator: '-', padLength: 3, startNumber: 1, scopeMode: 'branch_global' },
+  treasury_cashier: { prefix: 'CSHR', separator: '-', padLength: 3, startNumber: 1, scopeMode: 'branch_global' },
+  personnel_code: { prefix: 'EMP', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
+  personnel_settlement: { prefix: 'PSET', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
   stock_count_audit: { prefix: 'AUD', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
 };
 

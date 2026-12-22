@@ -13,6 +13,8 @@ import cors from 'cors';
 import compression from 'compression';
 import {
   initPostgres,
+  ensurePostgresReady,
+  closePostgresPools,
   isPostgresModeActive,
   getPostgresStatus,
   getPublicUsersFromPg,
@@ -147,11 +149,75 @@ function extractToken(req: Request): string {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
+  // Express `trust proxy` is set to 1; req.ip safely resolves the real client IP without spoofable headers
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+}
+
+function createBoundedRateLimiter(maxRequests: number, windowMs: number, maxBuckets = 5000) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = getClientIp(req);
+    const uname =
+      req.body && typeof req.body.username === 'string'
+        ? req.body.username.trim().toLowerCase().slice(0, 64)
+        : '';
+    const key = uname ? `${ip}:${req.path}:${uname}` : `${ip}:${req.path}`;
+    const now = Date.now();
+    const arr = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (arr.length >= maxRequests) {
+      res.status(429).json({
+        ok: false,
+        error: 'تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً ۱۵ دقیقه بعد مجدداً تلاش کنید.',
+      });
+      return;
+    }
+    arr.push(now);
+    buckets.delete(key);
+    buckets.set(key, arr);
+    if (buckets.size > maxBuckets) {
+      for (const [bk, timestamps] of buckets.entries()) {
+        if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] >= windowMs) {
+          buckets.delete(bk);
+        }
+      }
+      if (buckets.size > maxBuckets) {
+        const evictCount = Math.max(1, Math.floor(maxBuckets * 0.1));
+        let removed = 0;
+        for (const bk of buckets.keys()) {
+          buckets.delete(bk);
+          removed++;
+          if (removed >= evictCount) break;
+        }
+      }
+    }
+    next();
+  };
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return Boolean(req.secure || xfProto.split(',')[0]?.trim() === 'https');
+}
+
+function buildAllowedCorsOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const rawSources = [
+    process.env.CORS_ALLOWED_ORIGINS || '',
+    process.env.ONLINE_STORE_PUBLIC_URL || '',
+    process.env.APP_URL || '',
+  ];
+  for (const src of rawSources) {
+    for (const entry of src.split(',')) {
+      const cleaned = entry.trim().replace(/\/+$/, '');
+      if (!cleaned || cleaned.includes('MY_APP_URL')) continue;
+      try {
+        allowed.add(new URL(cleaned).origin);
+      } catch {
+        // ignore invalid origin strings
+      }
+    }
   }
-  return req.socket?.remoteAddress || '';
+  return allowed;
 }
 
 async function requireAuth(
@@ -159,6 +225,9 @@ async function requireAuth(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  if (!isPostgresModeActive()) {
+    await ensurePostgresReady();
+  }
   if (!isPostgresModeActive()) {
     res.status(503).json({
       ok: false,
@@ -350,7 +419,28 @@ async function startServer() {
       },
     })
   );
-  app.use(cors());
+  const allowedCorsOrigins = buildAllowedCorsOrigins();
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        // Same-origin / server-to-server requests (no Origin header) are always allowed
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        if (!isProductionEnv) {
+          callback(null, true);
+          return;
+        }
+        if (allowedCorsOrigins.size === 0 || allowedCorsOrigins.has(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
+      credentials: true,
+    })
+  );
 
   // Serve offloaded static images from /uploads with long-term immutable caching
   const UPLOADS_DIR = getUploadsRootDir();
@@ -487,6 +577,9 @@ async function startServer() {
   // 1a. Public Branches List (for LoginScreen selector)
   app.get('/api/branches/public', async (_req: Request, res: Response) => {
     if (!isPostgresModeActive()) {
+      await ensurePostgresReady();
+    }
+    if (!isPostgresModeActive()) {
       res.json({ ok: true, branches: [] });
       return;
     }
@@ -560,8 +653,19 @@ async function startServer() {
   });
 
   // 2. Authentication Routes
+  const loginRateLimiter = createBoundedRateLimiter(15, 15 * 60 * 1000);
+  const allowPublicUsersInProd = String(process.env.ALLOW_PUBLIC_USER_LIST || '').toLowerCase() === 'true';
+
   app.get('/api/auth/public-users', async (_req: Request, res: Response) => {
     if (!isPostgresModeActive()) {
+      await ensurePostgresReady();
+    }
+    if (!isPostgresModeActive()) {
+      res.json({ ok: true, users: [] });
+      return;
+    }
+    // In production, never expose usernames, roles, or branch lists before authentication
+    if (isProductionEnv && !allowPublicUsersInProd) {
       res.json({ ok: true, users: [] });
       return;
     }
@@ -573,7 +677,10 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/login', async (req: Request, res: Response) => {
+  app.post('/api/auth/login', loginRateLimiter, async (req: Request, res: Response) => {
+    if (!isPostgresModeActive()) {
+      await ensurePostgresReady();
+    }
     if (!isPostgresModeActive()) {
       res.status(503).json({
         ok: false,
@@ -605,10 +712,12 @@ async function startServer() {
       }
 
       if (result.token) {
+        const https = isHttpsRequest(req);
         res.cookie('gatan_token', result.token, {
           httpOnly: true,
-          sameSite: 'lax',
-          maxAge: 24 * 3600 * 1000, // 1 day
+          secure: isProductionEnv || https,
+          sameSite: https ? 'none' : 'lax',
+          maxAge: 7 * 24 * 3600 * 1000, // 7 days — aligned with SESSION_TTL_HOURS in PostgreSQL
           path: '/',
         });
       }
@@ -628,7 +737,13 @@ async function startServer() {
     if (token && isPostgresModeActive()) {
       await revokeSessionInPg(token).catch(() => {});
     }
-    res.clearCookie('gatan_token', { path: '/' });
+    const https = isHttpsRequest(req);
+    res.clearCookie('gatan_token', {
+      httpOnly: true,
+      secure: isProductionEnv || https,
+      sameSite: https ? 'none' : 'lax',
+      path: '/',
+    });
     res.json({ ok: true });
   });
 
@@ -865,7 +980,13 @@ async function startServer() {
         .filter(Boolean);
       const periodId = typeof req.query.periodId === 'string' ? req.query.periodId.trim() : undefined;
       if (keys.length === 0 || keys.includes('customers')) {
-        await reconcileOnlineStoreCustomersInErp(req.branchId, periodId);
+        // Run online-store customer reconciliation asynchronously so login DB loads never block or fail on it
+        void reconcileOnlineStoreCustomersInErp(req.branchId, periodId).catch((reconcileErr: any) => {
+          console.warn(
+            '[OnlineStore] Background customer reconcile warning:',
+            reconcileErr?.message || reconcileErr
+          );
+        });
       }
       const data = await loadCollectionsFromPg(
         req.authUser!,
@@ -1934,7 +2055,39 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[Server] Gatan System running on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'})`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}. Shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[Server] Forced exit after shutdown timeout.');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+    try {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await closePostgresPools();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (shutdownErr) {
+      console.error('[Server] Error during graceful shutdown:', shutdownErr);
+      process.exit(1);
+    }
+  };
+
+  process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Server] Uncaught Exception:', err);
+});
 
 startServer().catch((err) => {
   console.error('[Server] Fatal startup error:', err);

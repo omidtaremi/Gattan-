@@ -8,6 +8,7 @@ import {
   loadDatabase,
   loadDatabaseAsync,
   saveDatabase,
+  saveDatabaseWithSyncMetaNow,
   getInitialDatabase,
   syncWithGoogleSheets,
   loadDatabaseFromSqlServer,
@@ -700,6 +701,25 @@ function ErpApplication({
     }).catch(() => {});
   };
 
+  const persistBranchDbAndMetaAtomically = async (
+    branchId: string,
+    targetDb: AppDatabase,
+    versions: Record<string, number>,
+    hydratedFull: boolean
+  ): Promise<boolean> => {
+    try {
+      return await saveDatabaseWithSyncMetaNow(targetDb, branchId, {
+        branchId,
+        versions: { ...versions },
+        hydratedFull,
+        lastSyncedAt: new Date().toISOString(),
+        cacheVersion: BRANCH_SYNC_META_CACHE_VERSION,
+      });
+    } catch {
+      return false;
+    }
+  };
+
   const isUniqueIdRecordArray = (val: unknown): val is Array<Record<string, unknown>> => {
     if (!Array.isArray(val)) return false;
     const seen = new Set<string>();
@@ -785,8 +805,7 @@ function ErpApplication({
         lastSyncedDbRef.current = sanitized;
         latestDbRef.current = sanitized;
         setDb(sanitized);
-        saveDatabase(sanitized, { skipLocalStorage: true, branchId: targetBranchId });
-        persistBranchSyncMeta(targetBranchId, mergedVersions, true);
+        await persistBranchDbAndMetaAtomically(targetBranchId, sanitized, mergedVersions, true);
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
         if (sanitized.periods && sanitized.periods.length > 0) {
           const validPid = resolveValidPeriodIdForBranch(sanitized, targetBranchId);
@@ -944,6 +963,7 @@ function ErpApplication({
     }
   ): Promise<{
     ok: boolean;
+    status?: number;
     error?: string;
     statsDetail?: string;
     mode?: 'delta' | 'full' | 'partial' | 'empty' | 'offline_cache';
@@ -1008,10 +1028,14 @@ function ErpApplication({
         }
       }
 
-      // 3) Fast Version-Diff Hydration when this device already has a synced, branch-verified full cache
+      // 3) Fast Version-Diff Hydration ONLY when this device already has a valid, atomically committed full cache
+      const cachedHasValidPeriods =
+        Boolean(cachedLocal) &&
+        Array.isArray(cachedLocal?.periods) &&
+        cachedLocal.periods.length > 0;
       const hasUsableCache =
         !options?.forceFull &&
-        Boolean(cachedLocal) &&
+        cachedHasValidPeriods &&
         Boolean(cachedMeta?.hydratedFull) &&
         cachedMeta?.branchId === targetBranchId &&
         cachedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION &&
@@ -1022,6 +1046,13 @@ function ErpApplication({
         const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions, targetBranchId);
         if (isStaleHydration()) {
           return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+        }
+        if (deltaRes.status === 401) {
+          return {
+            ok: false,
+            status: 401,
+            error: deltaRes.error || 'نشست کاربری منقضی شده است. لطفاً مجدداً وارد شوید.',
+          };
         }
         if (
           deltaRes.ok &&
@@ -1044,10 +1075,7 @@ function ErpApplication({
           latestDbRef.current = merged;
           collectionVersionsRef.current = nextVersions;
           setDb(merged);
-          if (changedKeys.length > 0) {
-            saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
-          }
-          persistBranchSyncMeta(targetBranchId, nextVersions, true);
+          await persistBranchDbAndMetaAtomically(targetBranchId, merged, nextVersions, true);
           setShowLocalMigrationBanner(false);
           setPgSyncState('synced');
           setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
@@ -1061,21 +1089,14 @@ function ErpApplication({
         }
       }
 
-      // 4) Active-Period-First Cold Load (strictly scoped to targetBranchId — never borrow period from another branch)
-      const savedBranchPeriod = getSavedPeriodIdForBranch(targetBranchId);
-      const preferredPeriodId = savedBranchPeriod || cachedLocal?.selectedPeriodId || 'p-1';
-      const useActivePeriodFirst = !options?.forceFull && Boolean(preferredPeriodId);
-
+      // 4) Complete Branch Hydration from PostgreSQL (never partial p-1-only load that can leave active periods empty)
       options?.onStage?.(
         'load_data',
-        useActivePeriodFirst
-          ? 'بارگذاری جداول اصلی، کالاها، مشتریان و دوره مالی فعال...'
-          : 'بارگذاری کامل جداول پایگاه داده از PostgreSQL...',
+        'بارگذاری کامل جداول، کالاها، مشتریان و دوره‌های مالی از PostgreSQL...',
         70
       );
 
       const res = await loadSharedDatabaseFromPostgres(undefined, {
-        ...(useActivePeriodFirst ? { periodId: preferredPeriodId } : {}),
         branchId: targetBranchId,
       });
       if (isStaleHydration()) {
@@ -1085,6 +1106,7 @@ function ErpApplication({
         setPgSyncState('error');
         return {
           ok: false,
+          status: res.status,
           error: res.error || 'خطا در دریافت اطلاعات از پایگاه داده PostgreSQL.',
         };
       }
@@ -1125,8 +1147,7 @@ function ErpApplication({
           lastSyncedDbRef.current = blankBranchDb;
           collectionVersionsRef.current = res.versions || {};
           setDb(blankBranchDb);
-          saveDatabase(blankBranchDb, { skipLocalStorage: true, branchId: targetBranchId });
-          persistBranchSyncMeta(targetBranchId, res.versions || {}, true);
+          await persistBranchDbAndMetaAtomically(targetBranchId, blankBranchDb, res.versions || {}, true);
           setShowLocalMigrationBanner(false);
           setPgSyncState('synced');
           setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
@@ -1155,8 +1176,7 @@ function ErpApplication({
       latestDbRef.current = merged;
       collectionVersionsRef.current = res.versions || {};
       setDb(merged);
-      saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
-      persistBranchSyncMeta(targetBranchId, res.versions || {}, !res.partialPeriodId);
+      await persistBranchDbAndMetaAtomically(targetBranchId, merged, res.versions || {}, true);
       setShowLocalMigrationBanner(false);
       setPgSyncState('synced');
       setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
@@ -1165,50 +1185,8 @@ function ErpApplication({
         selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
       }
 
-      // 5) If we did Active-Period-First cold load, silently hydrate historical periods in background
-      if (res.partialPeriodId) {
-        bgArchiveTimerRef.current = setTimeout(async () => {
-          bgArchiveTimerRef.current = null;
-          if (isStaleHydration()) return;
-          if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
-          try {
-            const fullRes = await loadSharedDatabaseFromPostgres(undefined, {
-              branchId: targetBranchId,
-            });
-            if (
-              !fullRes.ok ||
-              fullRes.isEmpty ||
-              isStaleHydration() ||
-              (fullRes.branchId && fullRes.branchId !== targetBranchId)
-            ) {
-              return;
-            }
-            // Avoid clobbering any unsaved local writes
-            if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
-            const outboxCheck = await loadOfflineOutboxFromIDB(targetBranchId);
-            if (countOutboxPendingOperations(outboxCheck) > 0 || isStaleHydration()) return;
-
-            const fullMerged = sanitizeAndMergeDatabase({
-              ...baseScaffold,
-              ...fullRes.collections,
-            } as AppDatabase);
-            lastSyncedDbRef.current = fullMerged;
-            latestDbRef.current = fullMerged;
-            collectionVersionsRef.current = fullRes.versions || {};
-            setDb(fullMerged);
-            saveDatabase(fullMerged, { skipLocalStorage: true, branchId: targetBranchId });
-            persistBranchSyncMeta(targetBranchId, fullRes.versions || {}, true);
-            if (fullMerged.periods && fullMerged.periods.length > 0) {
-              selectActivePeriod(resolveValidPeriodIdForBranch(fullMerged, targetBranchId), targetBranchId);
-            }
-          } catch {
-            // silent background archive hydration retry on next load
-          }
-        }, 1200);
-      }
-
       // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
-      if (migrated && !res.partialPeriodId && isAdminUser(user)) {
+      if (migrated && isAdminUser(user)) {
         importDatabaseToPostgres(merged, 'legacy_simple_id_migration', targetBranchId)
           .then((migRes) => {
             if (migRes.ok && !isStaleHydration()) {
@@ -1650,7 +1628,7 @@ function ErpApplication({
   const handleLoginSuccess = async (user: User, chosenBranchId: string) => {
     manualLoginStartedRef.current = true;
     const targetBranch = chosenBranchId || DEFAULT_BRANCH_ID;
-    const isPg = serverStatus?.mode === 'postgres' && serverStatus?.connected;
+    const isPg = serverStatus?.mode === 'postgres';
     const mode: 'postgres' | 'local' = isPg ? 'postgres' : 'local';
     const userFullName = user.fullName || user.name || user.username;
     let resolvedBranchName =
@@ -1690,6 +1668,11 @@ function ErpApplication({
           fetchBranches({ light: true }),
         ]);
         setServerStatus(status);
+        if (status.mode === 'postgres' && !status.connected) {
+          throw new Error(
+            status.error || 'ارتباط با پایگاه داده PostgreSQL برقرار نیست. لطفاً چند لحظه بعد مجدداً تلاش کنید.'
+          );
+        }
         if (bRes.ok && bRes.branches.length > 0) {
           setBranches(bRes.branches);
           const matchedBranch = bRes.branches.find((b) => b.id === targetBranch);
@@ -2022,6 +2005,47 @@ function ErpApplication({
               }
             );
             if (!isMounted || manualLoginStartedRef.current) return;
+
+            if (!hydrationRes.ok) {
+              if (hydrationRes.status === 401) {
+                setPostLoginLoading(null);
+                return;
+              }
+              const verifiedMeta = await loadBranchSyncMetaFromIDB(resolvedBranchId).catch(() => null);
+              const canContinueOffline =
+                Boolean(loadedLocal) &&
+                Boolean(verifiedMeta?.hydratedFull) &&
+                verifiedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION;
+              const errMsg =
+                hydrationRes.error ||
+                'بارگذاری داده‌ها از پایگاه داده PostgreSQL با خطا مواجه شد. لطفاً مجدداً تلاش کنید.';
+              setPostLoginLoading((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      error: errMsg,
+                      statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                      canContinueOffline,
+                      steps: advanceLoadingSteps(prev.steps, 'load_data', errMsg, true),
+                      onRetry: () => {
+                        void handleLoginSuccess(activeSessionUser, resolvedBranchId);
+                      },
+                      onContinueOffline: canContinueOffline
+                        ? () => {
+                            if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
+                              setActiveTab(getFirstAllowedTab(activeSessionUser));
+                            }
+                            setCurrentUser(activeSessionUser);
+                            setPgSyncState('offline');
+                            setPostLoginLoading(null);
+                          }
+                        : undefined,
+                      onCancel: () => setPostLoginLoading(null),
+                    }
+                  : prev
+              );
+              return;
+            }
 
             setPostLoginLoading((prev) =>
               prev

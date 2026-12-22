@@ -17,6 +17,11 @@ import {
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  previewNextDocNumber,
+} from '../../services/documentNumberingClient';
+import {
   KpiStrip,
   UnifiedToolbar,
   UnifiedFilterBar,
@@ -116,8 +121,12 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
 
   const handleOpenNew = () => {
     setEditingSettlement(null);
-    const seq = (settlements.length + 1).toString().padStart(3, '0');
-    setSettlementNo(`SET-140501-${seq}`);
+    const existingNos = (db.counterpartySettlements || []).map((s) => s.settlementNo);
+    const initialNo = buildNextDocNumberSync('treasury_settlement', activePeriodId, existingNos);
+    setSettlementNo(initialNo);
+    void previewNextDocNumber('treasury_settlement', activePeriodId, existingNos).then((previewNo) => {
+      setSettlementNo((prev) => (prev === initialNo ? previewNo : prev));
+    });
     setDate(getTodayJalali());
     setPartyType('customer');
     setPartyId(customers[0]?.id || '');
@@ -164,7 +173,7 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!partyName.trim() || totalSettledAmount <= 0) {
       alert('لطفاً طرف حساب و مبلغ کل تسویه شده را به درستی وارد نمایید.');
@@ -174,10 +183,19 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
     const currentList = db.counterpartySettlements || [];
     let updatedList: CounterpartySettlement[];
 
+    let finalSettlementNo = settlementNo.trim();
+    if (!editingSettlement) {
+      const existingNos = currentList.map((s) => s.settlementNo);
+      const expectedAuto = buildNextDocNumberSync('treasury_settlement', activePeriodId, existingNos);
+      if (!finalSettlementNo || finalSettlementNo === expectedAuto || existingNos.includes(finalSettlementNo)) {
+        finalSettlementNo = await allocateNextDocNumber('treasury_settlement', activePeriodId, existingNos);
+      }
+    }
+
     const setObj: CounterpartySettlement = {
       id: editingSettlement ? editingSettlement.id : nextSimpleId(currentList, getPrefixForCollection('counterpartySettlements')),
       periodId: activePeriodId,
-      settlementNo: settlementNo.trim(),
+      settlementNo: finalSettlementNo,
       date,
       partyType,
       partyId,

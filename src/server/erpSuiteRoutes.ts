@@ -22,6 +22,7 @@ import {
 } from '../shared/rbac.ts';
 import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations.ts';
 import {
+  allocateFormattedDocumentNumber,
   bulkProcessInventoryMovements,
   bulkProcessPosInvoices,
   bulkProcessPurchaseInvoices,
@@ -211,6 +212,32 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, config });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی شمارنده اسناد' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/next',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const docType = String(req.body?.docType || '').trim();
+        if (!docType) {
+          res.status(400).json({ ok: false, error: 'نوع سند (docType) الزامی است.' });
+          return;
+        }
+        const minFloor = Number(req.body?.minFloor || 0);
+        const allocated = await allocateFormattedDocumentNumber(
+          branchOf(req),
+          getPeriodId(req),
+          docType as any,
+          undefined,
+          Number.isFinite(minFloor) && minFloor > 0 ? Math.floor(minFloor) : undefined
+        );
+        res.json({ ok: true, docNo: allocated.docNo, seqNumber: allocated.seqNumber });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تخصیص شماره سند بعدی' });
       }
     }
   );

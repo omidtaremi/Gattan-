@@ -22,8 +22,10 @@ import {
 import { pushToSqlServer, pullFromSqlServer, testSqlServerConnection } from './services/sqlServerService';
 import {
   saveToIndexedDB,
+  saveBranchSnapshotAndMetaToIDB,
   loadFromIndexedDB,
   deleteBranchFromIndexedDB,
+  type BranchSyncMeta,
 } from './utils/idbStorage';
 import {
   getDefaultYearMonthFromPeriod,
@@ -1798,6 +1800,27 @@ export function flushBrowserDatabaseSaveNow(): Promise<void> {
     }
   }
   return idbPromise;
+}
+
+/**
+ * ذخیره فوری و اتمیک اسنپ‌شات دیتابیس و متادیتای همگام‌سازی در IndexedDB
+ * (برای مسیرهای hydration و delta pull جهت جلوگیری از ناهماهنگی نسخه و کش ناقص)
+ */
+export async function saveDatabaseWithSyncMetaNow(
+  db: AppDatabase,
+  branchId: string,
+  meta: BranchSyncMeta
+): Promise<boolean> {
+  const targetBranch = String(branchId || getActiveBranchId() || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  if (targetBranch === getActiveBranchId()) {
+    inMemoryDb = db;
+  }
+  if (browserSaveDebounceTimeout && pendingBrowserPersistBranchId === targetBranch) {
+    clearTimeout(browserSaveDebounceTimeout);
+    browserSaveDebounceTimeout = null;
+    pendingBrowserPersistDb = null;
+  }
+  return saveBranchSnapshotAndMetaToIDB(targetBranch, db, meta);
 }
 
 export function saveDatabase(

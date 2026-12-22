@@ -33,6 +33,7 @@ import {
   validateReceiptPaymentLines,
 } from '../shared/treasuryReceipt';
 import UnifiedReceiptPaymentLinesEditor from './treasury/UnifiedReceiptPaymentLinesEditor';
+import { allocateNextDocNumber } from '../services/documentNumberingClient';
 import {
   downloadTemplateExcel,
   exportRowsToExcel,
@@ -926,7 +927,7 @@ export default function CustomerProductionOrders({
     setShowQuickAddCustomer(false);
   };
 
-  const handleQuickCreateCustomer = () => {
+  const handleQuickCreateCustomer = async () => {
     if (!quickCustName.trim()) {
       showToast('warning', 'لطفاً نام مشتری جدید را وارد کنید.');
       return;
@@ -938,11 +939,15 @@ export default function CustomerProductionOrders({
 
     const chosenCatId = quickCustCategoryId || customerCategories[0]?.id || '';
     const chosenCatName = customerCategories.find(c => c.id === chosenCatId)?.name || '';
-    const existingCount = periodCustomers.length;
+    const allocatedCustomerCode = await allocateNextDocNumber(
+      'customer_profile',
+      activePeriodId,
+      periodCustomers.map((c) => c.code)
+    );
     const newCust: Customer = {
       id: nextSimpleId(db.customers || [], 'cust'),
       periodId: activePeriodId,
-      code: `C-${101 + existingCount}`,
+      code: allocatedCustomerCode,
       name: quickCustName.trim(),
       type: 'حقیقی',
       categoryId: chosenCatId || undefined,
@@ -1075,7 +1080,7 @@ export default function CustomerProductionOrders({
   const calculatedRemainingAmount = Math.max(0, grandTotalAmount - (Number(prepaymentAmount) || 0));
 
   // ==================== SAVE ORDER (+ OPTIONAL TREASURY RECEIPT) ====================
-  const handleSaveOrder = (e: React.FormEvent) => {
+  const handleSaveOrder = async (e: React.FormEvent) => {
     e.preventDefault();
 
     const matchedSelectedCustomer = selectedCustomerId
@@ -1139,7 +1144,11 @@ export default function CustomerProductionOrders({
     const existingEditing = editingOrderId ? existingOrders.find(o => o.id === editingOrderId) : undefined;
     const orderNumber =
       existingEditing?.orderNumber ||
-      `PO-${activePeriodId.replace(/[^0-9]/g, '').slice(-4) || '1405'}-${String(periodOrders.length + 1).padStart(3, '0')}`;
+      (await allocateNextDocNumber(
+        'customer_order',
+        activePeriodId,
+        existingOrders.map((o) => o.orderNumber)
+      ));
 
     // Optional Unified Treasury Receipt creation/update/removal controlled by `recordTreasuryReceipt`
     let linkedReceiptId = existingTreasuryReceiptId;
@@ -1185,10 +1194,11 @@ export default function CustomerProductionOrders({
         linkedReceiptNo = existingRec.receiptNo;
         updatedExistingReceipt = true;
       } else {
-        const receiptSeq = String(
-          updatedReceipts.filter(r => r.periodId === activePeriodId).length + 1
-        ).padStart(3, '0');
-        const newReceiptNo = `REC-PO-${receiptSeq}`;
+        const newReceiptNo = await allocateNextDocNumber(
+          'treasury_receipt',
+          activePeriodId,
+          updatedReceipts.map((r) => r.receiptNo)
+        );
         const nowTime = new Date().toTimeString().slice(0, 5);
         const newReceipt: TreasuryReceipt = {
           id: nextSimpleId(updatedReceipts, 'trec'),

@@ -15,6 +15,13 @@ import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import SearchableSelect from './SearchableSelect';
 import type { PayslipItemData } from './payroll/PersonnelPayslipModal';
+import { PayrollNavigationShell } from './payroll/PayrollNavigationShell';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  loadDocNumberingConfigsCached,
+  previewNextDocNumber,
+} from '../services/documentNumberingClient';
 import {
   DEFAULT_MONTHLY_LEAVE_HM,
   computeProportionalSystemWorkDays,
@@ -12205,16 +12212,32 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const handleSuggestNextCode = () => {
     const existingCodes = (db.personnel || [])
       .filter(p => p.periodId === activePeriodId)
-      .map(p => parseInt(toEnglishDigits(p.employeeCode), 10))
-      .filter(n => !isNaN(n) && n > 0);
-    const maxCode = existingCodes.length > 0 ? Math.max(...existingCodes) : 1000;
-    const nextCode = String(maxCode >= 1000 ? maxCode + 1 : 1001);
-    setNewCode(nextCode);
+      .map(p => p.employeeCode);
+    const syncCode = buildNextDocNumberSync('personnel_code', activePeriodId, existingCodes);
+    setNewCode(syncCode);
+    void loadDocNumberingConfigsCached(activePeriodId)
+      .then(() => previewNextDocNumber('personnel_code', activePeriodId, existingCodes))
+      .then((previewCode) => {
+        setNewCode((prev) => (!prev.trim() || prev === syncCode ? previewCode : prev));
+      });
   };
 
-  const handleSaveEmployee = (e: React.FormEvent) => {
+  const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCode.trim() || !firstName.trim() || !lastName.trim()) {
+    const isEdit = !!editingEmp;
+    const periodEmpCodes = (db.personnel || [])
+      .filter(p => p.periodId === activePeriodId)
+      .map(p => p.employeeCode);
+    const suggestedEmpCode = !isEdit
+      ? buildNextDocNumberSync('personnel_code', activePeriodId, periodEmpCodes)
+      : '';
+    let resolvedEmpCode = newCode.trim();
+    if (!isEdit && (!resolvedEmpCode || resolvedEmpCode === suggestedEmpCode)) {
+      resolvedEmpCode = await allocateNextDocNumber('personnel_code', activePeriodId, periodEmpCodes);
+      setNewCode(resolvedEmpCode);
+    }
+
+    if (!resolvedEmpCode || !firstName.trim() || !lastName.trim()) {
       alert('کد پرسنلی، نام و نام خانوادگی الزامی می‌باشد.');
       return;
     }
@@ -12236,8 +12259,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       return;
     }
 
-    const isEdit = !!editingEmp;
-    const targetEmpCode = newCode.trim();
+    const targetEmpCode = resolvedEmpCode;
     const oldEmpCode = isEdit ? editingEmp.employeeCode.trim() : '';
     const hasCodeChanged = isEdit && targetEmpCode !== oldEmpCode && targetEmpCode !== '';
 
@@ -14673,18 +14695,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           }
         />
 
-        <ModulePrimaryTabs
-          tabs={[
-            { id: 'payroll', label: 'محاسبه حقوق و تسهیم دستمزد', icon: <FileSpreadsheet className="h-4 w-4" /> },
-            { id: 'employees', label: 'پرونده پرسنل', icon: <Users className="h-4 w-4" /> },
-            { id: 'contracts', label: 'قراردادهای پرسنلی', icon: <FileCheck className="h-4 w-4" /> },
-            { id: 'settlement', label: 'تسویه حساب', icon: <Receipt className="h-4 w-4" /> },
-            { id: 'payrollConstants', label: 'قوانین و ثوابت دستمزد', icon: <DollarSign className="h-4 w-4" /> },
-            { id: 'attendanceSettings', label: 'تنظیمات حقوق و دستمزد', icon: <Settings className="h-4 w-4" /> }
-          ]}
-          activeId={activeTab}
-          onChange={(id) => {
-            setActiveTab(id as typeof activeTab);
+        <PayrollNavigationShell
+          activeTab={activeTab}
+          payrollSubTab={payrollSubTab}
+          calcSubSection={calcSubSection}
+          employeesSubTab={employeesSubTab}
+          constantsSubTab={constantsSubTab}
+          curMonthName={curMonthName}
+          calcYear={calcYear}
+          isMonthLocked={isMonthLocked}
+          perfIncompleteCount={perfIncompleteCount}
+          departmentsCount={categories.length}
+          personnelCategoriesCount={listPersonnelCategories.length}
+          personnelCount={personnel.length}
+          onNavigate={(target) => {
+            setActiveTab(target.activeTab);
+            if (target.payrollSubTab) setPayrollSubTab(target.payrollSubTab);
+            if (target.calcSubSection) setCalcSubSection(target.calcSubSection);
+            if (target.employeesSubTab) setEmployeesSubTab(target.employeesSubTab);
+            if (target.constantsSubTab) setConstantsSubTab(target.constantsSubTab);
             setIsPersonnelFormOpen(false);
             setIsContractFormOpen(false);
           }}
@@ -14698,59 +14727,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       {/* ================= TAB 1: EMPLOYEES ROSTER & DEPT ALLOCATION ================= */}
       {activeTab === 'employees' && (
         <div className="space-y-6" ref={personnelFormTopRef}>
-          {/* Sub-tabs at top of Personnel Files & Categories */}
-          <div className="flex flex-nowrap sm:flex-wrap overflow-x-auto no-scrollbar items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
-            <button
-              type="button"
-              onClick={() => setEmployeesSubTab('roster')}
-              className={`group px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                employeesSubTab === 'roster'
-                  ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
-              }`}
-            >
-              <Users className="h-3.5 w-3.5 shrink-0" />
-              <span>پرونده و لیست پرسنل</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setEmployeesSubTab('departments')}
-              className={`group px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                employeesSubTab === 'departments'
-                  ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
-              }`}
-            >
-              <Briefcase className="h-3.5 w-3.5 shrink-0" />
-              <span>مدیریت دپارتمان‌های تولید (دسته‌بندی‌ها)</span>
-              <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black transition-colors ${
-                employeesSubTab === 'departments'
-                  ? 'bg-white/20 text-white'
-                  : 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-slate-100'
-              }`}>
-                {toPersianDigits(categories.length)}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setEmployeesSubTab('personnel_categories')}
-              className={`group px-3.5 py-2 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                employeesSubTab === 'personnel_categories'
-                  ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
-              }`}
-            >
-              <Tag className="h-3.5 w-3.5 shrink-0" />
-              <span>مدیریت دسته‌بندی‌های پرسنل</span>
-              <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black transition-colors ${
-                employeesSubTab === 'personnel_categories'
-                  ? 'bg-white/20 text-white'
-                  : 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-slate-100'
-              }`}>
-                {toPersianDigits(listPersonnelCategories.length)}
-              </span>
-            </button>
-          </div>
+          {/* Sub-navigation moved into top PayrollNavigationShell (HR & Settings groups) */}
 
           {/* Sub-tab 2: Production Department Categories (CRUD) */}
           {employeesSubTab === 'departments' && (
@@ -16674,98 +16651,47 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
           )}
 
-          {/* Unified Period Info Banner (Selectors Removed) */}
-          <div className="bg-gradient-to-r from-slate-900 to-slate-950 border border-slate-800 rounded-3xl p-5 shadow-lg text-right flex flex-col md:flex-row gap-4 items-center justify-between font-sans" dir="rtl">
-            <div className="flex flex-row items-center gap-3 flex-wrap w-full md:w-auto">
-              <div className="text-xs text-slate-300 font-bold bg-slate-850 p-2 px-4 rounded-2xl border border-slate-800/50">
-                بازه مالی فعال: <span className="text-emerald-400 font-extrabold">{activePeriod?.name || activePeriodId}</span>
+          {/* Unified Period Info Banner (Shown on monthly operations, hidden on Annual Report) */}
+          {payrollSubTab !== 'annual_personnel_report' && (
+            <div className="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 text-right flex flex-col md:flex-row gap-3 items-center justify-between font-sans" dir="rtl">
+              <div className="flex flex-row items-center gap-3 flex-wrap w-full md:w-auto text-xs text-slate-300">
+                <span>
+                  دوره مالی فعال:{' '}
+                  <strong className="text-emerald-400 font-extrabold">{activePeriod?.name || activePeriodId}</strong>
+                </span>
+                <span aria-hidden="true" className="text-slate-700">·</span>
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <span>بازه زمانی:</span>
+                  <strong className="text-rose-400 font-mono font-extrabold">
+                    {activePeriod?.startDate ? toPersianDigits(activePeriod.startDate) : 'ثبت نشده'}
+                  </strong>
+                  <span>تا</span>
+                  <strong className="text-rose-400 font-mono font-extrabold">
+                    {activePeriod?.endDate ? toPersianDigits(activePeriod.endDate) : 'ثبت نشده'}
+                  </strong>
+                </span>
               </div>
 
-              <div className="text-xs text-slate-300 font-bold bg-slate-850 p-2 px-4 rounded-2xl border border-slate-800/50 flex items-center gap-2">
-                <span>بازه زمانی دوره:</span>
-                <span className="text-rose-400 font-mono font-extrabold">
-                  {activePeriod?.startDate ? toPersianDigits(activePeriod.startDate) : 'ثبت نشده'}
-                </span>
-                <span>الی</span>
-                <span className="text-rose-400 font-mono font-extrabold">
-                  {activePeriod?.endDate ? toPersianDigits(activePeriod.endDate) : 'ثبت نشده'}
-                </span>
+              <div className="text-[11px] text-slate-400 leading-normal max-w-md text-justify">
+                ۱۲ لیست حقوق مستقل برای ماه‌های دوره مالی نگهداری می‌شود؛ با انتخاب ماه در نوار زیر می‌توانید هر ماه را به‌صورت مجزا مدیریت یا قفل کنید.
               </div>
             </div>
-
-            <div className="text-[11px] text-slate-400 leading-normal max-w-md text-justify border-r-2 border-rose-500/40 pr-3">
-              امکان ثبت و نگهداری ۱۲ لیست حقوق مستقل بر اساس ماه‌های سال برای دوره مالی فعال فراهم است. می‌توانید با جابجایی بین ماه‌ها، لیست حقوق هر ماه را ثبت، نهایی یا گزارش‌گیری فرمایید.
-            </div>
-          </div>
+          )}
 
           {/* 12-Month Payroll Selector & Registration Header (Accessible on top of monthly subtabs) */}
           {payrollSubTab !== 'annual_personnel_report' && renderMonthlyPayrollSelectorHeader()}
-
-          {/* Sub Tab Navigation for Payroll Tab */}
-          <div className="flex border-b border-slate-200 overflow-x-auto">
-            <button
-              onClick={() => setPayrollSubTab('shifts')}
-              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                payrollSubTab === 'shifts'
-                  ? 'border-rose-600 text-rose-600 font-extrabold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              📅 ۱. شیفت‌بندی پرسنل و بخش‌های تولید
-            </button>
-            <button
-              onClick={() => setPayrollSubTab('attendance_records')}
-              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                payrollSubTab === 'attendance_records'
-                  ? 'border-rose-600 text-rose-600 font-extrabold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              🕒 ۲. ورود، ویرایش و مدیریت ترددهای پرسنل (حضور و غیاب)
-            </button>
-            <button
-              onClick={() => setPayrollSubTab('calc_attendance')}
-              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                payrollSubTab === 'calc_attendance'
-                  ? 'border-rose-600 text-rose-600 font-extrabold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              🔄 ۳. محاسبه هوشمند حقوق بر اساس تردد و شیفت‌ها
-            </button>
-            <button
-              onClick={() => setPayrollSubTab('excel')}
-              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                payrollSubTab === 'excel'
-                  ? 'border-rose-600 text-rose-600 font-extrabold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              📁 ۴. تسهیم هزینه حقوق کارگاه (مراکز هزینه و COGS)
-            </button>
-            <button
-              onClick={() => setPayrollSubTab('annual_personnel_report')}
-              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
-                payrollSubTab === 'annual_personnel_report'
-                  ? 'border-rose-600 text-rose-600 font-extrabold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              📊 ۵. گزارش سالانه حقوق و دستمزد پرسنل
-            </button>
-          </div>
 
           {payrollSubTab === 'shifts' && (
             <div className="space-y-6 animate-fade-in text-slate-100 font-sans" dir="rtl">
               
               {/* Monthly Isolation Banner for Shifts */}
-              <div className="bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-500/25 border-r-4 border-r-rose-500 dark:border-r-rose-500/70 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="bg-slate-950/85 border border-rose-500/25 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                   <span className="p-2 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/20">
                     <Calendar className="h-4 w-4" />
                   </span>
                   <div>
-                    <h4 className="text-xs font-black text-white">
+                    <h4 className="text-xs font-black text-slate-100">
                       برنامه شیفت‌بندی مستقل ماه {curMonthName} {toPersianDigits(calcYear)}
                     </h4>
                     <p className="text-[10.5px] text-slate-400 mt-0.5">
@@ -18103,49 +18029,52 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
           {payrollSubTab === 'calc_attendance' && (
             <div className="space-y-6" dir="rtl">
-              {/* Toolbar and SubSection Switcher */}
-              <div className="bg-white border border-slate-200 rounded-3xl p-5 shadow-sm flex flex-col md:flex-row gap-4 items-center justify-between">
-                <div className="flex items-center gap-3 flex-wrap">
-                  <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-850 p-1.5 px-3.5 rounded-2xl text-xs font-bold text-slate-300">
-                    <span>دوره محاسباتی فعال:</span>
-                    <span className="font-mono">{toPersianDigits(calcYear)}/{(['فروردین','اردیبهشت','خرداد','تیر','مرداد','شهریور','مهر','آبان','آذر','دی','بهمن','اسفند'])[calcMonth - 1]}</span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
-                    <span>تعداد کل پرسنل فعال: {toPersianDigits(activeAttendancePerfRows.length)} نفر</span>
-                    {perfIncompleteCount > 0 && (
-                      <span className="bg-amber-100 text-amber-800 p-0.5 px-2 rounded-full text-[10px] font-bold">
-                        ⚠️ {toPersianDigits(perfIncompleteCount)} پرسنل تردد ناقص دارد
+              {/* High-contrast Dark Surface Context Bar (Step 3 / Step 4) */}
+              <div className="bg-slate-950/90 border border-slate-800 rounded-2xl px-4 py-3 flex flex-col md:flex-row gap-3 items-center justify-between">
+                <div className="flex items-center gap-3 flex-wrap text-xs text-slate-300 tabular-nums">
+                  <span className="font-black text-slate-100">
+                    {calcSubSection === 'attendance_perf'
+                      ? 'گام ۳: بررسی عملکرد حضور و غیاب'
+                      : 'گام ۴: محاسبه حقوق، فیش و قفل ماه'}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-700">·</span>
+                  <span>
+                    دوره فعال:{' '}
+                    <strong className="font-mono text-emerald-400">
+                      {toPersianDigits(calcYear)}/{(['فروردین','اردیبهشت','خرداد','تیر','مرداد','شهریور','مهر','آبان','آذر','دی','بهمن','اسفند'])[calcMonth - 1]}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true" className="text-slate-700">·</span>
+                  <span>پرسنل فعال: <strong className="text-slate-100">{toPersianDigits(activeAttendancePerfRows.length)} نفر</strong></span>
+                  {perfIncompleteCount > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-700">·</span>
+                      <span className="text-amber-300 font-bold">
+                        {toPersianDigits(perfIncompleteCount)} پرسنل با تردد ناقص
                       </span>
-                    )}
-                  </div>
+                    </>
+                  )}
                 </div>
 
-                <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto justify-end">
-                  <div className="flex bg-slate-100 p-1 rounded-2xl border">
+                <div className="flex items-center gap-2 shrink-0">
+                  {calcSubSection === 'attendance_perf' ? (
                     <button
-                      onClick={() => setCalcSubSection('attendance_perf')}
-                      className={`text-xs font-bold px-4 py-2 rounded-xl transition-all cursor-pointer ${
-                        calcSubSection === 'attendance_perf'
-                          ? 'bg-rose-600 text-white shadow-sm font-extrabold'
-                          : 'text-slate-600 hover:text-slate-800'
-                      }`}
-                    >
-                      📊 بخش اول: عملکرد حضور و غیاب
-                    </button>
-                    <button
+                      type="button"
                       onClick={() => setCalcSubSection('payroll_calc')}
-                      className={`text-xs font-bold px-4 py-2 rounded-xl transition-all cursor-pointer ${
-                        calcSubSection === 'payroll_calc'
-                          ? 'bg-rose-600 text-white shadow-sm font-extrabold'
-                          : 'text-slate-600 hover:text-slate-800'
-                      }`}
+                      className="px-3.5 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      💵 بخش دوم: محاسبه حقوق و دستمزد
+                      ادامه به گام ۴: محاسبه حقوق و دستمزد
                     </button>
-                  </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setCalcSubSection('attendance_perf')}
+                      className="px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      بازگشت به گام ۳: بررسی کارکرد
+                    </button>
+                  )}
                 </div>
-
               </div>
 
 

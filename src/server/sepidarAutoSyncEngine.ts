@@ -53,6 +53,10 @@ import {
   upsertExternalPosInvoicesBulk,
   type UpsertExternalPosInvoiceInput,
 } from './erpOperationsRepo.ts';
+import {
+  allocateFormattedDocumentNumber,
+  allocateFormattedDocumentNumbersBatch,
+} from './erpSuiteRepo.ts';
 import type {
   BankAccount,
   CashDrawer,
@@ -77,6 +81,11 @@ CREATE TABLE IF NOT EXISTS sepidar_auto_sync_settings (
   updated_by TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS sepidar_auto_sync_jobs (
+  branch_id TEXT PRIMARY KEY,
+  job_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 
 const AUTO_SYNC_STAGING_INDEX_DDLS = [
@@ -90,15 +99,60 @@ const AUTO_SYNC_STAGING_INDEX_DDLS = [
      WHERE entity_type = 'sale_invoice' AND COALESCE(payload_json->>'PartyPhone', '') <> ''`,
 ];
 
+const SEPIDAR_PROCESS_INSTANCE_ID = `pid_${process.pid}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 const ensuredSettingsBranches = new Set<string>();
 const activeAutoSyncLocks = new Set<string>();
 const ingestDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingIngestResyncBranches = new Set<string>();
+const lastJobPersistMsByBranch = new Map<string, number>();
 const INGEST_DEBOUNCE_MS = 5_000;
+const JOB_PERSIST_THROTTLE_MS = 2_000;
 
 /** Yields control back to the Node.js event loop so concurrent HTTP requests never stall or 504. */
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+export interface SepidarAutoSyncJobState {
+  jobId: string;
+  branchId: string;
+  mode?: 'ingest_hook' | 'manual_incremental' | 'manual_full';
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  startedAt: string | null;
+  finishedAt: string | null;
+  heartbeatAt?: string | null;
+  processInstanceId?: string;
+  progressLabel: string;
+  result: SepidarAutoSyncRunResult | null;
+  error: string | null;
+}
+
+const branchAutoSyncJobs = new Map<string, SepidarAutoSyncJobState>();
+
+async function persistAutoSyncJobState(
+  branchId: string,
+  job: SepidarAutoSyncJobState,
+  force = false
+): Promise<void> {
+  const now = Date.now();
+  const last = lastJobPersistMsByBranch.get(branchId) || 0;
+  if (!force && now - last < JOB_PERSIST_THROTTLE_MS) return;
+  lastJobPersistMsByBranch.set(branchId, now);
+  try {
+    const pool = await getPgPoolAsync(branchId);
+    if (!pool) return;
+    await ensureAutoSyncSettingsTable(pool, branchId);
+    await pool.query(
+      `INSERT INTO sepidar_auto_sync_jobs (branch_id, job_json, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (branch_id) DO UPDATE SET
+         job_json = EXCLUDED.job_json,
+         updated_at = NOW()`,
+      [branchId, JSON.stringify(job)]
+    );
+  } catch {
+    // Non-fatal: in-memory state remains authoritative for this process
+  }
 }
 
 /**
@@ -122,12 +176,62 @@ export function scheduleSepidarAutoSyncAfterIngest(branchId: string): void {
       pendingIngestResyncBranches.add(branchId);
       return;
     }
+    const nowIso = new Date().toISOString();
+    const bgJob: SepidarAutoSyncJobState = {
+      jobId: `sync_ingest_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      branchId,
+      mode: 'ingest_hook',
+      status: 'running',
+      startedAt: nowIso,
+      finishedAt: null,
+      heartbeatAt: nowIso,
+      processInstanceId: SEPIDAR_PROCESS_INSTANCE_ID,
+      progressLabel: 'همگام‌سازی خودکار پس‌زمینه پس از دریافت داده سپیدار...',
+      result: null,
+      error: null,
+    };
+    branchAutoSyncJobs.set(branchId, bgJob);
+    void persistAutoSyncJobState(branchId, bgJob, true);
+
     void runSepidarAutoSyncForBranch({
       branchId,
       mode: 'ingest_hook',
-    }).catch((err) => {
-      console.warn('[SepidarAutoSync] Background ingest_hook warning:', err?.message || err);
-    });
+      onProgress: (label) => {
+        const cur = branchAutoSyncJobs.get(branchId);
+        if (cur && cur.jobId === bgJob.jobId && cur.status === 'running') {
+          cur.progressLabel = label;
+          cur.heartbeatAt = new Date().toISOString();
+          void persistAutoSyncJobState(branchId, cur, false);
+        }
+      },
+    })
+      .then((result) => {
+        const doneJob: SepidarAutoSyncJobState = {
+          ...bgJob,
+          status: 'completed',
+          finishedAt: new Date().toISOString(),
+          heartbeatAt: new Date().toISOString(),
+          progressLabel: result.message || 'همگام‌سازی خودکار پس‌زمینه تکمیل شد.',
+          result,
+          error: null,
+        };
+        branchAutoSyncJobs.set(branchId, doneJob);
+        void persistAutoSyncJobState(branchId, doneJob, true);
+      })
+      .catch((err) => {
+        console.warn('[SepidarAutoSync] Background ingest_hook warning:', err?.message || err);
+        const failJob: SepidarAutoSyncJobState = {
+          ...bgJob,
+          status: 'failed',
+          finishedAt: new Date().toISOString(),
+          heartbeatAt: new Date().toISOString(),
+          progressLabel: 'خطا در همگام‌سازی خودکار پس‌زمینه',
+          result: null,
+          error: err?.message || 'خطا در همگام‌سازی خودکار سپیدار',
+        };
+        branchAutoSyncJobs.set(branchId, failJob);
+        void persistAutoSyncJobState(branchId, failJob, true);
+      });
   }, INGEST_DEBOUNCE_MS);
   if (typeof (timer as any).unref === 'function') {
     (timer as any).unref();
@@ -135,23 +239,54 @@ export function scheduleSepidarAutoSyncAfterIngest(branchId: string): void {
   ingestDebounceTimers.set(branchId, timer);
 }
 
-export interface SepidarAutoSyncJobState {
-  jobId: string;
-  branchId: string;
-  mode?: 'manual_incremental' | 'manual_full';
-  status: 'idle' | 'running' | 'completed' | 'failed';
-  startedAt: string | null;
-  finishedAt: string | null;
-  progressLabel: string;
-  result: SepidarAutoSyncRunResult | null;
-  error: string | null;
-}
-
-const branchAutoSyncJobs = new Map<string, SepidarAutoSyncJobState>();
-
-export function getSepidarAutoSyncJobStatus(branchId: string): SepidarAutoSyncJobState {
+export async function getSepidarAutoSyncJobStatus(branchId: string): Promise<SepidarAutoSyncJobState> {
   const existing = branchAutoSyncJobs.get(branchId);
   if (existing) return existing;
+
+  // Fallback to PostgreSQL persisted state (survives server restarts & multi-worker polls)
+  try {
+    const pool = await getPgPoolAsync(branchId);
+    if (pool) {
+      await ensureAutoSyncSettingsTable(pool, branchId);
+      const res = await pool.query(
+        `SELECT job_json, updated_at FROM sepidar_auto_sync_jobs WHERE branch_id = $1 LIMIT 1`,
+        [branchId]
+      );
+      if (res.rows.length > 0 && res.rows[0].job_json && typeof res.rows[0].job_json === 'object') {
+        const persisted = res.rows[0].job_json as SepidarAutoSyncJobState;
+        const updatedMs =
+          res.rows[0].updated_at instanceof Date
+            ? res.rows[0].updated_at.getTime()
+            : Date.parse(String(res.rows[0].updated_at || '')) || 0;
+        const ageMs = Date.now() - updatedMs;
+
+        if (
+          persisted.status === 'running' &&
+          !activeAutoSyncLocks.has(branchId) &&
+          persisted.processInstanceId !== SEPIDAR_PROCESS_INSTANCE_ID &&
+          ageMs > 15_000
+        ) {
+          const recovered: SepidarAutoSyncJobState = {
+            ...persisted,
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            progressLabel: 'فرآیند سرور در میانه همگام‌سازی ری‌استارت شد.',
+            error: 'فرآیند سرور در میانه همگام‌سازی خودکار ری‌استارت شد. لطفاً مجدداً تلاش کنید.',
+          };
+          branchAutoSyncJobs.set(branchId, recovered);
+          void persistAutoSyncJobState(branchId, recovered, true);
+          return recovered;
+        }
+        if (persisted.status === 'completed' || persisted.status === 'failed') {
+          branchAutoSyncJobs.set(branchId, persisted);
+        }
+        return persisted;
+      }
+    }
+  } catch {
+    // Non-fatal fallback to lock/idle status
+  }
+
   return {
     jobId: '',
     branchId,
@@ -175,32 +310,37 @@ export function startSepidarAutoSyncJob(params: {
   const runMode: 'manual_incremental' | 'manual_full' = params.fullResync ? 'manual_full' : 'manual_incremental';
   const current = branchAutoSyncJobs.get(branchId);
   if ((current && current.status === 'running') || activeAutoSyncLocks.has(branchId)) {
-    return {
-      started: false,
-      job:
-        current && current.status === 'running'
-          ? current
-          : {
-              jobId: `sync_${Date.now()}`,
-              branchId,
-              mode: runMode,
-              status: 'running',
-              startedAt: new Date().toISOString(),
-              finishedAt: null,
-              progressLabel: 'همگام‌سازی خودکار هم‌اکنون در حال اجراست...',
-              result: null,
-              error: null,
-            },
+    if (current && current.status === 'running') {
+      return { started: false, job: current };
+    }
+    const attachedJob: SepidarAutoSyncJobState = {
+      jobId: `sync_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      branchId,
+      mode: runMode,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      heartbeatAt: new Date().toISOString(),
+      processInstanceId: SEPIDAR_PROCESS_INSTANCE_ID,
+      progressLabel: 'همگام‌سازی خودکار هم‌اکنون در حال اجراست...',
+      result: null,
+      error: null,
     };
+    branchAutoSyncJobs.set(branchId, attachedJob);
+    void persistAutoSyncJobState(branchId, attachedJob, true);
+    return { started: false, job: attachedJob };
   }
 
+  const nowIso = new Date().toISOString();
   const job: SepidarAutoSyncJobState = {
     jobId: `sync_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     branchId,
     mode: runMode,
     status: 'running',
-    startedAt: new Date().toISOString(),
+    startedAt: nowIso,
     finishedAt: null,
+    heartbeatAt: nowIso,
+    processInstanceId: SEPIDAR_PROCESS_INSTANCE_ID,
     progressLabel:
       runMode === 'manual_full'
         ? 'در حال آماده‌سازی بازهمگام‌سازی کامل دوره فعال...'
@@ -209,6 +349,7 @@ export function startSepidarAutoSyncJob(params: {
     error: null,
   };
   branchAutoSyncJobs.set(branchId, job);
+  void persistAutoSyncJobState(branchId, job, true);
 
   void (async () => {
     try {
@@ -221,6 +362,8 @@ export function startSepidarAutoSyncJob(params: {
           const j = branchAutoSyncJobs.get(branchId);
           if (j && j.jobId === job.jobId && j.status === 'running') {
             j.progressLabel = label;
+            j.heartbeatAt = new Date().toISOString();
+            void persistAutoSyncJobState(branchId, j, false);
           }
         },
       });
@@ -228,11 +371,13 @@ export function startSepidarAutoSyncJob(params: {
         ...job,
         status: 'completed',
         finishedAt: new Date().toISOString(),
+        heartbeatAt: new Date().toISOString(),
         progressLabel: result.message || 'همگام‌سازی خودکار با موفقیت تکمیل شد.',
         result,
         error: null,
       };
       branchAutoSyncJobs.set(branchId, finishedJob);
+      await persistAutoSyncJobState(branchId, finishedJob, true);
       if (onComplete) {
         try {
           await onComplete(result);
@@ -241,14 +386,17 @@ export function startSepidarAutoSyncJob(params: {
         }
       }
     } catch (err: any) {
-      branchAutoSyncJobs.set(branchId, {
+      const failedJob: SepidarAutoSyncJobState = {
         ...job,
         status: 'failed',
         finishedAt: new Date().toISOString(),
+        heartbeatAt: new Date().toISOString(),
         progressLabel: 'خطا در اجرای همگام‌سازی خودکار',
         result: null,
         error: err?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار',
-      });
+      };
+      branchAutoSyncJobs.set(branchId, failedJob);
+      await persistAutoSyncJobState(branchId, failedJob, true);
     }
   })();
 
@@ -939,6 +1087,7 @@ export function buildCompositeTreasuryReceiptFromSepidar(params: {
   fallbackCashDrawerId?: string;
   status: 'confirmed' | 'cancelled';
   existing?: TreasuryReceipt;
+  allocatedReceiptNo?: string;
 }): TreasuryReceipt {
   const {
     rec,
@@ -952,6 +1101,7 @@ export function buildCompositeTreasuryReceiptFromSepidar(params: {
     fallbackCashDrawerId,
     status,
     existing,
+    allocatedReceiptNo,
   } = params;
   const p = rec.payload || {};
   const breakdown = extractReceiptChannelBreakdown(p);
@@ -1062,7 +1212,10 @@ export function buildCompositeTreasuryReceiptFromSepidar(params: {
     ...(existing || {}),
     id: existing?.id || `sep-rcpt-${rec.sourceId}`,
     periodId: activePeriodId,
-    receiptNo: rec.docNumber ? `SEP-RCV-${rec.docNumber}` : `SEP-RCV-${rec.sourceId}`,
+    receiptNo:
+      existing?.receiptNo ||
+      allocatedReceiptNo ||
+      (rec.docNumber ? `SEP-RCV-${rec.docNumber}` : `SEP-RCV-${rec.sourceId}`),
     date: jalali,
     time,
     counterpartyType,
@@ -2013,8 +2166,10 @@ export async function runSepidarAutoSyncForBranch(params: {
       }
       const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(su.code));
       const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(su.accountingCode));
+      const sc3 = stripLeadingZerosSafe(normalizeCodeSafe(su.sepidarSourceCode));
       if (sc1 && !supplierIdxByStrippedCode.has(sc1)) supplierIdxByStrippedCode.set(sc1, i);
       if (sc2 && !supplierIdxByStrippedCode.has(sc2)) supplierIdxByStrippedCode.set(sc2, i);
+      if (sc3 && !supplierIdxByStrippedCode.has(sc3)) supplierIdxByStrippedCode.set(sc3, i);
     }
 
     const customerIdxById = new Map<string, number>();
@@ -2030,15 +2185,12 @@ export async function runSepidarAutoSyncForBranch(params: {
       }
       const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(cu.code));
       const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(cu.accountingCode));
-      if (sc1) {
-        const arr = customerIdxsByStrippedCode.get(sc1) || [];
+      const sc3 = stripLeadingZerosSafe(normalizeCodeSafe(cu.sepidarSourceCode));
+      for (const sc of [sc1, sc2, sc3]) {
+        if (!sc) continue;
+        const arr = customerIdxsByStrippedCode.get(sc) || [];
         if (!arr.includes(idx)) arr.push(idx);
-        customerIdxsByStrippedCode.set(sc1, arr);
-      }
-      if (sc2 && sc2 !== sc1) {
-        const arr = customerIdxsByStrippedCode.get(sc2) || [];
-        if (!arr.includes(idx)) arr.push(idx);
-        customerIdxsByStrippedCode.set(sc2, arr);
+        customerIdxsByStrippedCode.set(sc, arr);
       }
       const ph = normalizeIranPhoneSafe(cu.phone);
       if (ph && ph.length >= 10) {
@@ -2090,7 +2242,7 @@ export async function runSepidarAutoSyncForBranch(params: {
 
     const syncedPartySourceIdsInRun = new Set<string>();
 
-    const syncSinglePartyRow = (rec: StagingRowLite, batchUpdates: StagingUpdateItem[]) => {
+    const syncSinglePartyRow = async (rec: StagingRowLite, batchUpdates: StagingUpdateItem[]) => {
       if (syncedPartySourceIdsInRun.has(rec.sourceId)) return;
       syncedPartySourceIdsInRun.add(rec.sourceId);
 
@@ -2151,10 +2303,17 @@ export async function runSepidarAutoSyncForBranch(params: {
           );
         } else {
           const newId = `sep-sup-${rec.sourceId}`;
+          let allocatedSupCode = sepCode || `SEP-SUP-${rec.sourceId}`;
+          try {
+            const alloc = await allocateFormattedDocumentNumber(branchId, activePeriodId, 'supplier_profile');
+            if (alloc?.docNo) allocatedSupCode = alloc.docNo;
+          } catch {
+            // fallback to default
+          }
           const created: Supplier = {
             id: newId,
             periodId: activePeriodId,
-            code: sepCode || `SEP-SUP-${rec.sourceId}`,
+            code: allocatedSupCode,
             accountingCode: sepCode || undefined,
             name: fullName,
             phone: normPhone,
@@ -2243,10 +2402,17 @@ export async function runSepidarAutoSyncForBranch(params: {
           );
         } else {
           const newId = `sep-cust-${rec.sourceId}`;
+          let allocatedCustCode = sepCode || `SEP-C-${rec.sourceId}`;
+          try {
+            const alloc = await allocateFormattedDocumentNumber(branchId, activePeriodId, 'customer_profile');
+            if (alloc?.docNo) allocatedCustCode = alloc.docNo;
+          } catch {
+            // fallback to default
+          }
           const created: Customer = {
             id: newId,
             periodId: activePeriodId,
-            code: sepCode || `SEP-C-${rec.sourceId}`,
+            code: allocatedCustCode,
             accountingCode: sepCode || undefined,
             name: fullName,
             type: 'حقیقی',
@@ -2311,7 +2477,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           [branchId, chunk]
         );
         for (const r of res.rows) {
-          syncSinglePartyRow(mapStagingRow(r), batchUpdates);
+          await syncSinglePartyRow(mapStagingRow(r), batchUpdates);
         }
       }
     };
@@ -2475,10 +2641,17 @@ export async function runSepidarAutoSyncForBranch(params: {
                 );
               } else {
                 const newId = `sep-cash-${rec.sourceId}`;
+                let allocatedCashCode = `SEP-CSH-${rec.sourceId}`;
+                try {
+                  const alloc = await allocateFormattedDocumentNumber(branchId, activePeriodId, 'treasury_cash_drawer');
+                  if (alloc?.docNo) allocatedCashCode = alloc.docNo;
+                } catch {
+                  // fallback
+                }
                 const created: CashDrawer = {
                   id: newId,
                   periodId: activePeriodId,
-                  code: `SEP-CSH-${rec.sourceId}`,
+                  code: allocatedCashCode,
                   name: title,
                   location: 'صندوق فروشگاه (سپیدار)',
                   initialBalance: 0,
@@ -2703,7 +2876,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             stats.party.skipped++;
             continue;
           }
-          syncSinglePartyRow(rec, partyUpdates);
+          await syncSinglePartyRow(rec, partyUpdates);
         }
         await flushStagingAndArchive(partyUpdates, []);
       });
@@ -2777,29 +2950,74 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
+        // Pre-allocate unique ERP receipt numbers in ONE batch for newly created confirmed receipts
+        let newReceiptsInBatchCount = 0;
+        for (let idxPre = 0; idxPre < batch.length; idxPre++) {
+          const rec = batch[idxPre];
+          if (
+            !isDocWithinDateBounds(
+              rec.docDate,
+              rec.jalaliDate,
+              config.autoSyncStartDate,
+              periodStartJalali,
+              periodEndJalali
+            )
+          ) {
+            continue;
+          }
+          if (resolveDocumentStatusMeaning(rec, statusMap) !== 'confirmed') continue;
+          const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
+          const existingIdx =
+            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+          if (existingIdx < 0 || !treasuryReceipts[existingIdx]?.receiptNo) {
+            newReceiptsInBatchCount++;
+          }
+        }
+        let allocatedReceiptNos: string[] = [];
+        if (newReceiptsInBatchCount > 0) {
+          try {
+            const batchAlloc = await allocateFormattedDocumentNumbersBatch(
+              branchId,
+              activePeriodId,
+              'treasury_receipt',
+              newReceiptsInBatchCount
+            );
+            allocatedReceiptNos = batchAlloc.docNos;
+          } catch (seqErr: any) {
+            console.warn('[SepidarAutoSync] Receipt sequence batch fallback:', seqErr?.message || seqErr);
+          }
+        }
+        let allocatedReceiptCursor = 0;
+
         for (let idxR = 0; idxR < batch.length; idxR++) {
           if (idxR > 0 && idxR % 200 === 0) await yieldToEventLoop();
           const rec = batch[idxR];
           const rp = rec.payload || {};
           const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
-          const rcptNo = rec.docNumber ? `SEP-R-${rec.docNumber}` : `SEP-R-${rec.sourceId}`;
+          const existingIdxPre =
+            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+          const fallbackRcptNo =
+            (existingIdxPre >= 0 ? treasuryReceipts[existingIdxPre]?.receiptNo : undefined) ||
+            (rec.docNumber ? `SEP-RCV-${rec.docNumber}` : `SEP-RCV-${rec.sourceId}`);
 
-          if (rp.SaleInvoiceRef) {
-            sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), {
-              id: deterministicRcptId,
-              receiptNo: rcptNo,
-            });
-          }
-          if (Array.isArray(rp.Settlements)) {
-            for (const st of rp.Settlements) {
-              if (st?.SaleInvoiceRef) {
-                sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), {
-                  id: deterministicRcptId,
-                  receiptNo: rcptNo,
-                });
+          const registerReceiptSaleLinks = (resolvedId: string, resolvedNo: string) => {
+            if (rp.SaleInvoiceRef) {
+              sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), {
+                id: resolvedId,
+                receiptNo: resolvedNo,
+              });
+            }
+            if (Array.isArray(rp.Settlements)) {
+              for (const st of rp.Settlements) {
+                if (st?.SaleInvoiceRef) {
+                  sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), {
+                    id: resolvedId,
+                    receiptNo: resolvedNo,
+                  });
+                }
               }
             }
-          }
+          };
 
           if (
             !isDocWithinDateBounds(
@@ -2810,6 +3028,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               periodEndJalali
             )
           ) {
+            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo);
             stats.receipt.skipped++;
             continue;
           }
@@ -2842,6 +3061,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           if (meaning !== 'confirmed') {
+            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo);
             stats.receipt.skipped++;
             continue;
           }
@@ -2869,6 +3089,10 @@ export async function runSepidarAutoSyncForBranch(params: {
             false
           );
 
+          const existingRec = existingIdx >= 0 ? treasuryReceipts[existingIdx] : undefined;
+          const allocatedReceiptNo =
+            existingRec?.receiptNo ? undefined : allocatedReceiptNos[allocatedReceiptCursor++];
+
           const built = buildCompositeTreasuryReceiptFromSepidar({
             rec,
             activePeriodId,
@@ -2880,8 +3104,11 @@ export async function runSepidarAutoSyncForBranch(params: {
             bankAccountIdBySepidarId,
             fallbackCashDrawerId,
             status: 'confirmed',
-            existing: existingIdx >= 0 ? treasuryReceipts[existingIdx] : undefined,
+            existing: existingRec,
+            allocatedReceiptNo,
           });
+
+          registerReceiptSaleLinks(built.id, built.receiptNo);
 
           let mutated = false;
           if (existingIdx >= 0) {
@@ -3022,6 +3249,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               notes: 'فاکتور ابطال‌شده در سپیدار',
               linkedTreasuryReceiptId: linkedRcpt?.id || null,
               linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
+              useDocSequence: true,
             });
             pendingSaleStagingMeta.push({
               rec,
@@ -3130,6 +3358,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 `فاکتور همگام‌سازی‌شده از سپیدار (شماره ${rec.docNumber || rec.sourceId})`,
               linkedTreasuryReceiptId: linkedRcpt?.id || null,
               linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
+              useDocSequence: true,
             });
             pendingSaleStagingMeta.push({
               rec,
@@ -3157,6 +3386,10 @@ export async function runSepidarAutoSyncForBranch(params: {
             const resolvedId =
               bulkRes.idByExternalSourceId.get(meta.rec.sourceId) ||
               `sep-posinv-${activePeriodId}-${meta.rec.sourceId}`.slice(0, 120);
+            const resolvedInvNo =
+              bulkRes.invoiceNoByExternalSourceId.get(meta.rec.sourceId) ||
+              meta.rec.docNumber ||
+              meta.rec.sourceId;
             if (meta.isCancelled) {
               queueStagingUpdate(
                 batchUpdates,
@@ -3165,7 +3398,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                   matchStatus: 'transferred',
                   erpEntityType: 'posInvoice',
                   erpRecordId: resolvedId,
-                  suggestedErpLabel: `فاکتور ابطالی ${meta.rec.docNumber || meta.rec.sourceId}`,
+                  suggestedErpLabel: `فاکتور ابطالی ${resolvedInvNo}`,
                   transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
                 },
                 true
@@ -3190,7 +3423,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                   matchStatus: 'transferred',
                   erpEntityType: 'posInvoice',
                   erpRecordId: resolvedId,
-                  suggestedErpLabel: `فاکتور ${meta.rec.docNumber || meta.rec.sourceId}`,
+                  suggestedErpLabel: `فاکتور ${resolvedInvNo}`,
                   transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${meta.lineCount} ردیف — بدون سند و بدون خروج انبار خودکار${meta.linkedReceiptNo ? ` · متصل به دریافت ${meta.linkedReceiptNo}` : ''})`,
                 },
                 meta.rec.matchStatus !== 'transferred'
@@ -3227,6 +3460,45 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
+
+        // Pre-allocate unique purchase_invoice numbers in ONE batch for new confirmed purchases
+        let newPurchasesCount = 0;
+        for (let idxPre = 0; idxPre < batch.length; idxPre++) {
+          const rec = batch[idxPre];
+          if (
+            !isDocWithinDateBounds(
+              rec.docDate,
+              rec.jalaliDate,
+              config.autoSyncStartDate,
+              periodStartJalali,
+              periodEndJalali
+            )
+          ) {
+            continue;
+          }
+          if (resolveDocumentStatusMeaning(rec, statusMap) !== 'confirmed') continue;
+          const deterministicPurId = `sep-pinv-${rec.sourceId}`;
+          const existingIdx =
+            purchaseIdxBySepId.get(rec.sourceId) ?? purchaseIdxById.get(deterministicPurId) ?? -1;
+          if (existingIdx < 0 || !purchaseInvoices[existingIdx]?.invoiceNumber) {
+            newPurchasesCount++;
+          }
+        }
+        let allocatedPurchaseNos: string[] = [];
+        if (newPurchasesCount > 0) {
+          try {
+            const batchAlloc = await allocateFormattedDocumentNumbersBatch(
+              branchId,
+              activePeriodId,
+              'purchase_invoice',
+              newPurchasesCount
+            );
+            allocatedPurchaseNos = batchAlloc.docNos;
+          } catch (seqErr: any) {
+            console.warn('[SepidarAutoSync] Purchase sequence batch fallback:', seqErr?.message || seqErr);
+          }
+        }
+        let allocatedPurchaseCursor = 0;
 
         const cancelledPurchaseIndices = new Set<number>();
         for (let idxPu = 0; idxPu < batch.length; idxPu++) {
@@ -3279,6 +3551,10 @@ export async function runSepidarAutoSyncForBranch(params: {
           );
           const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
           const existing = existingIdx >= 0 ? purchaseInvoices[existingIdx] : undefined;
+          const allocatedPurchaseNo =
+            existing?.invoiceNumber ||
+            allocatedPurchaseNos[allocatedPurchaseCursor++] ||
+            (rec.docNumber ? `SEP-PUR-${rec.docNumber}` : `SEP-PUR-${rec.sourceId}`);
 
           const built: PurchaseInvoice = {
             ...(existing || {}),
@@ -3287,7 +3563,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             supplierId: partyInfo.id || `sep-sup-${String(p.PartyRef || 'unknown')}`,
             supplierName: partyInfo.name,
             date: jalali,
-            invoiceNumber: rec.docNumber ? `SEP-PUR-${rec.docNumber}` : `SEP-PUR-${rec.sourceId}`,
+            invoiceNumber: allocatedPurchaseNo,
             totalAmount: Math.max(0, toRialInteger(rec.netAmountRial || rec.totalAmountRial || 0)),
             items: itemsArr.map((it: any) => {
               const itemRef = String(it?.ItemRef ?? '').trim();
@@ -3414,6 +3690,45 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
+        // Pre-allocate unique treasury_payment numbers in ONE batch for new confirmed payments
+        let newPaymentsCount = 0;
+        for (let idxPre = 0; idxPre < batch.length; idxPre++) {
+          const rec = batch[idxPre];
+          if (
+            !isDocWithinDateBounds(
+              rec.docDate,
+              rec.jalaliDate,
+              config.autoSyncStartDate,
+              periodStartJalali,
+              periodEndJalali
+            )
+          ) {
+            continue;
+          }
+          if (resolveDocumentStatusMeaning(rec, statusMap) !== 'confirmed') continue;
+          const deterministicPayId = `sep-pay-${rec.sourceId}`;
+          const existingIdx =
+            paymentIdxBySepId.get(rec.sourceId) ?? paymentIdxById.get(deterministicPayId) ?? -1;
+          if (existingIdx < 0 || !treasuryPayments[existingIdx]?.paymentNo) {
+            newPaymentsCount++;
+          }
+        }
+        let allocatedPaymentNos: string[] = [];
+        if (newPaymentsCount > 0) {
+          try {
+            const batchAlloc = await allocateFormattedDocumentNumbersBatch(
+              branchId,
+              activePeriodId,
+              'treasury_payment',
+              newPaymentsCount
+            );
+            allocatedPaymentNos = batchAlloc.docNos;
+          } catch (seqErr: any) {
+            console.warn('[SepidarAutoSync] Payment sequence batch fallback:', seqErr?.message || seqErr);
+          }
+        }
+        let allocatedPaymentCursor = 0;
+
         for (let idxP = 0; idxP < batch.length; idxP++) {
           if (idxP > 0 && idxP % 200 === 0) await yieldToEventLoop();
           const rec = batch[idxP];
@@ -3484,12 +3799,16 @@ export async function runSepidarAutoSyncForBranch(params: {
             lastModDate: p.LastModificationDate || rec.sourceModDate,
           });
           const existing = existingIdx >= 0 ? treasuryPayments[existingIdx] : undefined;
+          const allocatedPaymentNo =
+            existing?.paymentNo ||
+            allocatedPaymentNos[allocatedPaymentCursor++] ||
+            (rec.docNumber ? `SEP-PAY-${rec.docNumber}` : `SEP-PAY-${rec.sourceId}`);
 
           const built: TreasuryPayment = {
             ...(existing || {}),
             id: existing?.id || deterministicPayId,
             periodId: activePeriodId,
-            paymentNo: rec.docNumber ? `SEP-PAY-${rec.docNumber}` : `SEP-PAY-${rec.sourceId}`,
+            paymentNo: allocatedPaymentNo,
             date: jalali,
             time,
             beneficiaryType:
@@ -3583,6 +3902,45 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
+        // Pre-allocate unique treasury_settlement numbers in ONE batch for new confirmed offsettings
+        let newSettlementsCount = 0;
+        for (let idxPre = 0; idxPre < batch.length; idxPre++) {
+          const rec = batch[idxPre];
+          if (
+            !isDocWithinDateBounds(
+              rec.docDate,
+              rec.jalaliDate,
+              config.autoSyncStartDate,
+              periodStartJalali,
+              periodEndJalali
+            )
+          ) {
+            continue;
+          }
+          if (resolveDocumentStatusMeaning(rec, statusMap) !== 'confirmed') continue;
+          const deterministicSetId = `sep-set-${rec.sourceId}`;
+          const existingIdx =
+            settlementIdxBySepId.get(rec.sourceId) ?? settlementIdxById.get(deterministicSetId) ?? -1;
+          if (existingIdx < 0 || !counterpartySettlements[existingIdx]?.settlementNo) {
+            newSettlementsCount++;
+          }
+        }
+        let allocatedSettlementNos: string[] = [];
+        if (newSettlementsCount > 0) {
+          try {
+            const batchAlloc = await allocateFormattedDocumentNumbersBatch(
+              branchId,
+              activePeriodId,
+              'treasury_settlement',
+              newSettlementsCount
+            );
+            allocatedSettlementNos = batchAlloc.docNos;
+          } catch (seqErr: any) {
+            console.warn('[SepidarAutoSync] Settlement sequence batch fallback:', seqErr?.message || seqErr);
+          }
+        }
+        let allocatedSettlementCursor = 0;
+
         for (let idxO = 0; idxO < batch.length; idxO++) {
           if (idxO > 0 && idxO % 200 === 0) await yieldToEventLoop();
           const rec = batch[idxO];
@@ -3633,12 +3991,16 @@ export async function runSepidarAutoSyncForBranch(params: {
           const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
           const existing = existingIdx >= 0 ? counterpartySettlements[existingIdx] : undefined;
           const amt = Math.max(0, toRialInteger(rec.netAmountRial || rec.totalAmountRial || p.Amount || 0));
+          const allocatedSettlementNo =
+            existing?.settlementNo ||
+            allocatedSettlementNos[allocatedSettlementCursor++] ||
+            (rec.docNumber ? `SEP-SET-${rec.docNumber}` : `SEP-SET-${rec.sourceId}`);
 
           const built: CounterpartySettlement = {
             ...(existing || {}),
             id: existing?.id || deterministicSetId,
             periodId: activePeriodId,
-            settlementNo: rec.docNumber ? `SEP-SET-${rec.docNumber}` : `SEP-SET-${rec.sourceId}`,
+            settlementNo: allocatedSettlementNo,
             date: jalali,
             partyType: partyInfo.type === 'supplier' ? 'supplier' : 'customer',
             partyId: partyInfo.id || `sep-party-${String(p.DebitPartyRef || p.CreditPartyRef || rec.sourceId)}`,

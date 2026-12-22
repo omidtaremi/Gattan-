@@ -20,10 +20,13 @@ import {
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import {
+  ERP_DOCUMENT_CATEGORY_LABELS_FA,
   ERP_DOCUMENT_STORAGE_KIND,
+  ERP_DOCUMENT_TYPE_CATEGORY,
   ERP_DOCUMENT_TYPE_LABELS_FA,
   formatDocumentNumber,
   type ErpDocSequenceConfig,
+  type ErpDocumentCategory,
   type ErpDocumentType,
   type ErpResequenceResult,
   type ErpResequenceSample,
@@ -34,6 +37,10 @@ import {
   saveDocSequenceConfigApi,
   syncClientDocSequenceLastValueApi,
 } from '../../services/erpSuiteService';
+import {
+  invalidateDocNumberingCache,
+  primeDocNumberingCache,
+} from '../../services/documentNumberingClient';
 import { toPersianDigits } from '../../utils/persianUtils';
 import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
@@ -48,7 +55,7 @@ interface Props {
   onCoaChanged?: () => Promise<void>;
 }
 
-type FilterMode = 'all' | 'server' | 'client';
+type FilterMode = 'all' | 'server' | 'client' | ErpDocumentCategory;
 
 function buildClientResequencePlan(
   db: AppDatabase,
@@ -353,20 +360,32 @@ function buildClientResequencePlan(
       }
       if (samples.length < 15) samples.push({ id: r.id, oldNo, newNo: nextNo, date: r.date });
     });
+    const orderHits = (db.customerProductionOrders || []).filter(
+      (o) => o.periodId === activePeriodId && o.treasuryReceiptId && idToNew.has(o.treasuryReceiptId)
+    ).length;
+    if (orderHits > 0) {
+      cascadedRefsCount += orderHits;
+      cascadedTargets.push(`سفارش‌های تولید مشتری (${orderHits})`);
+    }
     return {
       result: {
         docType,
         dryRun: true,
         affectedCount,
-        cascadedRefsCount: 0,
+        cascadedRefsCount,
         newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
         previewSamples: samples,
-        cascadedTargets: [],
+        cascadedTargets,
       },
       applyToDb: () => ({
         ...db,
         treasuryReceipts: (db.treasuryReceipts || []).map((r) =>
           idToNew.has(r.id) ? { ...r, receiptNo: idToNew.get(r.id)! } : r
+        ),
+        customerProductionOrders: (db.customerProductionOrders || []).map((o) =>
+          o.periodId === activePeriodId && o.treasuryReceiptId && idToNew.has(o.treasuryReceiptId)
+            ? { ...o, treasuryReceiptNo: idToNew.get(o.treasuryReceiptId)! }
+            : o
         ),
       }),
     };
@@ -382,8 +401,55 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(p.paymentNo || '');
       idToNew.set(p.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
       if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo, date: p.date });
+    });
+    const chequeHits = (db.chequeLeaves || []).filter(
+      (l) => l.paymentId && idToNew.has(l.paymentId)
+    ).length;
+    if (chequeHits > 0) {
+      cascadedRefsCount += chequeHits;
+      cascadedTargets.push(`برگه‌های چک صادرشده (${chequeHits})`);
+    }
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets,
+      },
+      applyToDb: () => ({
+        ...db,
+        treasuryPayments: (db.treasuryPayments || []).map((p) =>
+          idToNew.has(p.id) ? { ...p, paymentNo: idToNew.get(p.id)! } : p
+        ),
+        chequeLeaves: (db.chequeLeaves || []).map((l) =>
+          l.paymentId && idToNew.has(l.paymentId)
+            ? { ...l, paymentNo: idToNew.get(l.paymentId)! }
+            : l
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_barter') {
+    const list = (db.barterTransactions || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((b, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(b.barterNo || '');
+      idToNew.set(b.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: b.id, oldNo, newNo: nextNo, date: b.date });
     });
     return {
       result: {
@@ -397,8 +463,297 @@ function buildClientResequencePlan(
       },
       applyToDb: () => ({
         ...db,
-        treasuryPayments: (db.treasuryPayments || []).map((p) =>
-          idToNew.has(p.id) ? { ...p, paymentNo: idToNew.get(p.id)! } : p
+        barterTransactions: (db.barterTransactions || []).map((b) =>
+          idToNew.has(b.id) ? { ...b, barterNo: idToNew.get(b.id)! } : b
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_barter_contract') {
+    const list = (db.barterTransactions || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((b, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(b.contractNo || '');
+      idToNew.set(b.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: b.id, oldNo, newNo: nextNo, date: b.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        barterTransactions: (db.barterTransactions || []).map((b) =>
+          idToNew.has(b.id) ? { ...b, contractNo: idToNew.get(b.id)! } : b
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_settlement') {
+    const list = (db.counterpartySettlements || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((s, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(s.settlementNo || '');
+      idToNew.set(s.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo, date: s.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        counterpartySettlements: (db.counterpartySettlements || []).map((s) =>
+          idToNew.has(s.id) ? { ...s, settlementNo: idToNew.get(s.id)! } : s
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_shift_closeout') {
+    const list = (db.cashierShiftCloseouts || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((c, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(c.closeoutNo || '');
+      idToNew.set(c.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo, date: c.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        cashierShiftCloseouts: (db.cashierShiftCloseouts || []).map((c) =>
+          idToNew.has(c.id) ? { ...c, closeoutNo: idToNew.get(c.id)! } : c
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_cash_drawer') {
+    const list = (db.cashDrawers || [])
+      .filter((x) => !x.periodId || x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.id).localeCompare(String(b.code || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((d, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(d.code || '');
+      idToNew.set(d.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: d.id, oldNo, newNo: nextNo });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        cashDrawers: (db.cashDrawers || []).map((d) =>
+          idToNew.has(d.id) ? { ...d, code: idToNew.get(d.id)! } : d
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_cashier') {
+    const list = (db.cashiers || [])
+      .filter((x) => !x.periodId || x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.id).localeCompare(String(b.code || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((c, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(c.code || '');
+      idToNew.set(c.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        cashiers: (db.cashiers || []).map((c) =>
+          idToNew.has(c.id) ? { ...c, code: idToNew.get(c.id)! } : c
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'daily_production_order') {
+    const list = (db.dailyDepartmentOrders || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((o, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(o.orderNumber || '');
+      idToNew.set(o.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        dailyDepartmentOrders: (db.dailyDepartmentOrders || []).map((o) =>
+          idToNew.has(o.id) ? { ...o, orderNumber: idToNew.get(o.id)! } : o
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'personnel_code') {
+    const list = (db.personnel || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => String(a.employeeCode || a.id).localeCompare(String(b.employeeCode || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((p, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(p.employeeCode || '');
+      idToNew.set(p.id, nextNo);
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
+      if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
+    });
+    const contractHits = (db.personnelContracts || []).filter((c) => c.periodId === activePeriodId && oldToNew.has(String(c.employeeCode || ''))).length;
+    const allocHits = (db.personnelAllocations || []).filter((a) => a.periodId === activePeriodId && oldToNew.has(String(a.employeeCode || ''))).length;
+    const settleHits = (db.personnelSettlements || []).filter((s) => s.periodId === activePeriodId && oldToNew.has(String(s.employeeCode || ''))).length;
+    if (contractHits > 0) {
+      cascadedRefsCount += contractHits;
+      cascadedTargets.push(`قراردادهای پرسنل (${contractHits})`);
+    }
+    if (allocHits > 0) {
+      cascadedRefsCount += allocHits;
+      cascadedTargets.push(`تخصیص بخش‌های پرسنل (${allocHits})`);
+    }
+    if (settleHits > 0) {
+      cascadedRefsCount += settleHits;
+      cascadedTargets.push(`اسناد تسویه پرسنل (${settleHits})`);
+    }
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets,
+      },
+      applyToDb: () => ({
+        ...db,
+        personnel: (db.personnel || []).map((p) =>
+          idToNew.has(p.id) ? { ...p, employeeCode: idToNew.get(p.id)! } : p
+        ),
+        personnelContracts: (db.personnelContracts || []).map((c) =>
+          c.periodId === activePeriodId && oldToNew.has(String(c.employeeCode || ''))
+            ? { ...c, employeeCode: oldToNew.get(String(c.employeeCode))! }
+            : c
+        ),
+        personnelAllocations: (db.personnelAllocations || []).map((a) =>
+          a.periodId === activePeriodId && oldToNew.has(String(a.employeeCode || ''))
+            ? { ...a, employeeCode: oldToNew.get(String(a.employeeCode))! }
+            : a
+        ),
+        personnelSettlements: (db.personnelSettlements || []).map((s) =>
+          s.periodId === activePeriodId && oldToNew.has(String(s.employeeCode || ''))
+            ? { ...s, employeeCode: oldToNew.get(String(s.employeeCode))! }
+            : s
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'personnel_settlement') {
+    const list = (db.personnelSettlements || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.settlementDate}|${a.id}`.localeCompare(`${b.settlementDate}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((s, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(s.settlementNo || '');
+      idToNew.set(s.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo, date: s.settlementDate });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        personnelSettlements: (db.personnelSettlements || []).map((s) =>
+          idToNew.has(s.id) ? { ...s, settlementNo: idToNew.get(s.id)! } : s
         ),
       }),
     };
@@ -477,6 +832,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
     try {
       const res = await fetchDocSequenceConfigs(activePeriodId, activeBranchId);
       setConfigs(res.configs || []);
+      primeDocNumberingCache(activePeriodId, res.configs || [], activeBranchId);
       const map: Record<string, ErpDocSequenceConfig> = {};
       for (const c of res.configs || []) {
         map[c.docType] = { ...c };
@@ -495,7 +851,10 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
 
   const filteredConfigs = useMemo(() => {
     if (filterMode === 'all') return configs;
-    return configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === filterMode);
+    if (filterMode === 'server' || filterMode === 'client') {
+      return configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === filterMode);
+    }
+    return configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === filterMode);
   }, [configs, filterMode]);
 
   const updateDraft = (docType: ErpDocumentType, patch: Partial<ErpDocSequenceConfig>) => {
@@ -534,6 +893,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
       feedback.success(
         `سری شماره‌گذاری «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» ذخیره شد (شماره بعدی: ${res.config.nextPreview}).`
       );
+      invalidateDocNumberingCache(activePeriodId, activeBranchId);
       await loadConfigs();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری');
@@ -722,14 +1082,30 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             [
               { id: 'all', label: `همه بخش‌ها (${toPersianDigits(configs.length)})` },
               {
-                id: 'server',
-                label: `اسناد عملیاتی سرور (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === 'server').length)})`,
+                id: 'treasury',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.treasury} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'treasury').length)})`,
               },
               {
-                id: 'client',
-                label: `شناسه‌ها و اسناد پایه (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === 'client').length)})`,
+                id: 'sales',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.sales} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'sales').length)})`,
               },
-            ] as const
+              {
+                id: 'inventory_prod',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.inventory_prod} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'inventory_prod').length)})`,
+              },
+              {
+                id: 'accounting',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.accounting} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'accounting').length)})`,
+              },
+              {
+                id: 'hr',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.hr} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'hr').length)})`,
+              },
+              {
+                id: 'master',
+                label: `${ERP_DOCUMENT_CATEGORY_LABELS_FA.master} (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_TYPE_CATEGORY[c.docType] === 'master').length)})`,
+              },
+            ] as Array<{ id: FilterMode; label: string }>
           ).map((f) => (
             <button
               key={f.id}

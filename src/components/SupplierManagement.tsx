@@ -33,6 +33,7 @@ import {
 import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { useErpFeedback } from './ui/ToastContext';
 import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
+import { allocateNextDocNumber } from '../services/documentNumberingClient';
 import { checkSupplierUsage } from '../utils/entityUsageGuard';
 import { fetchSubledgers } from '../services/accountingService';
 import type { AccSubledger } from '../shared/accounting';
@@ -200,7 +201,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
 
   // --- ACTIONS ---
-  const handleSaveSupplier = (e: React.FormEvent) => {
+  const handleSaveSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!supName.trim()) {
       feedback.warning('وارد کردن نام تامین‌کننده الزامی است.');
@@ -208,6 +209,13 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
     }
 
     const isEdit = !!editingSupplier;
+    const allocatedSupplierCode = isEdit
+      ? editingSupplier!.code
+      : await allocateNextDocNumber(
+          'supplier_profile',
+          activePeriodId,
+          (db.suppliers || []).map((s) => s.code)
+        );
     const targetSupplier: Supplier = isEdit
       ? {
           ...editingSupplier!,
@@ -222,6 +230,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
       : {
           id: nextSimpleId(db.suppliers || [], 'sup'),
           periodId: activePeriodId,
+          code: allocatedSupplierCode,
           name: supName.trim(),
           accountingCode: supAccountingCode.trim() || undefined,
           phone: supPhone.trim(),

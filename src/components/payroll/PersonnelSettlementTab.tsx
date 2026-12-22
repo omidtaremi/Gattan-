@@ -16,6 +16,10 @@ import {
   parseEffectiveDepartureLastWorkYM, getFiscalYearFromPeriod
 } from '../../utils/persianUtils';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+} from '../../services/documentNumberingClient';
 import { 
   Calculator, FileText, Printer, Download, Plus, Search, Trash2, 
   Edit3, CheckCircle2, AlertCircle, Calendar, DollarSign, Users, 
@@ -2386,7 +2390,7 @@ export default function PersonnelSettlementTab({
   }, [initialEmployeeCode, initialContext]);
 
   // Save Settlement
-  const handleSaveSettlement = () => {
+  const handleSaveSettlement = async () => {
     setFormErrorMessage('');
     if (isModalReadOnly) {
       setFormErrorMessage('این برگه تسویه حساب در حالت فقط مشاهده است و امکان ویرایش آن وجود ندارد.');
@@ -2436,11 +2440,15 @@ export default function PersonnelSettlementTab({
     }
 
     const currentList = db.personnelSettlements || [];
-    const activePeriodObj = (db.periods || []).find(p => p.id === activePeriodId);
     const cleanSettlementDate = dateCheck.settlementDate;
-    const yearPrefix = cleanSettlementDate.split('/')[0] || String(getFiscalYearFromPeriod(activePeriodObj, activePeriodId));
-    const periodSettlementCount = currentList.filter(s => s.periodId === activePeriodId).length;
-    const autoNumber = `SET-${yearPrefix}-${String(periodSettlementCount + 1).padStart(3, '0')}`;
+    const existingSettlementNo = editingId ? currentList.find(s => s.id === editingId)?.settlementNo : undefined;
+    const resolvedSettlementNo =
+      existingSettlementNo ||
+      (await allocateNextDocNumber(
+        'personnel_settlement',
+        activePeriodId,
+        currentList.map((s) => s.settlementNo)
+      ));
     const normalizedStartDate = dateCheck.start;
     const normalizedEndDate = dateCheck.end;
     const effectiveReason: SettlementReason = formSettlementType === 'without_departure' ? 'contract_end' : formReason;
@@ -2448,7 +2456,7 @@ export default function PersonnelSettlementTab({
     const newRecord: PersonnelSettlement = {
       id: editingId || nextSimpleId(currentList, getPrefixForCollection('personnelSettlements')),
       periodId: activePeriodId,
-      settlementNo: editingId ? (currentList.find(s => s.id === editingId)?.settlementNo || autoNumber) : autoNumber,
+      settlementNo: resolvedSettlementNo,
       employeeCode: formEmployeeCode,
       contractId: formContractId || undefined,
       settlementType: formSettlementType,
@@ -2673,10 +2681,11 @@ export default function PersonnelSettlementTab({
       return;
     }
     const currentList = db.personnelSettlements || [];
-    const activePeriodObj = (db.periods || []).find(p => p.id === activePeriodId);
-    const yearPrefix = formSettlementDate.split('/')[0] || String(getFiscalYearFromPeriod(activePeriodObj, activePeriodId));
-    const periodSettlementCount = currentList.filter(s => s.periodId === activePeriodId).length;
-    const autoNumber = `SET-${yearPrefix}-${String(periodSettlementCount + 1).padStart(3, '0')}`;
+    const autoNumber = buildNextDocNumberSync(
+      'personnel_settlement',
+      activePeriodId,
+      currentList.map((s) => s.settlementNo)
+    );
 
     const draftRecord: PersonnelSettlement = {
       id: editingId || `settle-draft-preview`,

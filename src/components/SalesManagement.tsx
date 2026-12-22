@@ -23,6 +23,12 @@ import { canAccessSubTab } from '../shared/rbac';
 import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory';
 import { SalePriceHistorySection } from './SalePriceHistorySection';
 import SearchableSelect from './SearchableSelect';
+import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  loadDocNumberingConfigsCached,
+  previewNextDocNumber,
+} from '../services/documentNumberingClient';
 import { BarcodeManagement } from './BarcodeManagement';
 import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
 import { detectDuplicateProducts, type ProductMergeSummary } from '../utils/productDuplicateEngine';
@@ -2385,15 +2391,24 @@ export default function SalesManagement({
     return pList;
   }, [products, prodSearch, selectedCatFilter]);
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     const isEdit = !!editingProduct;
     const stableId = isEdit 
       ? editingProduct.id 
       : nextSimpleId(db.products, 'prod');
+    const previewProductCode = !isEdit
+      ? buildNextDocNumberSync('product_catalog', activePeriodId, products.map((p) => p.code))
+      : '';
+    const rawCodeInput = (isEdit ? editingProduct!.code : newProduct.code || '').trim();
+    const resolvedProductCode = isEdit
+      ? rawCodeInput
+      : !rawCodeInput || rawCodeInput === previewProductCode
+        ? await allocateNextDocNumber('product_catalog', activePeriodId, products.map((p) => p.code))
+        : rawCodeInput;
     const rawTarget = isEdit 
       ? editingProduct! 
-      : { ...newProduct, id: stableId, periodId: activePeriodId } as Product;
+      : ({ ...newProduct, code: resolvedProductCode, id: stableId, periodId: activePeriodId } as Product);
 
     if (!rawTarget.name || !rawTarget.code) {
       alert('وارد کردن کد محصول و نام محصول الزامی است.');
@@ -4383,7 +4398,14 @@ export default function SalesManagement({
               searchPlaceholder="جستجوی محصول در کاتالوگ (کد کالا، نام محصول، بارکد، گروه)..."
               onAdd={() => {
                 setEditingProduct(null);
+                const syncCode = buildNextDocNumberSync('product_catalog', activePeriodId, products.map((p) => p.code));
+                setNewProduct((prev) => ({ ...prev, code: prev.code?.trim() ? prev.code : syncCode }));
                 setIsProductFormOpen(true);
+                void loadDocNumberingConfigsCached(activePeriodId).then(() =>
+                  previewNextDocNumber('product_catalog', activePeriodId, products.map((p) => p.code))
+                ).then((previewCode) => {
+                  setNewProduct((prev) => (!prev.code || prev.code === syncCode ? { ...prev, code: previewCode } : prev));
+                });
               }}
               addLabel={ERP_BUTTON_LABELS.add}
               hasActiveFilters={Boolean(prodSearch || selectedCatFilter !== 'ALL')}

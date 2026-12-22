@@ -18,6 +18,7 @@ import {
   numberToWordsPersian, isValidJalaliDate
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import { allocateNextDocNumber } from '../../services/documentNumberingClient';
 import {
   KpiStrip,
   ModuleSubTabs,
@@ -446,7 +447,7 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
   };
 
   // Save Direct Issued Cheque and link with Treasury Payments
-  const handleSaveIssueCheque = (e: React.FormEvent) => {
+  const handleSaveIssueCheque = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!issuePayeeName.trim() || issueAmount <= 0) {
       alert('لطفاً نام ذینفع و مبلغ معتبر برگه چک را وارد نمایید.');
@@ -466,7 +467,8 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
     const book = bookMap.get(leaf.chequeBookId);
     const bank = bankMap.get(leaf.bankAccountId);
 
-    const paymentNo = `PAY-CHK-${leaf.leafNumber}`;
+    const existingPayNos = (db.treasuryPayments || []).map((p) => p.paymentNo);
+    const paymentNo = await allocateNextDocNumber('treasury_payment', activePeriodId, existingPayNos);
     const newPaymentId = nextSimpleId(db.treasuryPayments || [], getPrefixForCollection('treasuryPayments'));
 
     // Create Payment Record

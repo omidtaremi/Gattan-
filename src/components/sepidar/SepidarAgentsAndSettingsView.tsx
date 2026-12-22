@@ -55,12 +55,16 @@ import {
 } from '../../services/sepidarPosService';
 import { ErpButton, StatusText, UnifiedModal } from '../ui/UnifiedErpUi';
 import { SepidarAutoSyncSettingsCard } from './SepidarAutoSyncSettingsCard';
+import { SepidarPeriodPurgeCard } from './SepidarPeriodPurgeCard';
+import type { Period } from '../../types';
 
 type UnifiedSyncMode = 'incremental' | 'resync_range' | 'backfill' | 'purge_resync';
 
 interface Props {
   branchId: string;
   branches: BranchDefinition[];
+  periods?: Period[];
+  activePeriodId?: string;
   isAdmin: boolean;
   agents: SepidarAgentSummary[];
   checkpoints: SepidarCheckpointSummary[];
@@ -89,6 +93,8 @@ function formatDateTimeFa(iso?: string | null): string {
 export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   branchId,
   branches,
+  periods = [],
+  activePeriodId,
   isAdmin,
   agents,
   checkpoints,
@@ -629,6 +635,21 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         branchId={branchId}
         isAdmin={isAdmin}
         onSyncCompleted={async () => {
+          await onChanged();
+          if (onRefreshErp) {
+            await onRefreshErp();
+          }
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* Global Period-Scoped Purge for Sepidar-Imported ERP Data (Admin only) */}
+      <SepidarPeriodPurgeCard
+        branchId={branchId}
+        periods={periods}
+        activePeriodId={activePeriodId}
+        isAdmin={isAdmin}
+        onPurgeCompleted={async () => {
           await onChanged();
           if (onRefreshErp) {
             await onRefreshErp();

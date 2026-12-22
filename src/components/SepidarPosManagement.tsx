@@ -176,6 +176,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_manual_sync_requested: 'درخواست دریافت دستی',
   agent_resync_range_requested: 'بازخوانی مجدد اطلاعات (طبق بازه)',
   agent_purge_and_resync_requested: 'پاکسازی و دریافت مجدد دوره',
+  sepidar_period_purge_executed: 'پاک‌سازی سراسری اطلاعات سپیدار در دوره',
   agent_sync_start_date_updated: 'تغییر بازه تاریخ دریافت',
   agent_backfill_requested: 'درخواست دریافت تاریخی (Backfill)',
   agent_auto_update_toggled: 'تغییر وضعیت آپدیت خودکار',
@@ -215,6 +216,22 @@ function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
     if (d.includeMasterData) extras.push(`پایه: ${Number(c.stagingMasters || 0).toLocaleString('fa-IR')}`);
     if (d.includeImportedDocuments) extras.push(`آرشیو: ${Number(c.importedDocuments || 0).toLocaleString('fa-IR')}`);
     return `پاکسازی داده‌ها (${docsCnt} سند${extras.length ? ` · ${extras.join(' · ')}` : ''}) و دریافت مجدد از ابتدای دوره (${range}) ثبت شد.`;
+  }
+  if (log.action === 'sepidar_period_purge_executed') {
+    const c = (d.counts || {}) as Record<string, number>;
+    const pName = String(d.periodName || d.periodId || 'دوره فعال');
+    const opsCnt = Number(c.totalOperationalDeleted || 0).toLocaleString('fa-IR');
+    const extras: string[] = [];
+    if (Number(c.totalMastersDeleted || 0) > 0) {
+      extras.push(`حذف پایه: ${Number(c.totalMastersDeleted).toLocaleString('fa-IR')}`);
+    }
+    if (Number(c.totalMastersUnlinked || 0) > 0) {
+      extras.push(`قطع ارتباط پایه: ${Number(c.totalMastersUnlinked).toLocaleString('fa-IR')}`);
+    }
+    if (Number(c.accountingDraftVouchers || 0) > 0) {
+      extras.push(`سند پیش‌نویس حسابداری: ${Number(c.accountingDraftVouchers).toLocaleString('fa-IR')}`);
+    }
+    return `پاک‌سازی سراسری اطلاعات سپیدار در دوره «${pName}» (${opsCnt} سند عملیاتی${extras.length ? ` · ${extras.join(' · ')}` : ''}) انجام شد.`;
   }
   if (log.action === 'agent_sync_start_date_updated') {
     const start = formatSyncStartDateDualFa(d.nextSyncStartDate)?.jalali;
@@ -2454,6 +2471,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             <SepidarAgentsAndSettingsView
               branchId={activeBranchId}
               branches={branches}
+              periods={periods}
+              activePeriodId={activePeriodId}
               isAdmin={isAdmin}
               agents={overview?.agents || []}
               checkpoints={overview?.checkpoints || []}

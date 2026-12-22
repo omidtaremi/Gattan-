@@ -17,6 +17,11 @@ import {
 } from '../types';
 import { isAdminUser } from '../shared/rbac';
 import {
+  allocateNextDocNumber,
+  buildNextDocNumberSync,
+  loadDocNumberingConfigsCached,
+} from '../services/documentNumberingClient';
+import {
   toPersianDigits,
   toEnglishDigits,
   formatWithCommas,
@@ -695,6 +700,10 @@ export default function ProcurementManagement({
     return map;
   }, [db.suppliers, activePeriodId]);
 
+  useEffect(() => {
+    void loadDocNumberingConfigsCached(activePeriodId);
+  }, [activePeriodId]);
+
   const rawItemMap = useMemo(() => {
     const map: Record<string, Item> = {};
     rawItems.forEach(i => {
@@ -1315,8 +1324,14 @@ export default function ProcurementManagement({
 
       // First item in a new weekly order -> auto-create order & deactivate previous active orders in this period
       const newOrderId = nextSimpleId(db.procurementOrders || [], 'po');
+      const existingOrderNos = (db.procurementOrders || [])
+        .filter((o) => o.periodId === activePeriodId)
+        .map((o) => o.orderNo);
+      const nextOrderNo = buildNextDocNumberSync('procurement_order', activePeriodId, existingOrderNos);
+      void allocateNextDocNumber('procurement_order', activePeriodId, existingOrderNos);
       const nextOrder: ProcurementOrder = {
         id: newOrderId,
+        orderNo: nextOrderNo,
         periodId: activePeriodId,
         title: effTitle,
         requestedBy: effRequestedBy,

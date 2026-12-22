@@ -153,7 +153,14 @@ const branchPools = new Map<string, Pool>();
 const branchSchemaReady = new Set<string>();
 let isPgConfigured = false;
 let isPgReady = false;
+let hasEverConnectedToPg = false;
 let lastPgError: string | null = null;
+let initPgInFlight: Promise<void> | null = null;
+let lastInitAttemptAt = 0;
+let pgReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pgReconnectAttempts = 0;
+const PG_RECONNECT_THROTTLE_MS = 4_000;
+const MAX_BG_RECONNECT_ATTEMPTS = 24;
 
 function isPlaceholderValue(val?: string): boolean {
   if (!val) return false;
@@ -341,8 +348,27 @@ async function getBranchContext(
   return { targetPool, branch };
 }
 
+const isProductionPgEnv =
+  process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+
+// Ephemeral per-process fallback used ONLY in non-production dev/preview when AUTH_SECRET is unset
+const EPHEMERAL_DEV_AUTH_SECRET = crypto.randomBytes(32).toString('hex');
+
+function resolveSessionAuthSecret(): string {
+  const configured = String(process.env.AUTH_SECRET || '').trim();
+  if (configured && !isPlaceholderValue(configured)) {
+    return configured;
+  }
+  if (isProductionPgEnv) {
+    throw new Error(
+      'متغیر محیطی AUTH_SECRET در محیط Production تنظیم نشده است. لطفاً یک کلید تصادفی قوی (حداقل ۳۲ کاراکتر) در فایل .env تنظیم کنید.'
+    );
+  }
+  return EPHEMERAL_DEV_AUTH_SECRET;
+}
+
 function hashToken(token: string): string {
-  const secret = process.env.AUTH_SECRET || 'gatan-selfhosted-pg-session';
+  const secret = resolveSessionAuthSecret();
   return crypto.createHmac('sha256', secret).update(token).digest('hex');
 }
 
@@ -387,6 +413,47 @@ export function isPostgresModeActive(): boolean {
   return isPgConfigured && isPgReady && pool !== null;
 }
 
+function clearScheduledPgReconnect(): void {
+  if (pgReconnectTimer) {
+    clearTimeout(pgReconnectTimer);
+    pgReconnectTimer = null;
+  }
+}
+
+function schedulePostgresReconnectRetry(): void {
+  if (!isPgConfigured || isPgReady || pgReconnectTimer) return;
+  if (pgReconnectAttempts >= MAX_BG_RECONNECT_ATTEMPTS) return;
+  pgReconnectAttempts += 1;
+  const delayMs = Math.min(3_000 * pgReconnectAttempts, 15_000);
+  pgReconnectTimer = setTimeout(() => {
+    pgReconnectTimer = null;
+    if (!isPgConfigured || isPgReady) return;
+    void initPostgres();
+  }, delayMs);
+  if (typeof pgReconnectTimer.unref === 'function') {
+    pgReconnectTimer.unref();
+  }
+}
+
+export async function ensurePostgresReady(): Promise<boolean> {
+  if (isPostgresModeActive()) return true;
+  if (!hasPostgresEnv()) return false;
+  if (!isProductionPgEnv && !hasEverConnectedToPg && !isPgConfigured) {
+    return false;
+  }
+  isPgConfigured = true;
+  if (initPgInFlight) {
+    await initPgInFlight;
+    return isPostgresModeActive();
+  }
+  const now = Date.now();
+  if (now - lastInitAttemptAt < PG_RECONNECT_THROTTLE_MS) {
+    return isPostgresModeActive();
+  }
+  await initPostgres();
+  return isPostgresModeActive();
+}
+
 export function getPgPool(): Pool | null {
   return isPostgresModeActive() ? pool : null;
 }
@@ -403,18 +470,36 @@ export async function getPgPoolAsync(branchIdOrSlug?: string): Promise<Pool | nu
 }
 
 export async function initPostgres(): Promise<void> {
-  isPgConfigured = hasPostgresEnv();
-  if (!isPgConfigured) {
-    isPgReady = false;
-    lastPgError = null;
-    console.log(
-      '[PostgreSQL] DATABASE_URL / PGHOST is not configured. Running in local browser storage mode.'
-    );
-    return;
+  if (initPgInFlight) {
+    return initPgInFlight;
   }
+  const runInit = async (): Promise<void> => {
+    lastInitAttemptAt = Date.now();
+    isPgConfigured = hasPostgresEnv();
+    if (!isPgConfigured) {
+      clearScheduledPgReconnect();
+      isPgReady = false;
+      lastPgError = null;
+      console.log(
+        '[PostgreSQL] DATABASE_URL / PGHOST is not configured. Running in local browser storage mode.'
+      );
+      return;
+    }
 
-  try {
-    pool = createPgPool();
+    if (isProductionPgEnv) {
+      // Fail-fast in production if AUTH_SECRET is missing/placeholder
+      resolveSessionAuthSecret();
+    }
+
+    const shouldRetryStartup = isProductionPgEnv || hasEverConnectedToPg;
+    const maxStartupAttempts = shouldRetryStartup && pgReconnectAttempts === 0 ? 3 : 1;
+    for (let attempt = 1; attempt <= maxStartupAttempts; attempt++) {
+      try {
+        if (pool) {
+          await pool.end().catch(() => {});
+          pool = null;
+        }
+        pool = createPgPool();
     pool.on('error', (poolErr) => {
       // Idle client disconnects are normal on VPS/NAT networks; pg.Pool automatically
       // opens fresh connections on the next query. Never flip isPgReady=false here!
@@ -435,25 +520,45 @@ export async function initPostgres(): Promise<void> {
       );
       const usersCount = Number(countRows[0]?.cnt || 0);
       if (usersCount === 0) {
-        for (const u of DEFAULT_SEED_USERS) {
-          const pwHash = await bcrypt.hash(u.password, 10);
-          await client.query(
-            `INSERT INTO app_users (id, username, full_name, role, permissions, password_hash, is_2fa, secret_code, is_active)
-             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, TRUE)
-             ON CONFLICT (username) DO NOTHING`,
-            [
-              u.id,
-              u.username,
-              u.fullName,
-              u.role,
-              JSON.stringify(u.permissions),
-              pwHash,
-              u.is2FA,
-              u.secretCode,
-            ]
-          );
+        if (isProductionPgEnv) {
+          const initAdminPass = String(process.env.INITIAL_ADMIN_PASSWORD || '').trim();
+          const initAdminUser = String(process.env.INITIAL_ADMIN_USERNAME || 'admin').trim() || 'admin';
+          if (initAdminPass && !isPlaceholderValue(initAdminPass) && initAdminPass.length >= 8) {
+            const pwHash = await bcrypt.hash(initAdminPass, 12);
+            const randomMfa = String(crypto.randomInt(100000, 999999));
+            await client.query(
+              `INSERT INTO app_users (id, username, full_name, role, permissions, password_hash, is_2fa, secret_code, is_active)
+               VALUES ($1, $2, $3, $4, $5::jsonb, $6, FALSE, $7, TRUE)
+               ON CONFLICT (username) DO NOTHING`,
+              ['usr-1', initAdminUser, 'مدیر کل سامانه گاتان', 'مدیر ارشد', JSON.stringify(['*']), pwHash, randomMfa]
+            );
+            console.log(`[PostgreSQL] Seeded initial production admin user (${initAdminUser}) from INITIAL_ADMIN_PASSWORD.`);
+          } else {
+            console.warn(
+              '[PostgreSQL] app_users is empty in production and INITIAL_ADMIN_PASSWORD (min 8 chars) is not set. Weak default accounts were NOT created.'
+            );
+          }
+        } else {
+          for (const u of DEFAULT_SEED_USERS) {
+            const pwHash = await bcrypt.hash(u.password, 10);
+            await client.query(
+              `INSERT INTO app_users (id, username, full_name, role, permissions, password_hash, is_2fa, secret_code, is_active)
+               VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, TRUE)
+               ON CONFLICT (username) DO NOTHING`,
+              [
+                u.id,
+                u.username,
+                u.fullName,
+                u.role,
+                JSON.stringify(u.permissions),
+                pwHash,
+                u.is2FA,
+                u.secretCode,
+              ]
+            );
+          }
+          console.log('[PostgreSQL] Seeded development RBAC users (admin, acc, store).');
         }
-        console.log('[PostgreSQL] Seeded default RBAC users (admin, acc, store).');
       }
 
       // Seed default roles if app_roles is empty and sync any custom roles already present in app_users
@@ -529,13 +634,17 @@ export async function initPostgres(): Promise<void> {
       );
 
       isPgReady = true;
+      hasEverConnectedToPg = true;
       lastPgError = null;
+      pgReconnectAttempts = 0;
+      clearScheduledPgReconnect();
       console.log(`[PostgreSQL] Connected (${primaryDbName}) and schema initialized successfully.`);
 
       // Opportunistically provision second branch DB if missing (non-blocking if user lacks CREATEDB)
       ensureBranchDatabaseProvisioned('gatan_branch_2').catch((branchErr: any) => {
         console.warn('[PostgreSQL] Notice initializing gatan_branch_2:', branchErr?.message || branchErr);
       });
+      return;
     } finally {
       client.release();
     }
@@ -547,15 +656,64 @@ export async function initPostgres(): Promise<void> {
       await pool.end().catch(() => {});
       pool = null;
     }
-    if (code === 'ECONNREFUSED' || lastPgError.includes('ECONNREFUSED')) {
-      isPgConfigured = false;
+    const isTransientConnErr =
+      code === 'ECONNREFUSED' ||
+      code === '57P03' || // the database system is starting up
+      code === 'ETIMEDOUT' ||
+      lastPgError.includes('ECONNREFUSED') ||
+      lastPgError.includes('starting up');
+    const shouldKeepRetryingPg = isProductionPgEnv || hasEverConnectedToPg;
+    if (isTransientConnErr && attempt < maxStartupAttempts) {
+      const retryWait = shouldKeepRetryingPg ? 1500 : 400;
       console.warn(
-        `[PostgreSQL] Server unreachable (${lastPgError}). Falling back to local browser storage mode.`
+        `[PostgreSQL] Startup connection attempt ${attempt}/${maxStartupAttempts} failed (${lastPgError}); retrying in ${retryWait}ms...`
       );
+      await new Promise((r) => setTimeout(r, retryWait));
+      continue;
+    }
+    if (isTransientConnErr && !shouldKeepRetryingPg) {
+      // Non-production dev/preview environment without a local PostgreSQL daemon: fall back cleanly to local storage mode
+      isPgConfigured = false;
+      console.log(
+        '[PostgreSQL] No local PostgreSQL instance detected in preview environment; running in local browser storage mode.'
+      );
+    } else if (isTransientConnErr) {
+      // Production VPS or previously connected server: keep isPgConfigured = true and retry automatically
+      console.warn(
+        `[PostgreSQL] Server temporarily unreachable (${lastPgError}). Scheduling automatic reconnect...`
+      );
+      schedulePostgresReconnectRetry();
     } else {
       console.error('[PostgreSQL] Initialization failed:', lastPgError);
+      if (shouldKeepRetryingPg) {
+        schedulePostgresReconnectRetry();
+      }
     }
+    return;
   }
+    }
+  };
+
+  initPgInFlight = runInit().finally(() => {
+    initPgInFlight = null;
+  });
+  return initPgInFlight;
+}
+
+export async function closePostgresPools(): Promise<void> {
+  clearScheduledPgReconnect();
+  const closers: Array<Promise<unknown>> = [];
+  for (const [, bp] of branchPools.entries()) {
+    closers.push(bp.end().catch(() => {}));
+  }
+  branchPools.clear();
+  if (pool) {
+    const p = pool;
+    pool = null;
+    isPgReady = false;
+    closers.push(p.end().catch(() => {}));
+  }
+  await Promise.allSettled(closers);
 }
 
 export async function getPublicBranchesFromPg(): Promise<
@@ -819,6 +977,10 @@ export async function getPostgresStatus(
     };
   }
 
+  if (!pool || !isPgReady) {
+    await ensurePostgresReady();
+  }
+
   if (!pool) {
     return {
       mode: 'postgres',
@@ -911,10 +1073,10 @@ export async function getPostgresStatus(
     };
   } catch (err: any) {
     const message = err?.message || String(err);
-    if (!branchId || branchId === DEFAULT_BRANCH_ID) {
-      isPgReady = false;
-      lastPgError = message;
-    }
+    cachedLightStatuses.delete(cacheKey);
+    // Record diagnostic error without flipping global isPgReady=false while pool is alive;
+    // pg.Pool auto-reconnects on the next query, so a transient hiccup must not 503 all users.
+    lastPgError = message;
     return {
       mode: 'postgres',
       configured: true,
@@ -2141,6 +2303,221 @@ export async function exportFullDatabaseFromPg(
     branchId: branch.id,
     branchName: branch.name,
     database,
+  };
+}
+
+/**
+ * Constant-memory streaming exporter for branch ERP collections (`app_collections` + `app_collection_records` + `app_collection_chunks`).
+ * Streams each collection key one at a time directly as raw JSON text via PostgreSQL server-side cursors (250 rows/FETCH),
+ * preventing V8 heap OOM crashes when backing up large branches (e.g. tens of thousands of salesTransactions or image-heavy orders).
+ */
+export async function streamExportBranchCollectionsFromPg(options: {
+  actor: AuthUserLike;
+  ipAddress?: string;
+  branchId?: string;
+  writeJsonText: (chunk: string) => Promise<void>;
+  onProgress?: (progress: { index: number; total: number; collectionKey: string; rowsWritten?: number }) => void;
+}): Promise<{
+  branchId: string;
+  branchName: string;
+  collectionsCount: number;
+  itemsCount: number;
+  productsCount: number;
+  personnelCount: number;
+}> {
+  if (!pool) throw new Error('PostgreSQL متصل نیست.');
+  if (!isAdminUser(options.actor)) {
+    throw new Error('فقط مدیر ارشد مجاز به دریافت فایل کامل پشتیبان پایگاه داده است.');
+  }
+
+  const { targetPool, branch } = await getBranchContext(options.branchId);
+  const { rows: metaRows } = await targetPool.query<{
+    collection_key: string;
+    is_chunked: boolean;
+    is_record_store: boolean;
+  }>(
+    `SELECT
+       collection_key,
+       COALESCE(is_chunked, false) AS is_chunked,
+       (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true') AS is_record_store
+     FROM app_collections
+     ORDER BY collection_key ASC`
+  );
+
+  const filteredMeta = metaRows.filter(
+    (r) => r.collection_key !== 'users' && r.collection_key !== 'roles'
+  );
+  const totalSteps = filteredMeta.length + 2; // + roles + users
+  let writtenKeys = 0;
+  let itemsCount = 0;
+  let productsCount = 0;
+  let personnelCount = 0;
+
+  const trackSpecialCount = (key: string, count: number) => {
+    if (key === 'items') itemsCount = count;
+    else if (key === 'products') productsCount = count;
+    else if (key === 'personnel') personnelCount = count;
+  };
+
+  for (let idx = 0; idx < filteredMeta.length; idx++) {
+    const meta = filteredMeta[idx];
+    const key = String(meta.collection_key);
+    options.onProgress?.({ index: idx + 1, total: totalSteps, collectionKey: key });
+
+    const keyPrefix = writtenKeys === 0 ? '' : ',';
+    if (meta.is_record_store) {
+      await options.writeJsonText(`${keyPrefix}${JSON.stringify(key)}:[`);
+      const client = await targetPool.connect();
+      let txStarted = false;
+      let cursorOpened = false;
+      let rowsWritten = 0;
+      try {
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        txStarted = true;
+        await client.query('SET LOCAL statement_timeout = 0');
+        await client.query(
+          `DECLARE gatan_col_cur NO SCROLL CURSOR FOR
+           SELECT data::text AS raw_json
+           FROM app_collection_records
+           WHERE collection_key = $1
+           ORDER BY sort_order ASC, record_id ASC`,
+          [key]
+        );
+        cursorOpened = true;
+
+        while (true) {
+          const fetchRes = await client.query<{ raw_json: string }>('FETCH 250 FROM gatan_col_cur');
+          const batch = fetchRes.rows;
+          if (!batch || batch.length === 0) break;
+          const parts: string[] = new Array(batch.length);
+          for (let i = 0; i < batch.length; i++) {
+            const sep = rowsWritten === 0 ? '' : ',';
+            parts[i] = `${sep}${batch[i].raw_json ?? 'null'}`;
+            rowsWritten++;
+          }
+          await options.writeJsonText(parts.join(''));
+          if (rowsWritten % 2500 === 0) {
+            options.onProgress?.({ index: idx + 1, total: totalSteps, collectionKey: key, rowsWritten });
+          }
+        }
+
+        await client.query('CLOSE gatan_col_cur');
+        cursorOpened = false;
+        await client.query('COMMIT');
+        txStarted = false;
+      } catch (err) {
+        if (cursorOpened) await client.query('CLOSE gatan_col_cur').catch(() => {});
+        if (txStarted) await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      await options.writeJsonText(']');
+      trackSpecialCount(key, rowsWritten);
+      writtenKeys++;
+    } else if (meta.is_chunked) {
+      await options.writeJsonText(`${keyPrefix}${JSON.stringify(key)}:[`);
+      const client = await targetPool.connect();
+      let txStarted = false;
+      let cursorOpened = false;
+      let rowsWritten = 0;
+      try {
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        txStarted = true;
+        await client.query('SET LOCAL statement_timeout = 0');
+        await client.query(
+          `DECLARE gatan_chk_cur NO SCROLL CURSOR FOR
+           SELECT data
+           FROM app_collection_chunks
+           WHERE collection_key = $1
+           ORDER BY chunk_index ASC`,
+          [key]
+        );
+        cursorOpened = true;
+
+        while (true) {
+          const fetchRes = await client.query<{ data: unknown[] }>('FETCH 4 FROM gatan_chk_cur');
+          const chunks = fetchRes.rows;
+          if (!chunks || chunks.length === 0) break;
+          for (const ch of chunks) {
+            if (!Array.isArray(ch.data) || ch.data.length === 0) continue;
+            const parts: string[] = new Array(ch.data.length);
+            for (let i = 0; i < ch.data.length; i++) {
+              const sep = rowsWritten === 0 ? '' : ',';
+              parts[i] = `${sep}${JSON.stringify(ch.data[i])}`;
+              rowsWritten++;
+            }
+            await options.writeJsonText(parts.join(''));
+          }
+        }
+
+        await client.query('CLOSE gatan_chk_cur');
+        cursorOpened = false;
+        await client.query('COMMIT');
+        txStarted = false;
+      } catch (err) {
+        if (cursorOpened) await client.query('CLOSE gatan_chk_cur').catch(() => {});
+        if (txStarted) await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      await options.writeJsonText(']');
+      trackSpecialCount(key, rowsWritten);
+      writtenKeys++;
+    } else {
+      const { rows: valRows } = await targetPool.query<{ raw_json: string | null; arr_len: number | null }>(
+        `SELECT
+           data::text AS raw_json,
+           CASE WHEN jsonb_typeof(data) = 'array' THEN jsonb_array_length(data) ELSE NULL END AS arr_len
+         FROM app_collections
+         WHERE collection_key = $1`,
+        [key]
+      );
+      const rawJson = valRows[0]?.raw_json ?? 'null';
+      await options.writeJsonText(`${keyPrefix}${JSON.stringify(key)}:${rawJson}`);
+      if (typeof valRows[0]?.arr_len === 'number') {
+        trackSpecialCount(key, valRows[0].arr_len);
+      }
+      writtenKeys++;
+    }
+  }
+
+  // Emit authoritative roles & users from central primary pool
+  options.onProgress?.({ index: filteredMeta.length + 1, total: totalSteps, collectionKey: 'roles' });
+  const roles = await getRolesAdminFromPg();
+  await options.writeJsonText(`${writtenKeys === 0 ? '' : ','}"roles":${JSON.stringify(roles)}`);
+  writtenKeys++;
+
+  options.onProgress?.({ index: filteredMeta.length + 2, total: totalSteps, collectionKey: 'users' });
+  const { rows: userRows } = await pool.query(
+    `SELECT * FROM app_users ORDER BY CASE WHEN username = 'admin' THEN 0 ELSE 1 END, created_at ASC`
+  );
+  const fullUsers = userRows.map((row) => ({
+    ...mapUserRow(row, true),
+    password: String(row.password_hash || ''),
+  }));
+  await options.writeJsonText(`${writtenKeys === 0 ? '' : ','}"users":${JSON.stringify(fullUsers)}`);
+  writtenKeys++;
+
+  await logAuditAction(
+    targetPool,
+    options.actor.id || null,
+    options.actor.username || 'admin',
+    'BACKUP_EXPORT',
+    '*',
+    writtenKeys,
+    { mode: 'postgres_streaming_backup', branchId: branch.id, dbName: branch.dbName },
+    options.ipAddress
+  );
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    collectionsCount: writtenKeys,
+    itemsCount,
+    productsCount,
+    personnelCount,
   };
 }
 

@@ -127,14 +127,11 @@ const isProductionEnv =
   process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
 
 // Simple in-memory sliding-window Rate Limiter for public & SMS endpoints
-function createRateLimiter(maxRequests: number, windowMs: number) {
+function createRateLimiter(maxRequests: number, windowMs: number, maxBuckets = 5000) {
   const buckets = new Map<string, number[]>();
   return (req: Request, res: Response, next: NextFunction) => {
-    const fwd = req.headers['x-forwarded-for'];
-    const ip =
-      (typeof fwd === 'string' && fwd.split(',')[0]?.trim()) ||
-      req.socket?.remoteAddress ||
-      'unknown';
+    // Express trust proxy is enabled; req.ip avoids raw X-Forwarded-For spoofing
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
     const key = `${ip}:${req.path}`;
     const now = Date.now();
     const arr = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
@@ -146,9 +143,24 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
       return;
     }
     arr.push(now);
+    buckets.delete(key);
     buckets.set(key, arr);
-    if (buckets.size > 5000) {
-      buckets.clear();
+    if (buckets.size > maxBuckets) {
+      // Purge expired buckets first; never wipe active rate limits with buckets.clear()
+      for (const [bk, timestamps] of buckets.entries()) {
+        if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] >= windowMs) {
+          buckets.delete(bk);
+        }
+      }
+      if (buckets.size > maxBuckets) {
+        const evictCount = Math.max(1, Math.floor(maxBuckets * 0.1));
+        let removed = 0;
+        for (const bk of buckets.keys()) {
+          buckets.delete(bk);
+          removed++;
+          if (removed >= evictCount) break;
+        }
+      }
     }
     next();
   };
@@ -163,9 +175,7 @@ function getRequestOrigin(req: Request): string {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '';
+  return String(req.ip || req.socket?.remoteAddress || '').trim();
 }
 
 const CUSTOMER_COOKIE_NAME = 'gatan_shop_token';

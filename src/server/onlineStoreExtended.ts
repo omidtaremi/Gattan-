@@ -321,7 +321,14 @@ export async function requestCustomerOtp(params: {
     };
   }
 
-  // SMS panel is NOT configured yet — return clearly flagged test code so owner can test before purchasing SMS line
+  // In production, never return demo OTP codes in HTTP responses
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+  if (isProdRuntime) {
+    throw new Error('سامانه پیامک فروشگاه هنوز پیکربندی نشده است. لطفاً با مدیریت تماس بگیرید.');
+  }
+
+  // Non-production dev/preview fallback so owner can test before configuring an SMS line
   return {
     mobile,
     expiresInSeconds: Math.round(OTP_TTL_MS / 1000),

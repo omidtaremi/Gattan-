@@ -93,8 +93,8 @@ export default function LoginScreen({
 }: LoginScreenProps) {
   const { isDark, toggleTheme } = useTheme();
   const selectableUsers =
-    serverMode === 'postgres' && publicUsers && publicUsers.length > 0
-      ? publicUsers
+    serverMode === 'postgres'
+      ? (publicUsers && publicUsers.length > 0 ? publicUsers : [])
       : users;
 
   const activeBranches = useMemo<LoginBranchOption[]>(() => {
@@ -104,7 +104,7 @@ export default function LoginScreen({
   }, [branches]);
 
   const [selectedUsername, setSelectedUsername] = useState(
-    selectableUsers[0]?.username || 'admin'
+    selectableUsers[0]?.username || (serverMode === 'postgres' ? '' : 'admin')
   );
   const [selectedBranchId, setSelectedBranchId] = useState<string>(
     initialBranchId || activeBranches[0]?.id || DEFAULT_BRANCH_ID

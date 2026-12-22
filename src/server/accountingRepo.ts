@@ -2102,7 +2102,28 @@ export async function createOrUpdateJournalVoucher(
       });
 
   const voucherId = prev?.id || genId('jv');
-  const voucherNo = prev?.voucherNo ?? (await nextSequenceNumber(branchId, periodId, 'journal', txClient));
+  let voucherNo: number;
+  if (prev?.voucherNo !== undefined) {
+    voucherNo = prev.voucherNo;
+  } else {
+    try {
+      const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+      const { pg, pool } = await getBranchAccountingPool(branchId);
+      let maxFloor = 0;
+      if (pg && pool) {
+        const runner = txClient || pool;
+        const maxRes = await runner.query(
+          `SELECT COALESCE(MAX(voucher_no), 0) AS m FROM acc_journal_vouchers WHERE branch_id = $1 AND period_id = $2`,
+          [branchId, periodId]
+        );
+        maxFloor = Number(maxRes.rows[0]?.m || 0);
+      }
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'journal_voucher', txClient, maxFloor);
+      voucherNo = alloc.seqNumber;
+    } catch {
+      voucherNo = await nextSequenceNumber(branchId, periodId, 'journal', txClient);
+    }
+  }
   const nextStatus: AccVoucherStatus = payload.submitForApproval ? 'pending_approval' : 'draft';
   const nextVersion = prev ? prev.version + 1 : 1;
   const changeHistory = [
@@ -2251,8 +2272,11 @@ export async function createOrUpdateJournalVoucher(
         );
       }
       if (ownTx) await client.query('COMMIT');
-    } catch (err) {
+    } catch (err: any) {
       if (ownTx) await client.query('ROLLBACK');
+      if (err?.code === '23505') {
+        throw new Error('سند حسابداری تکراری است (شماره سند یا کلید مرجع سند قبلاً در این دوره ثبت شده است).');
+      }
       throw err;
     } finally {
       if (ownTx) client.release();
@@ -2378,6 +2402,10 @@ export async function approveAndPostVoucher(
   const { pg, pool } = await getBranchAccountingPool(branchId);
   if (!pg || !pool) {
     const target = localStore.vouchers.find((x) => x.id === voucherId)!;
+    if (target.status === 'posted') return target;
+    if (!['draft', 'pending_approval'].includes(target.status)) {
+      throw new Error(`امکان قطعی‌سازی سند با وضعیت «${target.status}» وجود ندارد.`);
+    }
     target.status = 'posted';
     target.approvedBy = actorName(actor);
     target.approvedAt = nowIso;
@@ -2392,26 +2420,57 @@ export async function approveAndPostVoucher(
       if (pc.historyTransferMode === 'unset') pc.historyTransferMode = 'opening_balance';
     }
   } else {
-    const runner = txClient || pool;
-    await runner.query(
-      `UPDATE acc_journal_vouchers
-       SET status = 'posted', approved_by = $1, approved_at = NOW(),
-           version = version + 1, change_history = $2::jsonb
-       WHERE id = $3 AND branch_id = $4`,
-      [actorName(actor), JSON.stringify(nextHistory), voucherId, branchId]
-    );
-    if (v.voucherType === 'opening') {
-      await runner.query(
-        `UPDATE acc_period_controls
-         SET opening_balance_voucher_id = $1,
-             opening_balance_verified = TRUE,
-             opening_balance_verified_by = $2,
-             opening_balance_verified_at = NOW(),
-             history_transfer_mode = CASE WHEN history_transfer_mode = 'unset' THEN 'opening_balance' ELSE history_transfer_mode END,
-             updated_at = NOW()
-         WHERE branch_id = $3 AND period_id = $4`,
-        [voucherId, actorName(actor), branchId, periodId]
+    const ownTx = !txClient;
+    const client = txClient || (await pool.connect());
+    try {
+      if (ownTx) await client.query('BEGIN');
+      // Row-level lock prevents concurrent void/reject/post race conditions
+      const lockRes = await client.query<{ status: string }>(
+        `SELECT status FROM acc_journal_vouchers WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+        [voucherId, branchId]
       );
+      if (lockRes.rows.length === 0) {
+        throw new Error('سند حسابداری یافت نشد.');
+      }
+      const lockedStatus = String(lockRes.rows[0].status || '');
+      if (lockedStatus === 'posted') {
+        if (ownTx) await client.query('COMMIT');
+        return (await getJournalVoucherById(branchId, periodId, voucherId, { txClient }))!;
+      }
+      if (!['draft', 'pending_approval'].includes(lockedStatus)) {
+        throw new Error(`امکان قطعی‌سازی سند با وضعیت «${lockedStatus}» وجود ندارد.`);
+      }
+
+      const updRes = await client.query(
+        `UPDATE acc_journal_vouchers
+         SET status = 'posted', approved_by = $1, approved_at = NOW(),
+             version = version + 1, change_history = $2::jsonb
+         WHERE id = $3 AND branch_id = $4 AND status IN ('draft', 'pending_approval')`,
+        [actorName(actor), JSON.stringify(nextHistory), voucherId, branchId]
+      );
+      if ((updRes.rowCount || 0) === 0) {
+        throw new Error('وضعیت سند هم‌زمان تغییر کرده است و امکان قطعی‌سازی آن وجود ندارد.');
+      }
+
+      if (v.voucherType === 'opening') {
+        await client.query(
+          `UPDATE acc_period_controls
+           SET opening_balance_voucher_id = $1,
+               opening_balance_verified = TRUE,
+               opening_balance_verified_by = $2,
+               opening_balance_verified_at = NOW(),
+               history_transfer_mode = CASE WHEN history_transfer_mode = 'unset' THEN 'opening_balance' ELSE history_transfer_mode END,
+               updated_at = NOW()
+           WHERE branch_id = $3 AND period_id = $4`,
+          [voucherId, actorName(actor), branchId, periodId]
+        );
+      }
+      if (ownTx) await client.query('COMMIT');
+    } catch (err) {
+      if (ownTx) await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      if (ownTx) client.release();
     }
   }
 
@@ -2678,62 +2737,139 @@ export async function reversePostedVoucher(
     sourceLineId: ln.id,
   }));
 
-  const { voucher: createdRev } = await createOrUpdateJournalVoucher(
-    branchId,
-    periodId,
-    {
-      voucherDate: revDate,
-      effectiveDate: revDate,
-      voucherType: 'reversal',
-      description: `سند برگشتی بابت سند شماره ${orig.voucherNo} — علت: ${cleanReason}`,
-      referenceNo: orig.referenceNo,
-      sourceSystem: 'erp',
-      sourceType: 'reversal',
-      sourceDocumentId: orig.id,
-      sourceKey: buildStableSourceKey({
+  const { pg, pool } = await getBranchAccountingPool(branchId);
+  let postedRev: AccJournalVoucher;
+
+  if (!pg || !pool) {
+    const { voucher: createdRev } = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: revDate,
+        effectiveDate: revDate,
+        voucherType: 'reversal',
+        description: `سند برگشتی بابت سند شماره ${orig.voucherNo} — علت: ${cleanReason}`,
+        referenceNo: orig.referenceNo,
         sourceSystem: 'erp',
-        branchId,
-        periodId,
         sourceType: 'reversal',
         sourceDocumentId: orig.id,
-      }),
-      reversesVoucherId: orig.id,
-      submitForApproval: true,
-      lines: reversedLines,
-    },
-    actor
-  );
+        sourceKey: buildStableSourceKey({
+          sourceSystem: 'erp',
+          branchId,
+          periodId,
+          sourceType: 'reversal',
+          sourceDocumentId: orig.id,
+        }),
+        reversesVoucherId: orig.id,
+        submitForApproval: true,
+        lines: reversedLines,
+      },
+      actor
+    );
 
-  const postedRev = await approveAndPostVoucher(branchId, periodId, createdRev.id, actor, {
-    allowSameUserSystemPost: true,
-  });
+    postedRev = await approveAndPostVoucher(branchId, periodId, createdRev.id, actor, {
+      allowSameUserSystemPost: true,
+    });
 
-  const nowIso = new Date().toISOString();
-  const origHist = [
-    ...orig.changeHistory,
-    {
-      version: orig.version + 1,
-      action: 'reversed_by_voucher',
-      actor: actorName(actor),
-      at: nowIso,
-      note: `برگشت با سند #${postedRev.voucherNo}: ${cleanReason}`,
-    },
-  ];
-
-  const { pg, pool } = await getBranchAccountingPool(branchId);
-  if (!pg || !pool) {
+    const nowIso = new Date().toISOString();
+    const origHist = [
+      ...orig.changeHistory,
+      {
+        version: orig.version + 1,
+        action: 'reversed_by_voucher',
+        actor: actorName(actor),
+        at: nowIso,
+        note: `برگشت با سند #${postedRev.voucherNo}: ${cleanReason}`,
+      },
+    ];
     const target = localStore.vouchers.find((x) => x.id === orig.id)!;
     target.status = 'reversed';
     target.reversedByVoucherId = postedRev.id;
     target.version += 1;
     target.changeHistory = origHist;
   } else {
-    await pool.query(
-      `UPDATE acc_journal_vouchers
-       SET status = 'reversed', reversed_by_voucher_id = $1, version = version + 1, change_history = $2::jsonb
-       WHERE id = $3 AND branch_id = $4`,
-      [postedRev.id, JSON.stringify(origHist), orig.id, branchId]
-    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Lock the original voucher row so two concurrent reversals cannot both execute
+      const lockOrig = await client.query<{ status: string; reversed_by_voucher_id: string | null }>(
+        `SELECT status, reversed_by_voucher_id
+         FROM acc_journal_vouchers
+         WHERE id = $1 AND branch_id = $2
+         FOR UPDATE`,
+        [orig.id, branchId]
+      );
+      if (lockOrig.rows.length === 0) {
+        throw new Error('سند حسابداری یافت نشد.');
+      }
+      if (lockOrig.rows[0].status !== 'posted') {
+        throw new Error('فقط اسناد قطعی (تأییدشده) قابل صدور سند برگشتی هستند.');
+      }
+      if (lockOrig.rows[0].reversed_by_voucher_id) {
+        throw new Error('برای این سند قبلاً سند برگشتی صادر شده است.');
+      }
+
+      const { voucher: createdRev } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: revDate,
+          effectiveDate: revDate,
+          voucherType: 'reversal',
+          description: `سند برگشتی بابت سند شماره ${orig.voucherNo} — علت: ${cleanReason}`,
+          referenceNo: orig.referenceNo,
+          sourceSystem: 'erp',
+          sourceType: 'reversal',
+          sourceDocumentId: orig.id,
+          sourceKey: buildStableSourceKey({
+            sourceSystem: 'erp',
+            branchId,
+            periodId,
+            sourceType: 'reversal',
+            sourceDocumentId: orig.id,
+          }),
+          reversesVoucherId: orig.id,
+          submitForApproval: true,
+          lines: reversedLines,
+        },
+        actor,
+        { txClient: client }
+      );
+
+      postedRev = await approveAndPostVoucher(branchId, periodId, createdRev.id, actor, {
+        allowSameUserSystemPost: true,
+        txClient: client,
+      });
+
+      const nowIso = new Date().toISOString();
+      const origHist = [
+        ...orig.changeHistory,
+        {
+          version: orig.version + 1,
+          action: 'reversed_by_voucher',
+          actor: actorName(actor),
+          at: nowIso,
+          note: `برگشت با سند #${postedRev.voucherNo}: ${cleanReason}`,
+        },
+      ];
+
+      const origUpd = await client.query(
+        `UPDATE acc_journal_vouchers
+         SET status = 'reversed', reversed_by_voucher_id = $1, version = version + 1, change_history = $2::jsonb
+         WHERE id = $3 AND branch_id = $4 AND status = 'posted' AND reversed_by_voucher_id IS NULL`,
+        [postedRev.id, JSON.stringify(origHist), orig.id, branchId]
+      );
+      if ((origUpd.rowCount || 0) === 0) {
+        throw new Error('وضعیت سند اصلی هم‌زمان تغییر کرده است و عملیات برگشت لغو شد.');
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   await logAccountingAudit({
@@ -3744,8 +3880,17 @@ export async function saveExpenseVoucher(
   }
 
   const expenseId = prev?.id || genId('exp');
-  const seqNum = prev ? null : await nextSequenceNumber(branchId, periodId, 'expense');
-  const expenseNo = prev?.expenseNo || `EXP-${String(seqNum).padStart(4, '0')}`;
+  let expenseNo = prev?.expenseNo || '';
+  if (!expenseNo) {
+    try {
+      const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'expense_voucher', undefined, existingAll.length);
+      expenseNo = alloc.docNo;
+    } catch {
+      const seqNum = await nextSequenceNumber(branchId, periodId, 'expense');
+      expenseNo = `EXP-${String(seqNum).padStart(4, '0')}`;
+    }
+  }
   const nowIso = new Date().toISOString();
 
   const cleanLines: AccExpenseLine[] = payload.lines.map((ln, idx) => {

@@ -1030,6 +1030,21 @@ export async function listOnlineProductInventory(branchId?: string): Promise<Onl
   return res.rows.map(mapInventoryRow);
 }
 
+function getTodayTehranIsoDate(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+const inflightGatewayCallbacks = new Set<string>();
+
 export async function upsertOnlineProductInventory(
   branchId: string,
   input: Partial<OnlineProductInventoryRecord> & { productId: string }
@@ -1072,7 +1087,7 @@ export async function upsertOnlineProductInventory(
     maxPerOrder: Math.max(1, Math.min(200, Math.round(Number(input.maxPerOrder || 20)))),
     isCustomOrder: Boolean(input.isCustomOrder),
     options: sanitizedOptions,
-    lastResetDate: input.lastResetDate || new Date().toISOString().slice(0, 10),
+    lastResetDate: input.lastResetDate || getTodayTehranIsoDate(),
     updatedAt: new Date().toISOString(),
   };
 
@@ -1120,7 +1135,7 @@ export async function upsertOnlineProductInventory(
 
 export async function resetDailyOnlineInventory(branchId: string): Promise<{ updatedCount: number }> {
   const { pool, branchId: safeBranch } = await getReadyPool(branchId);
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayTehranIsoDate();
 
   if (!pool) {
     let count = 0;
@@ -2926,7 +2941,14 @@ async function createLinkedTreasuryReceipt(
       .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
 
     const receiptId = `trec-onl-${crypto.randomUUID().slice(0, 8)}`;
-    const receiptNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
+    let receiptNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
+    try {
+      const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+      const alloc = await allocateFormattedDocumentNumber(branchId, activePeriodId, 'treasury_receipt');
+      if (alloc?.docNo) receiptNo = alloc.docNo;
+    } catch {
+      // Fallback to ONL- prefixed code
+    }
 
     const unifiedOnlineFields = buildUnifiedReceiptFieldsFromLines(
       [
@@ -3139,6 +3161,7 @@ export async function syncOnlineOrderToUnifiedPosInvoice(
         notes: `سفارش فروشگاه آنلاین ${order.publicOrderCode} (${PAYMENT_METHOD_LABELS[order.paymentMethod] || order.paymentMethod})`,
         linkedTreasuryReceiptId: linkedReceiptId,
         linkedTreasuryReceiptNo: linkedReceiptNo,
+        useDocSequence: true,
       },
       systemActor
     );
@@ -3500,7 +3523,27 @@ export async function createOnlineOrder(
     : 'unpaid';
 
   const orderId = `onl-${crypto.randomUUID()}`;
-  const publicOrderCode = generatePublicOrderCode();
+  let publicOrderCode = generatePublicOrderCode();
+  try {
+    const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+    let activePeriodId = 'default';
+    try {
+      const pLoad = await loadCollectionsFromPg(
+        { id: 'system-online', username: 'online-store', fullName: 'فروشگاه آنلاین', role: 'مدیر ارشد', permissions: ['*'], allowedBranches: ['*'], is2FA: false, isActive: true },
+        ['periods'],
+        safeBranch
+      );
+      const periods = Array.isArray(pLoad.collections.periods) ? (pLoad.collections.periods as any[]) : [];
+      const activeP = periods.find((p) => p?.isActive) || periods[0];
+      if (activeP?.id) activePeriodId = String(activeP.id);
+    } catch {
+      // keep default periodId
+    }
+    const alloc = await allocateFormattedDocumentNumber(safeBranch, activePeriodId, 'online_order');
+    if (alloc?.docNo) publicOrderCode = alloc.docNo;
+  } catch {
+    // Fallback to random publicOrderCode
+  }
   const trackingToken = generateTrackingToken();
   const trackingTokenHash = hashTrackingToken(trackingToken);
   const idempotencyKey =
@@ -4178,226 +4221,312 @@ export async function handleGatewayCallback(params: {
   cashbackCampaignName?: string;
 }> {
   const { pool, branchId: safeBranch } = await getReadyPool(params.branchId);
+  const lockKey = `${safeBranch}:${params.txId}`;
 
-  let txRow: OnlinePaymentTxRecord | null = null;
-  if (!pool) {
-    txRow = getLocalStore(safeBranch).payments.get(params.txId) || null;
-  } else {
-    const res = await pool.query(
-      `SELECT * FROM online_payment_transactions WHERE id = $1 AND branch_id = $2 LIMIT 1`,
-      [params.txId, safeBranch]
-    );
-    if (res.rows[0]) {
-      txRow = mapPaymentRow(res.rows[0]);
+  if (inflightGatewayCallbacks.has(lockKey)) {
+    return {
+      ok: false,
+      message: 'تراکنش در حال بررسی و تأیید است؛ لطفاً چند لحظه صبر کرده و وضعیت سفارش را بررسی کنید.',
+    };
+  }
+  inflightGatewayCallbacks.add(lockKey);
+
+  let claimedVerifyingInPg = false;
+  try {
+    let txRow: OnlinePaymentTxRecord | null = null;
+    if (!pool) {
+      txRow = getLocalStore(safeBranch).payments.get(params.txId) || null;
+      if (!txRow) {
+        return { ok: false, message: 'تراکنش پرداخت یافت نشد.' };
+      }
+    } else {
+      const claimClient = await pool.connect();
+      try {
+        await claimClient.query('BEGIN');
+        const lockRes = await claimClient.query(
+          `SELECT * FROM online_payment_transactions
+           WHERE id = $1 AND branch_id = $2
+           FOR UPDATE`,
+          [params.txId, safeBranch]
+        );
+        if (!lockRes.rows[0]) {
+          await claimClient.query('COMMIT');
+          return { ok: false, message: 'تراکنش پرداخت یافت نشد.' };
+        }
+        txRow = mapPaymentRow(lockRes.rows[0]);
+        if (txRow.status === 'verified') {
+          await claimClient.query('COMMIT');
+          const existingOrder = await getOnlineOrderDetail(safeBranch, txRow.orderId);
+          return {
+            ok: true,
+            orderCode: existingOrder?.publicOrderCode,
+            refId: txRow.refId,
+            message: 'پرداخت این سفارش قبلاً با موفقیت تأیید شده است.',
+          };
+        }
+        if (txRow.status === 'verifying') {
+          await claimClient.query('COMMIT');
+          return {
+            ok: false,
+            message: 'تراکنش هم‌اکنون در حال تأیید است؛ لطفاً چند لحظه صبر کنید.',
+          };
+        }
+        // Atomically claim the row so concurrent callbacks/refreshes cannot double-verify or create duplicate receipts
+        await claimClient.query(
+          `UPDATE online_payment_transactions
+           SET status = 'verifying', updated_at = NOW()
+           WHERE id = $1 AND branch_id = $2 AND status NOT IN ('verified', 'verifying')`,
+          [txRow.id, safeBranch]
+        );
+        await claimClient.query('COMMIT');
+        claimedVerifyingInPg = true;
+      } catch (err) {
+        await claimClient.query('ROLLBACK');
+        throw err;
+      } finally {
+        claimClient.release();
+      }
     }
-  }
 
-  if (!txRow) {
-    return { ok: false, message: 'تراکنش پرداخت یافت نشد.' };
-  }
+    const order = await getOnlineOrderDetail(safeBranch, txRow.orderId);
+    if (!order) {
+      if (claimedVerifyingInPg && pool) {
+        await pool
+          .query(
+            `UPDATE online_payment_transactions SET status = 'failed', updated_at = NOW() WHERE id = $1 AND status = 'verifying'`,
+            [txRow.id]
+          )
+          .catch(() => {});
+        claimedVerifyingInPg = false;
+      }
+      return { ok: false, message: 'سفارش مرتبط با تراکنش یافت نشد.' };
+    }
 
-  const order = await getOnlineOrderDetail(safeBranch, txRow.orderId);
-  if (!order) {
-    return { ok: false, message: 'سفارش مرتبط با تراکنش یافت نشد.' };
-  }
+    if (txRow.status === 'verified' || order.paymentStatus === 'paid') {
+      if (claimedVerifyingInPg && pool) {
+        await pool
+          .query(
+            `UPDATE online_payment_transactions SET status = 'verified', updated_at = NOW() WHERE id = $1 AND status = 'verifying'`,
+            [txRow.id]
+          )
+          .catch(() => {});
+        claimedVerifyingInPg = false;
+      }
+      return {
+        ok: true,
+        orderCode: order.publicOrderCode,
+        refId: txRow.refId,
+        message: 'پرداخت این سفارش قبلاً با موفقیت تأیید شده است.',
+      };
+    }
 
-  if (txRow.status === 'verified' || order.paymentStatus === 'paid') {
+    const authority = String(params.authority || txRow.authority || '').trim();
+    const isCancelledByUser =
+      (params.provider === 'zarinpal' && String(params.gatewayStatus || '').toUpperCase() !== 'OK') ||
+      (params.provider === 'idpay' && Number(params.gatewayStatus || 0) !== 10);
+
+    if (isCancelledByUser || !authority) {
+      await markGatewayTxFailed(safeBranch, txRow.id, order.id, 'پرداخت توسط کاربر لغو شد یا ناموفق بود.');
+      claimedVerifyingInPg = false;
+      return {
+        ok: false,
+        orderCode: order.publicOrderCode,
+        message: 'پرداخت در درگاه بانکی تکمیل نشد.',
+      };
+    }
+
+    const creds = await resolveGatewayCredentials(safeBranch, params.provider);
+    const verifyRes = await verifyGatewayPayment(creds, {
+      orderId: order.id,
+      publicOrderCode: order.publicOrderCode,
+      amountRial: txRow.amountRial,
+      authority,
+    });
+
+    if (!verifyRes.ok || !verifyRes.verified) {
+      await markGatewayTxFailed(
+        safeBranch,
+        txRow.id,
+        order.id,
+        verifyRes.error || 'تأیید تراکنش در درگاه ناموفق بود.'
+      );
+      claimedVerifyingInPg = false;
+      return {
+        ok: false,
+        orderCode: order.publicOrderCode,
+        message: verifyRes.error || 'تأیید تراکنش در درگاه بانکی ناموفق بود.',
+      };
+    }
+
+    // Verified server-to-server -> update tx + order + create linked TreasuryReceipt (single claimant guaranteed)
+    const treasuryReceiptId = await createLinkedTreasuryReceipt(safeBranch, order, {
+      paymentMethod: 'bank_transfer',
+      bankTransferRef: verifyRes.refId || authority,
+      registeredBy: `gateway:${params.provider}`,
+    });
+
+    const nowIso = new Date().toISOString();
+    if (!pool) {
+      const store = getLocalStore(safeBranch);
+      const localTx = store.payments.get(txRow.id);
+      if (localTx) {
+        localTx.status = 'verified';
+        localTx.refId = verifyRes.refId;
+        localTx.cardPanMasked = verifyRes.cardPanMasked;
+        localTx.treasuryReceiptId = treasuryReceiptId;
+        localTx.updatedAt = nowIso;
+      }
+      const localOrder = store.orders.get(order.id);
+      if (localOrder) {
+        localOrder.paymentStatus = 'paid';
+        if (localOrder.orderStatus === 'pending_payment') {
+          localOrder.orderStatus = 'new';
+        }
+        localOrder.reservationExpiresAt = undefined;
+        localOrder.updatedAt = nowIso;
+        localOrder.events = [
+          ...(localOrder.events || []),
+          {
+            id: `oevt-${crypto.randomUUID()}`,
+            orderId: order.id,
+            eventType: 'payment_verified',
+            fromStatus: 'pending_payment',
+            toStatus: localOrder.orderStatus,
+            actorType: 'gateway',
+            actorName: params.provider,
+            note: `تأیید پرداخت آنلاین - کد مرجع: ${verifyRes.refId || '-'}`,
+            createdAt: nowIso,
+          },
+        ];
+      }
+    } else {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          `UPDATE online_payment_transactions
+           SET status = 'verified',
+               ref_id = $2,
+               card_pan_masked = $3,
+               treasury_receipt_id = $4,
+               raw_verify_json = $5::jsonb,
+               updated_at = NOW()
+           WHERE id = $1 AND status = 'verifying'`,
+          [
+            txRow.id,
+            verifyRes.refId || null,
+            verifyRes.cardPanMasked || null,
+            treasuryReceiptId || null,
+            verifyRes.raw ? JSON.stringify(verifyRes.raw) : null,
+          ]
+        );
+        await client.query(
+          `UPDATE online_orders
+           SET payment_status = 'paid',
+               order_status = CASE WHEN order_status = 'pending_payment' THEN 'new' ELSE order_status END,
+               reservation_expires_at = NULL,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [order.id]
+        );
+        await insertOrderEventTx(
+          client,
+          order.id,
+          'payment_verified',
+          order.orderStatus,
+          order.orderStatus === 'pending_payment' ? 'new' : order.orderStatus,
+          'gateway',
+          params.provider,
+          `تأیید پرداخت آنلاین - کد پیگیری بانکی: ${verifyRes.refId || '-'}`,
+          { refId: verifyRes.refId, treasuryReceiptId }
+        );
+        await client.query('COMMIT');
+        claimedVerifyingInPg = false;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    // Sync verified online order directly into unified `pos_invoices` (source: online_store)
+    const verifiedOrderDetail = await getOnlineOrderDetail(safeBranch, order.id).catch(() => null);
+    if (verifiedOrderDetail) {
+      syncOnlineOrderToUnifiedPosInvoice(safeBranch, verifiedOrderDetail, {
+        treasuryReceiptId: treasuryReceiptId || null,
+      }).catch(() => {});
+    }
+
+    // Finalize reserved wallet credit & award idempotent cashback after verified payment
+    await commitWalletReservationForOrder({
+      branchId: safeBranch,
+      orderId: order.id,
+      actorName: `gateway:${params.provider}`,
+    }).catch(() => {});
+
+    const cbAward = await awardOrderCashbackIfEligible({
+      branchId: safeBranch,
+      sourceOrderId: order.id,
+      sourceOrderCode: order.publicOrderCode,
+      sourceChannel: 'online',
+      customerMobile: order.customerMobile,
+      customerName: order.customerName,
+      paymentConfirmed: true,
+      lines: order.items.map((it) => ({
+        productId: it.productId,
+        netLineRial: toSafeIntegerRial(it.lineBaseTotalRial ?? (it.unitPriceRial + it.optionsDeltaRial) * it.quantity),
+      })),
+      orderProductsSubtotalRial: order.subtotalRial,
+      promoDiscountRial: order.discountRial,
+      grossOrderTotalRial:
+        order.grossTotalRial && order.grossTotalRial > 0
+          ? order.grossTotalRial
+          : order.totalRial + (order.walletCreditUsedRial || 0),
+      walletCreditUsedRial: order.walletCreditUsedRial || 0,
+      orderTimestamp: new Date(order.createdAt),
+      actorName: `gateway:${params.provider}`,
+    }).catch(() => null);
+
+    if (!pool && cbAward?.grant) {
+      const localOrder = getLocalStore(safeBranch).orders.get(order.id);
+      if (localOrder) {
+        localOrder.cashbackCampaignId = cbAward.grant.campaignId;
+        localOrder.cashbackCampaignName = cbAward.grant.campaignName;
+        localOrder.cashbackRewardRial = cbAward.grant.initialRial;
+        localOrder.cashbackExpiresAt = cbAward.grant.expiresAt;
+        localOrder.cashbackAwardedAt = cbAward.grant.grantedAt;
+      }
+    }
+
+    const updatedOrder = (await getOnlineOrderDetail(safeBranch, order.id)) || order;
+    triggerOrderTransactionalSms(safeBranch, updatedOrder, 'payment_verified', '').catch(() => {});
+
     return {
       ok: true,
       orderCode: order.publicOrderCode,
-      refId: txRow.refId,
-      message: 'پرداخت این سفارش قبلاً با موفقیت تأیید شده است.',
+      refId: verifyRes.refId,
+      message: 'پرداخت با موفقیت تأیید و سفارش شما ثبت شد.',
+      cashbackRewardRial: cbAward?.grant?.initialRial || updatedOrder.cashbackRewardRial || 0,
+      cashbackExpiresAt: cbAward?.grant?.expiresAt || updatedOrder.cashbackExpiresAt || undefined,
+      cashbackCampaignName: cbAward?.grant?.campaignName || updatedOrder.cashbackCampaignName || undefined,
     };
-  }
-
-  const authority = String(params.authority || txRow.authority || '').trim();
-  const isCancelledByUser =
-    (params.provider === 'zarinpal' && String(params.gatewayStatus || '').toUpperCase() !== 'OK') ||
-    (params.provider === 'idpay' && Number(params.gatewayStatus || 0) !== 10);
-
-  if (isCancelledByUser || !authority) {
-    await markGatewayTxFailed(safeBranch, txRow.id, order.id, 'پرداخت توسط کاربر لغو شد یا ناموفق بود.');
-    return {
-      ok: false,
-      orderCode: order.publicOrderCode,
-      message: 'پرداخت در درگاه بانکی تکمیل نشد.',
-    };
-  }
-
-  const creds = await resolveGatewayCredentials(safeBranch, params.provider);
-  const verifyRes = await verifyGatewayPayment(creds, {
-    orderId: order.id,
-    publicOrderCode: order.publicOrderCode,
-    amountRial: txRow.amountRial,
-    authority,
-  });
-
-  if (!verifyRes.ok || !verifyRes.verified) {
-    await markGatewayTxFailed(
-      safeBranch,
-      txRow.id,
-      order.id,
-      verifyRes.error || 'تأیید تراکنش در درگاه ناموفق بود.'
-    );
-    return {
-      ok: false,
-      orderCode: order.publicOrderCode,
-      message: verifyRes.error || 'تأیید تراکنش در درگاه بانکی ناموفق بود.',
-    };
-  }
-
-  // Verified server-to-server -> update tx + order + create linked TreasuryReceipt
-  const treasuryReceiptId = await createLinkedTreasuryReceipt(safeBranch, order, {
-    paymentMethod: 'bank_transfer',
-    bankTransferRef: verifyRes.refId || authority,
-    registeredBy: `gateway:${params.provider}`,
-  });
-
-  const nowIso = new Date().toISOString();
-  if (!pool) {
-    const store = getLocalStore(safeBranch);
-    const localTx = store.payments.get(txRow.id);
-    if (localTx) {
-      localTx.status = 'verified';
-      localTx.refId = verifyRes.refId;
-      localTx.cardPanMasked = verifyRes.cardPanMasked;
-      localTx.treasuryReceiptId = treasuryReceiptId;
-      localTx.updatedAt = nowIso;
+  } catch (err) {
+    // Release stuck 'verifying' lock back to 'pending' if an unexpected error interrupted verification
+    if (claimedVerifyingInPg && pool) {
+      await pool
+        .query(
+          `UPDATE online_payment_transactions
+           SET status = 'pending', updated_at = NOW()
+           WHERE id = $1 AND branch_id = $2 AND status = 'verifying'`,
+          [params.txId, safeBranch]
+        )
+        .catch(() => {});
     }
-    const localOrder = store.orders.get(order.id);
-    if (localOrder) {
-      localOrder.paymentStatus = 'paid';
-      if (localOrder.orderStatus === 'pending_payment') {
-        localOrder.orderStatus = 'new';
-      }
-      localOrder.reservationExpiresAt = undefined;
-      localOrder.updatedAt = nowIso;
-      localOrder.events = [
-        ...(localOrder.events || []),
-        {
-          id: `oevt-${crypto.randomUUID()}`,
-          orderId: order.id,
-          eventType: 'payment_verified',
-          fromStatus: 'pending_payment',
-          toStatus: localOrder.orderStatus,
-          actorType: 'gateway',
-          actorName: params.provider,
-          note: `تأیید پرداخت آنلاین - کد مرجع: ${verifyRes.refId || '-'}`,
-          createdAt: nowIso,
-        },
-      ];
-    }
-  } else {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        `UPDATE online_payment_transactions
-         SET status = 'verified',
-             ref_id = $2,
-             card_pan_masked = $3,
-             treasury_receipt_id = $4,
-             raw_verify_json = $5::jsonb,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [
-          txRow.id,
-          verifyRes.refId || null,
-          verifyRes.cardPanMasked || null,
-          treasuryReceiptId || null,
-          verifyRes.raw ? JSON.stringify(verifyRes.raw) : null,
-        ]
-      );
-      await client.query(
-        `UPDATE online_orders
-         SET payment_status = 'paid',
-             order_status = CASE WHEN order_status = 'pending_payment' THEN 'new' ELSE order_status END,
-             reservation_expires_at = NULL,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [order.id]
-      );
-      await insertOrderEventTx(
-        client,
-        order.id,
-        'payment_verified',
-        order.orderStatus,
-        order.orderStatus === 'pending_payment' ? 'new' : order.orderStatus,
-        'gateway',
-        params.provider,
-        `تأیید پرداخت آنلاین - کد پیگیری بانکی: ${verifyRes.refId || '-'}`,
-        { refId: verifyRes.refId, treasuryReceiptId }
-      );
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
+    throw err;
+  } finally {
+    inflightGatewayCallbacks.delete(lockKey);
   }
-
-  // Sync verified online order directly into unified `pos_invoices` (source: online_store)
-  const verifiedOrderDetail = await getOnlineOrderDetail(safeBranch, order.id).catch(() => null);
-  if (verifiedOrderDetail) {
-    syncOnlineOrderToUnifiedPosInvoice(safeBranch, verifiedOrderDetail, {
-      treasuryReceiptId: treasuryReceiptId || null,
-    }).catch(() => {});
-  }
-
-  // Finalize reserved wallet credit & award idempotent cashback after verified payment
-  await commitWalletReservationForOrder({
-    branchId: safeBranch,
-    orderId: order.id,
-    actorName: `gateway:${params.provider}`,
-  }).catch(() => {});
-
-  const cbAward = await awardOrderCashbackIfEligible({
-    branchId: safeBranch,
-    sourceOrderId: order.id,
-    sourceOrderCode: order.publicOrderCode,
-    sourceChannel: 'online',
-    customerMobile: order.customerMobile,
-    customerName: order.customerName,
-    paymentConfirmed: true,
-    lines: order.items.map((it) => ({
-      productId: it.productId,
-      netLineRial: toSafeIntegerRial(it.lineBaseTotalRial ?? (it.unitPriceRial + it.optionsDeltaRial) * it.quantity),
-    })),
-    orderProductsSubtotalRial: order.subtotalRial,
-    promoDiscountRial: order.discountRial,
-    grossOrderTotalRial:
-      order.grossTotalRial && order.grossTotalRial > 0
-        ? order.grossTotalRial
-        : order.totalRial + (order.walletCreditUsedRial || 0),
-    walletCreditUsedRial: order.walletCreditUsedRial || 0,
-    orderTimestamp: new Date(order.createdAt),
-    actorName: `gateway:${params.provider}`,
-  }).catch(() => null);
-
-  if (!pool && cbAward?.grant) {
-    const localOrder = getLocalStore(safeBranch).orders.get(order.id);
-    if (localOrder) {
-      localOrder.cashbackCampaignId = cbAward.grant.campaignId;
-      localOrder.cashbackCampaignName = cbAward.grant.campaignName;
-      localOrder.cashbackRewardRial = cbAward.grant.initialRial;
-      localOrder.cashbackExpiresAt = cbAward.grant.expiresAt;
-      localOrder.cashbackAwardedAt = cbAward.grant.grantedAt;
-    }
-  }
-
-  const updatedOrder = (await getOnlineOrderDetail(safeBranch, order.id)) || order;
-  triggerOrderTransactionalSms(safeBranch, updatedOrder, 'payment_verified', '').catch(() => {});
-
-  return {
-    ok: true,
-    orderCode: order.publicOrderCode,
-    refId: verifyRes.refId,
-    message: 'پرداخت با موفقیت تأیید و سفارش شما ثبت شد.',
-    cashbackRewardRial: cbAward?.grant?.initialRial || updatedOrder.cashbackRewardRial || 0,
-    cashbackExpiresAt: cbAward?.grant?.expiresAt || updatedOrder.cashbackExpiresAt || undefined,
-    cashbackCampaignName: cbAward?.grant?.campaignName || updatedOrder.cashbackCampaignName || undefined,
-  };
 }
 
 async function markGatewayTxFailed(

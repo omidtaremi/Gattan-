@@ -536,7 +536,7 @@ export interface OnlinePaymentTxRecord {
   gatewayProvider?: PaymentGatewayProvider | null;
   amountRial: number;
   gatewayCurrency: 'IRR' | 'IRT';
-  status: 'initiated' | 'pending' | 'verified' | 'failed' | 'cancelled' | 'refunded';
+  status: 'initiated' | 'pending' | 'verifying' | 'verified' | 'failed' | 'cancelled' | 'refunded';
   authority?: string;
   refId?: string;
   cardPanMasked?: string;
