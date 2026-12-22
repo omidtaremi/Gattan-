@@ -2038,9 +2038,9 @@ export async function loadCollectionManifestFromPg(branchId?: string): Promise<{
        item_count,
        is_chunked,
        version::text AS version,
-       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store,
+       (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true') AS is_record_store,
        CASE
-         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__')
+         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true')
          THEN 0
          ELSE pg_column_size(data)
        END::text AS inline_bytes
@@ -2145,7 +2145,7 @@ export async function loadCollectionPageFromPg(
     `SELECT
        is_chunked,
        version::text AS version,
-       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store
+       (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true') AS is_record_store
      FROM app_collections
      WHERE collection_key = $1
      LIMIT 1`,
@@ -2168,9 +2168,9 @@ export async function loadCollectionPageFromPg(
   const version = Number(meta.version || 1);
 
   if (meta.is_record_store) {
-    const rawLimit = Number(options?.limit || 500);
-    const limit = Math.max(50, Math.min(1000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 500));
-    const maxPageBytes = 1_500_000; // ~1.5 MB Postgres column bytes (~2-3 MB JSON in Node) to stay safely under 512 MB heaps
+    const rawLimit = Number(options?.limit || 300);
+    const limit = Math.max(50, Math.min(500, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 300));
+    const maxPageBytes = 800_000; // ~800 KB Postgres column bytes to stay safely under low-RAM (1 GB VPS) heaps
     const hasCursor =
       typeof options?.afterSortOrder === 'number' &&
       Number.isFinite(options.afterSortOrder) &&
@@ -2188,7 +2188,7 @@ export async function loadCollectionPageFromPg(
              SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
              FROM app_collection_records
              WHERE collection_key = $1
-               AND (sort_order > $2::int OR (sort_order = $2::int AND record_id > $3::text))
+               AND (sort_order, record_id) > ($2::int, $3::text)
              ORDER BY sort_order ASC, record_id ASC
              LIMIT $4::int
            ),
@@ -2351,14 +2351,14 @@ export async function loadCollectionDeltasFromPg(
        item_count,
        is_chunked,
        version::text AS version,
-       (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__') AS is_record_store,
+       (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true') AS is_record_store,
        CASE
-         WHEN jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__'
+         WHEN jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true'
          THEN COALESCE((data->>'fullResetVersion')::bigint, 0)
          ELSE 0
        END::text AS full_reset_version,
        CASE
-         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND data ? '__gatan_record_store__')
+         WHEN is_chunked OR (jsonb_typeof(data) = 'object' AND COALESCE(data->>'__recordStore', '') = 'true')
          THEN 0
          ELSE pg_column_size(data)
        END::text AS inline_bytes

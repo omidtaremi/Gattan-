@@ -850,7 +850,7 @@ export async function loadDatabaseBatchedFromPostgres(
         options?.onProgress?.(completedUnits, totalUnits, task.keys[0]);
       } else {
         const key = task.item.key;
-        const pageLimit = task.item.isChunked ? 2 : 500;
+        const pageLimit = task.item.isChunked ? 2 : 300;
         const assembled: unknown[] = [];
         let cursor: {
           afterSortOrder?: number;
