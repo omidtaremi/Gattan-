@@ -1703,7 +1703,7 @@ export async function runSepidarAutoSyncForBranch(params: {
       }
     }
 
-    // 2) Load ERP operational collections ONCE (NEVER salesTransactions/productSales!)
+    // 2) Load ERP operational collections ONCE (NEVER salesTransactions/productSales/treasuryReceipts!)
     const collectionKeysToLoad: string[] = [];
     if (config.syncTreasuryMasters || config.syncReceipts || config.syncPayments) {
       collectionKeysToLoad.push('bankAccounts', 'cashDrawers', 'posTerminals');
@@ -1721,7 +1721,6 @@ export async function runSepidarAutoSyncForBranch(params: {
     ) {
       collectionKeysToLoad.push('customers', 'suppliers');
     }
-    if (config.syncReceipts) collectionKeysToLoad.push('treasuryReceipts');
     if (config.syncPayments) collectionKeysToLoad.push('treasuryPayments');
     if (config.syncPurchaseInvoices) collectionKeysToLoad.push('purchaseInvoices');
     if (config.syncOffsettings) collectionKeysToLoad.push('counterpartySettlements');
@@ -1733,6 +1732,14 @@ export async function runSepidarAutoSyncForBranch(params: {
         : { collections: {} as Record<string, unknown>, versions: {} as Record<string, number> };
 
     const versions: Record<string, number> = { ...(loadedErp.versions || {}) };
+    if (config.syncReceipts) {
+      const rcptVerRes = await pool.query<{ version: string }>(
+        `SELECT version::text AS version FROM app_collections WHERE collection_key = 'treasuryReceipts' LIMIT 1`
+      );
+      if (rcptVerRes.rows[0]?.version !== undefined) {
+        versions.treasuryReceipts = Number(rcptVerRes.rows[0].version || 0);
+      }
+    }
     const productCategories: ProductCategory[] = Array.isArray(loadedErp.collections.productCategories)
       ? (loadedErp.collections.productCategories as ProductCategory[]).slice()
       : [];
@@ -1754,9 +1761,6 @@ export async function runSepidarAutoSyncForBranch(params: {
     const posTerminals: PosTerminal[] = Array.isArray(loadedErp.collections.posTerminals)
       ? (loadedErp.collections.posTerminals as PosTerminal[]).slice()
       : [];
-    const treasuryReceipts: TreasuryReceipt[] = Array.isArray(loadedErp.collections.treasuryReceipts)
-      ? (loadedErp.collections.treasuryReceipts as TreasuryReceipt[]).slice()
-      : [];
     const treasuryPayments: TreasuryPayment[] = Array.isArray(loadedErp.collections.treasuryPayments)
       ? (loadedErp.collections.treasuryPayments as TreasuryPayment[]).slice()
       : [];
@@ -1777,7 +1781,6 @@ export async function runSepidarAutoSyncForBranch(params: {
       bankAccounts,
       cashDrawers,
       posTerminals,
-      treasuryReceipts,
       treasuryPayments,
       purchaseInvoices,
       counterpartySettlements,
@@ -1897,11 +1900,15 @@ export async function runSepidarAutoSyncForBranch(params: {
           return;
         }
         if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
-          const fresh = await loadCollectionsFromPg(actor, syncRes.conflicts, branchId);
-          for (const k of syncRes.conflicts) {
-            if (fresh.versions && fresh.versions[k] !== undefined) {
-              versions[k] = Number(fresh.versions[k]);
-            }
+          // Read only version integers from app_collections metadata (NEVER load huge JSONB payloads on conflict!)
+          const verRes = await pool.query<{ collection_key: string; version: string }>(
+            `SELECT collection_key, version::text AS version
+             FROM app_collections
+             WHERE collection_key = ANY($1::text[])`,
+            [syncRes.conflicts]
+          );
+          for (const row of verRes.rows) {
+            versions[String(row.collection_key)] = Number(row.version || 0);
           }
           continue;
         }
@@ -2204,14 +2211,7 @@ export async function runSepidarAutoSyncForBranch(params: {
       indexCustomerAt(customers[i], i);
     }
 
-    const receiptIdxBySepId = new Map<string, number>();
-    const receiptIdxById = new Map<string, number>();
-    for (let i = 0; i < treasuryReceipts.length; i++) {
-      const r = treasuryReceipts[i];
-      if (r.periodId !== activePeriodId) continue;
-      receiptIdxById.set(r.id, i);
-      if (r.sepidarSourceId) receiptIdxBySepId.set(r.sepidarSourceId, i);
-    }
+    // Existing treasuryReceipts are queried per-batch via primary key in PHASE B1 to stay constant-memory (<20 MB)
 
     const paymentIdxBySepId = new Map<string, number>();
     const paymentIdxById = new Map<string, number>();
@@ -2950,6 +2950,27 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
+        // Constant-memory lookup of ONLY existing treasuryReceipts matching this batch via PK (collection_key, record_id)
+        const batchRcptIds = Array.from(new Set(batch.map((rec) => `sep-rcpt-${rec.sourceId}`)));
+        const existingReceiptById = new Map<string, TreasuryReceipt>();
+        const existingReceiptBySepId = new Map<string, TreasuryReceipt>();
+        if (batchRcptIds.length > 0) {
+          const existingRes = await pool.query<{ record_id: string; data: TreasuryReceipt }>(
+            `SELECT record_id, data
+             FROM app_collection_records
+             WHERE collection_key = 'treasuryReceipts'
+               AND record_id = ANY($1::text[])`,
+            [batchRcptIds]
+          );
+          for (const row of existingRes.rows) {
+            const r = row.data;
+            if (!r || typeof r !== 'object') continue;
+            if (r.periodId && r.periodId !== activePeriodId) continue;
+            existingReceiptById.set(String(row.record_id), r);
+            if (r.sepidarSourceId) existingReceiptBySepId.set(String(r.sepidarSourceId), r);
+          }
+        }
+
         // Pre-allocate unique ERP receipt numbers in ONE batch for newly created confirmed receipts
         let newReceiptsInBatchCount = 0;
         for (let idxPre = 0; idxPre < batch.length; idxPre++) {
@@ -2967,9 +2988,9 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
           if (resolveDocumentStatusMeaning(rec, statusMap) !== 'confirmed') continue;
           const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
-          const existingIdx =
-            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
-          if (existingIdx < 0 || !treasuryReceipts[existingIdx]?.receiptNo) {
+          const existingPre =
+            existingReceiptBySepId.get(rec.sourceId) ?? existingReceiptById.get(deterministicRcptId);
+          if (!existingPre || !existingPre.receiptNo) {
             newReceiptsInBatchCount++;
           }
         }
@@ -2994,10 +3015,10 @@ export async function runSepidarAutoSyncForBranch(params: {
           const rec = batch[idxR];
           const rp = rec.payload || {};
           const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
-          const existingIdxPre =
-            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+          const existingRecPre =
+            existingReceiptBySepId.get(rec.sourceId) ?? existingReceiptById.get(deterministicRcptId);
           const fallbackRcptNo =
-            (existingIdxPre >= 0 ? treasuryReceipts[existingIdxPre]?.receiptNo : undefined) ||
+            existingRecPre?.receiptNo ||
             (rec.docNumber ? `SEP-RCV-${rec.docNumber}` : `SEP-RCV-${rec.sourceId}`);
 
           const registerReceiptSaleLinks = (resolvedId: string, resolvedNo: string) => {
@@ -3034,14 +3055,18 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           const meaning = resolveDocumentStatusMeaning(rec, statusMap);
-          const existingIdx =
-            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+          const existingRec =
+            existingReceiptBySepId.get(rec.sourceId) ?? existingReceiptById.get(deterministicRcptId);
 
           if (meaning === 'cancelled') {
             let changed = false;
-            if (existingIdx >= 0 && treasuryReceipts[existingIdx].status !== 'cancelled') {
-              treasuryReceipts[existingIdx] = { ...treasuryReceipts[existingIdx], status: 'cancelled' };
-              markRecordUpsert('treasuryReceipts', treasuryReceipts[existingIdx]);
+            if (existingRec && existingRec.status !== 'cancelled') {
+              const cancelledRec: TreasuryReceipt = { ...existingRec, status: 'cancelled' };
+              existingReceiptById.set(cancelledRec.id, cancelledRec);
+              if (cancelledRec.sepidarSourceId) {
+                existingReceiptBySepId.set(cancelledRec.sepidarSourceId, cancelledRec);
+              }
+              markRecordUpsert('treasuryReceipts', cancelledRec);
               changed = true;
             }
             stats.receipt.cancelled++;
@@ -3089,7 +3114,6 @@ export async function runSepidarAutoSyncForBranch(params: {
             false
           );
 
-          const existingRec = existingIdx >= 0 ? treasuryReceipts[existingIdx] : undefined;
           const allocatedReceiptNo =
             existingRec?.receiptNo ? undefined : allocatedReceiptNos[allocatedReceiptCursor++];
 
@@ -3111,9 +3135,10 @@ export async function runSepidarAutoSyncForBranch(params: {
           registerReceiptSaleLinks(built.id, built.receiptNo);
 
           let mutated = false;
-          if (existingIdx >= 0) {
-            if (JSON.stringify(treasuryReceipts[existingIdx]) !== JSON.stringify(built)) {
-              treasuryReceipts[existingIdx] = built;
+          if (existingRec) {
+            if (JSON.stringify(existingRec) !== JSON.stringify(built)) {
+              existingReceiptById.set(built.id, built);
+              existingReceiptBySepId.set(rec.sourceId, built);
               markRecordUpsert('treasuryReceipts', built);
               stats.receipt.updated++;
               mutated = true;
@@ -3121,9 +3146,8 @@ export async function runSepidarAutoSyncForBranch(params: {
               stats.receipt.skipped++;
             }
           } else {
-            const newIdx = treasuryReceipts.push(built) - 1;
-            receiptIdxById.set(built.id, newIdx);
-            receiptIdxBySepId.set(rec.sourceId, newIdx);
+            existingReceiptById.set(built.id, built);
+            existingReceiptBySepId.set(rec.sourceId, built);
             markRecordUpsert('treasuryReceipts', built);
             stats.receipt.created++;
             mutated = true;

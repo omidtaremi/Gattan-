@@ -726,6 +726,8 @@ export async function loadDatabaseBatchedFromPostgres(
   options?: {
     keysToLoad?: DbCollectionManifestItem[];
     includeUsersAndRoles?: boolean;
+    deferLargeThresholdItems?: number;
+    concurrency?: number;
     onProgress?: (completed: number, total: number, currentKey?: string) => void;
   }
 ): Promise<{
@@ -733,6 +735,7 @@ export async function loadDatabaseBatchedFromPostgres(
   branchId?: string;
   collections: Record<string, unknown>;
   versions: Record<string, number>;
+  deferredItems?: DbCollectionManifestItem[];
   isEmpty: boolean;
   status?: number;
   error?: string;
@@ -741,6 +744,7 @@ export async function loadDatabaseBatchedFromPostgres(
   let manifestItems: DbCollectionManifestItem[] = [];
   const versions: Record<string, number> = {};
   const collections: Record<string, unknown> = {};
+  const deferredItems: DbCollectionManifestItem[] = [];
 
   if (options?.keysToLoad) {
     manifestItems = options.keysToLoad;
@@ -772,6 +776,7 @@ export async function loadDatabaseBatchedFromPostgres(
         branchId: resolvedBranchId,
         collections: authRes.ok ? authRes.collections : {},
         versions,
+        deferredItems: [],
         isEmpty: true,
       };
     }
@@ -784,11 +789,21 @@ export async function loadDatabaseBatchedFromPostgres(
   let currentBatch: string[] = [];
   let currentBatchBytes = 0;
   const includeAuth = options?.includeUsersAndRoles !== false;
+  const deferThreshold =
+    typeof options?.deferLargeThresholdItems === 'number' && options.deferLargeThresholdItems > 0
+      ? options.deferLargeThresholdItems
+      : 0;
   const seenKeys = new Set<string>();
 
   for (const item of manifestItems) {
     seenKeys.add(item.key);
     if (item.isRecordStore || item.isChunked) {
+      if (deferThreshold > 0 && item.itemCount >= deferThreshold) {
+        deferredItems.push(item);
+        // Do NOT claim this deferred key is synced in versions until background hydration finishes
+        delete versions[item.key];
+        continue;
+      }
       paginatedItems.push(item);
       continue;
     }
@@ -850,7 +865,7 @@ export async function loadDatabaseBatchedFromPostgres(
         options?.onProgress?.(completedUnits, totalUnits, task.keys[0]);
       } else {
         const key = task.item.key;
-        const pageLimit = task.item.isChunked ? 2 : 300;
+        const pageLimit = task.item.isChunked ? 2 : 2500;
         const assembled: unknown[] = [];
         let cursor: {
           afterSortOrder?: number;
@@ -904,7 +919,11 @@ export async function loadDatabaseBatchedFromPostgres(
     }
   };
 
-  const workerCount = Math.min(2, Math.max(1, tasks.length));
+  const maxConcurrency =
+    typeof options?.concurrency === 'number' && options.concurrency >= 1
+      ? Math.min(3, Math.floor(options.concurrency))
+      : 2;
+  const workerCount = Math.min(maxConcurrency, Math.max(1, tasks.length));
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   if (failure) {
@@ -912,6 +931,7 @@ export async function loadDatabaseBatchedFromPostgres(
       ok: false,
       collections: {},
       versions: {},
+      deferredItems: [],
       isEmpty: false,
       status: failure.status,
       error: failure.error,
@@ -923,6 +943,7 @@ export async function loadDatabaseBatchedFromPostgres(
     branchId: resolvedBranchId,
     collections,
     versions,
+    deferredItems,
     isEmpty: false,
   };
 }

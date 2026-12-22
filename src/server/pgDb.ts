@@ -2168,9 +2168,9 @@ export async function loadCollectionPageFromPg(
   const version = Number(meta.version || 1);
 
   if (meta.is_record_store) {
-    const rawLimit = Number(options?.limit || 300);
-    const limit = Math.max(50, Math.min(500, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 300));
-    const maxPageBytes = 800_000; // ~800 KB Postgres column bytes to stay safely under low-RAM (1 GB VPS) heaps
+    const rawLimit = Number(options?.limit || 2500);
+    const limit = Math.max(50, Math.min(3000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 2500));
+    const maxPageBytes = 1_000_000; // ~1 MB Postgres column bytes: packs ~2000 small rows while auto-throttling heavy rows safely under 1 GB VPS heaps
     const hasCursor =
       typeof options?.afterSortOrder === 'number' &&
       Number.isFinite(options.afterSortOrder) &&

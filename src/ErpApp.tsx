@@ -124,6 +124,7 @@ import {
   type RecordPatchPayload,
   type BranchStatusItem,
   type DbRealtimeEventMessage,
+  type DbCollectionManifestItem,
 } from './services/postgresSyncService';
 
 import { 
@@ -231,6 +232,7 @@ function ErpApplication({
   const outboxFlushPromiseRef = useRef<Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> | null>(null);
   const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bgArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deferredLoadingKeysRef = useRef<Set<string>>(new Set());
   const hydrationSeqRef = useRef<number>(0);
   const currentUserRef = useRef<User | null>(null);
   const manualLoginStartedRef = useRef(false);
@@ -787,16 +789,27 @@ function ErpApplication({
         return false;
       }
 
-      const mergedFullCollections: Record<string, unknown> = {
-        ...deltaRes.fullCollections,
-      };
-      const mergedRemoteVersions: Record<string, number> = {
-        ...deltaRes.versions,
-      };
-      if (deltaRes.deferredFullKeys && deltaRes.deferredFullKeys.length > 0) {
+      const deferredInFlight = deferredLoadingKeysRef.current;
+      const mergedFullCollections: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(deltaRes.fullCollections || {})) {
+        if (!deferredInFlight.has(k)) mergedFullCollections[k] = v;
+      }
+      const filteredRecordDeltas: typeof deltaRes.recordDeltas = {};
+      for (const [k, v] of Object.entries(deltaRes.recordDeltas || {})) {
+        if (!deferredInFlight.has(k)) filteredRecordDeltas[k] = v;
+      }
+      const mergedRemoteVersions: Record<string, number> = {};
+      for (const [k, v] of Object.entries(deltaRes.versions || {})) {
+        if (!deferredInFlight.has(k)) mergedRemoteVersions[k] = v;
+      }
+      const eligibleDeferredFullKeys = (deltaRes.deferredFullKeys || []).filter(
+        (item) => !deferredInFlight.has(item.key)
+      );
+      if (eligibleDeferredFullKeys.length > 0) {
         const deferredRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
-          keysToLoad: deltaRes.deferredFullKeys,
+          keysToLoad: eligibleDeferredFullKeys,
           includeUsersAndRoles: false,
+          concurrency: 1,
         });
         if (!deferredRes.ok || activeBranchIdRef.current !== targetBranchId) {
           return false;
@@ -808,7 +821,7 @@ function ErpApplication({
       const latestBase = latestDbRef.current || base;
       const { nextDb, changedKeys } = applyServerDeltasToDb(
         latestBase,
-        deltaRes.recordDeltas,
+        filteredRecordDeltas,
         mergedFullCollections
       );
 
@@ -823,7 +836,12 @@ function ErpApplication({
         lastSyncedDbRef.current = sanitized;
         latestDbRef.current = sanitized;
         setDb(sanitized);
-        await persistBranchDbAndMetaAtomically(targetBranchId, sanitized, mergedVersions, true);
+        await persistBranchDbAndMetaAtomically(
+          targetBranchId,
+          sanitized,
+          mergedVersions,
+          deferredLoadingKeysRef.current.size === 0
+        );
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
         if (sanitized.periods && sanitized.periods.length > 0) {
           const validPid = resolveValidPeriodIdForBranch(sanitized, targetBranchId);
@@ -995,6 +1013,78 @@ function ErpApplication({
       clearTimeout(bgArchiveTimerRef.current);
       bgArchiveTimerRef.current = null;
     }
+    deferredLoadingKeysRef.current.clear();
+
+    const startBackgroundDeferredHydration = async (
+      itemsToStream: DbCollectionManifestItem[],
+      attempt = 1
+    ): Promise<void> => {
+      if (isStaleHydration() || itemsToStream.length === 0) return;
+      const remainingFailed: DbCollectionManifestItem[] = [];
+
+      for (const item of itemsToStream) {
+        if (isStaleHydration()) return;
+        const bgRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+          keysToLoad: [item],
+          includeUsersAndRoles: false,
+          concurrency: 1,
+        });
+        if (isStaleHydration()) return;
+
+        if (!bgRes.ok) {
+          remainingFailed.push(item);
+          continue;
+        }
+
+        const loadedVal = bgRes.collections[item.key];
+        const loadedVer =
+          typeof bgRes.versions[item.key] === 'number' ? bgRes.versions[item.key] : item.version;
+
+        const currentBase = latestDbRef.current;
+        if (currentBase && loadedVal !== undefined) {
+          const nextWithDeferred = sanitizeChangedCollections(currentBase, {
+            ...currentBase,
+            [item.key]: loadedVal,
+          } as AppDatabase);
+          latestDbRef.current = nextWithDeferred;
+          if (lastSyncedDbRef.current) {
+            lastSyncedDbRef.current = {
+              ...lastSyncedDbRef.current,
+              [item.key]: (nextWithDeferred as any)[item.key],
+            };
+          } else {
+            lastSyncedDbRef.current = nextWithDeferred;
+          }
+          setDb(nextWithDeferred);
+        }
+
+        collectionVersionsRef.current = {
+          ...collectionVersionsRef.current,
+          [item.key]: loadedVer,
+        };
+        deferredLoadingKeysRef.current.delete(item.key);
+      }
+
+      if (isStaleHydration()) return;
+
+      if (remainingFailed.length === 0 && deferredLoadingKeysRef.current.size === 0) {
+        const finalDb = latestDbRef.current;
+        if (finalDb) {
+          await persistBranchDbAndMetaAtomically(
+            targetBranchId,
+            finalDb,
+            collectionVersionsRef.current,
+            true
+          );
+        }
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+      } else if (remainingFailed.length > 0 && attempt < 3) {
+        bgArchiveTimerRef.current = setTimeout(() => {
+          bgArchiveTimerRef.current = null;
+          void startBackgroundDeferredHydration(remainingFailed, attempt + 1);
+        }, 10_000 * attempt);
+      }
+    };
 
     const formatDbSummary = (targetDb: AppDatabase): string => {
       const pCount = Array.isArray(targetDb.products) ? targetDb.products.length : 0;
@@ -1161,6 +1251,7 @@ function ErpApplication({
       );
 
       const res = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+        deferLargeThresholdItems: 25_000,
         onProgress: (done, total) => {
           const pct = 60 + Math.round((done / Math.max(1, total)) * 28);
           options?.onStage?.(
@@ -1231,6 +1322,19 @@ function ErpApplication({
         }
       }
 
+      const deferredItems = Array.isArray(res.deferredItems) ? res.deferredItems : [];
+      const hasDeferredMegaCollections = deferredItems.length > 0;
+      const deferredPlaceholders: Record<string, unknown> = {};
+      if (hasDeferredMegaCollections) {
+        for (const item of deferredItems) {
+          deferredLoadingKeysRef.current.add(item.key);
+          // Reuse cached local array for same branch while streaming fresh pages in background (never empty if cached)
+          if (cachedLocal && Array.isArray((cachedLocal as any)[item.key])) {
+            deferredPlaceholders[item.key] = (cachedLocal as any)[item.key];
+          }
+        }
+      }
+
       const baseScaffold =
         targetBranchId === DEFAULT_BRANCH_ID
           ? getInitialDatabase()
@@ -1240,6 +1344,7 @@ function ErpApplication({
             );
       const { db: merged, migrated } = sanitizeAndMergeDatabaseWithMeta({
         ...baseScaffold,
+        ...deferredPlaceholders,
         ...res.collections,
       } as AppDatabase);
 
@@ -1247,7 +1352,12 @@ function ErpApplication({
       latestDbRef.current = merged;
       collectionVersionsRef.current = res.versions || {};
       setDb(merged);
-      await persistBranchDbAndMetaAtomically(targetBranchId, merged, res.versions || {}, true);
+      await persistBranchDbAndMetaAtomically(
+        targetBranchId,
+        merged,
+        res.versions || {},
+        !hasDeferredMegaCollections
+      );
       setShowLocalMigrationBanner(false);
       setPgSyncState('synced');
       setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
@@ -1256,8 +1366,11 @@ function ErpApplication({
         selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
       }
 
-      // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
-      if (migrated && isAdminUser(user)) {
+      if (hasDeferredMegaCollections) {
+        // Stream mega-collections (e.g. salesTransactions, treasuryReceipts) safely in background while user works
+        void startBackgroundDeferredHydration(deferredItems, 1);
+      } else if (migrated && isAdminUser(user)) {
+        // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
         importDatabaseToPostgres(merged, 'legacy_simple_id_migration', targetBranchId)
           .then((migRes) => {
             if (migRes.ok && !isStaleHydration()) {
@@ -1274,7 +1387,7 @@ function ErpApplication({
 
       const statsDetail = formatDbSummary(merged);
       options?.onStage?.('workspace', statsDetail, 96);
-      return { ok: true, mode: 'full', statsDetail };
+      return { ok: true, mode: hasDeferredMegaCollections ? 'partial' : 'full', statsDetail };
     } catch (err: any) {
       console.warn('Postgres hydration notice:', err);
       setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
@@ -1307,6 +1420,8 @@ function ErpApplication({
     for (const k of keys) {
       const keyStr = String(k);
       if (CLIENT_ONLY_DB_KEYS.has(keyStr) || keyStr === 'users' || keyStr === 'roles') continue;
+      // Never overwrite a mega-collection whose initial background hydration has not finished yet
+      if (deferredLoadingKeysRef.current.has(keyStr)) continue;
       if (!canWriteCollection(user, keyStr)) continue;
       if (!baseline || latest[k] !== baseline[k]) {
         const nextVal = latest[k];
