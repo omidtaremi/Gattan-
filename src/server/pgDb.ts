@@ -253,6 +253,58 @@ function readSchemaDdl(): string {
   return fs.readFileSync(schemaPath, 'utf8');
 }
 
+async function applySchemaDdlIfChanged(client: PoolClient, dbLabel: string): Promise<void> {
+  const ddl = readSchemaDdl();
+  if (!ddl) return;
+  const ddlHash = crypto.createHash('sha256').update(ddl).digest('hex');
+
+  await client.query("SET lock_timeout = '5s'");
+  await client.query("SET statement_timeout = '25s'");
+  try {
+    // Fast path: if app_metadata exists and schema_sql_hash matches, skip re-running 1400+ lines of DDL
+    try {
+      const { rows } = await client.query<{ h: string | null }>(
+        "SELECT meta_value->>'hash' AS h FROM app_metadata WHERE meta_key = 'schema_sql_hash' LIMIT 1"
+      );
+      if (rows[0]?.h === ddlHash) {
+        return;
+      }
+    } catch {
+      // app_metadata does not exist yet on a brand-new database — proceed to apply DDL
+    }
+
+    try {
+      await client.query(ddl);
+      await client.query(
+        `INSERT INTO app_metadata (meta_key, meta_value, updated_at)
+         VALUES ('schema_sql_hash', $1::jsonb, NOW())
+         ON CONFLICT (meta_key) DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
+        [JSON.stringify({ hash: ddlHash, appliedAt: new Date().toISOString() })]
+      );
+    } catch (ddlErr: any) {
+      const code = String(ddlErr?.code || '');
+      if (code === '55P03' || code === '57014') {
+        // Lock or statement timeout during startup migration: if core tables already exist, don't block ERP startup
+        const coreCheck = await client
+          .query<{ ok: number }>(
+            "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('app_users', 'app_collections')"
+          )
+          .catch(() => ({ rows: [] }));
+        if (coreCheck.rows.length >= 2) {
+          console.warn(
+            `[PostgreSQL:${dbLabel}] Deferred schema.sql DDL because another query held a lock (${ddlErr?.message || code}); continuing with existing schema.`
+          );
+          return;
+        }
+      }
+      throw ddlErr;
+    }
+  } finally {
+    await client.query("SET lock_timeout = '0'").catch(() => {});
+    await client.query("SET statement_timeout = '0'").catch(() => {});
+  }
+}
+
 async function ensureBranchDatabaseProvisioned(dbName: string): Promise<Pool> {
   if (!pool) throw new Error('پایگاه داده اصلی PostgreSQL متصل نیست.');
   if (!isValidPgDatabaseName(dbName)) {
@@ -293,17 +345,12 @@ async function ensureBranchDatabaseProvisioned(dbName: string): Promise<Pool> {
   }
 
   if (!branchSchemaReady.has(dbName)) {
-    const ddl = readSchemaDdl();
-    if (ddl) {
-      const client = await targetPool.connect();
-      try {
-        await client.query(ddl);
-        branchSchemaReady.add(dbName);
-      } finally {
-        client.release();
-      }
-    } else {
+    const client = await targetPool.connect();
+    try {
+      await applySchemaDdlIfChanged(client, dbName);
       branchSchemaReady.add(dbName);
+    } finally {
+      client.release();
     }
   }
 
@@ -452,7 +499,10 @@ export async function ensurePostgresReady(): Promise<boolean> {
   }
   isPgConfigured = true;
   if (initPgInFlight) {
-    await initPgInFlight;
+    await Promise.race([
+      initPgInFlight,
+      new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
+    ]);
     return isPostgresModeActive();
   }
   const now = Date.now();
@@ -523,11 +573,7 @@ export async function initPostgres(): Promise<void> {
     });
     const client = await pool.connect();
     try {
-      const schemaPath = path.resolve(process.cwd(), 'db', 'schema.sql');
-      if (fs.existsSync(schemaPath)) {
-        const ddl = fs.readFileSync(schemaPath, 'utf8');
-        await client.query(ddl);
-      }
+      await applySchemaDdlIfChanged(client, 'primary');
 
       // Seed default users if app_users table is empty
       const { rows: countRows } = await client.query<{ cnt: string }>(
