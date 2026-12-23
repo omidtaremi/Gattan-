@@ -6,7 +6,7 @@
 import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-  AppDatabase, Product, Item, ItemRecipeConsumptionUnit, ProductFormula, ProductFormulaItem, ProductFormulaBatchSpec, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
+  AppDatabase, Product, ProductSale, Item, ItemRecipeConsumptionUnit, ProductFormula, ProductFormulaItem, ProductFormulaBatchSpec, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
 } from '../types';
 import SearchableSelect from './SearchableSelect';
 import { 
@@ -45,6 +45,7 @@ import {
   inferDefaultRecipeUnit,
 } from '../shared/itemSpecs';
 import { fetchSamanMonthlyCogsPrices } from '../services/samanService';
+import { fetchPosProductSalesProjection } from '../services/erpOperationsService';
 import type { SamanMonthlyCogsPriceEntry } from '../shared/samanAccounting';
 import { isSubItem } from '../shared/itemHierarchy';
 import { canApproveAccountingVouchers } from '../shared/rbac';
@@ -112,10 +113,38 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const [samanMonthlyPrices, setSamanMonthlyPrices] = useState<SamanMonthlyCogsPriceEntry[]>([]);
   const [samanPricesLoading, setSamanPricesLoading] = useState(false);
   const [showSamanMonthlyDetails, setShowSamanMonthlyDetails] = useState(false);
+  const [livePosProductSales, setLivePosProductSales] = useState<ProductSale[] | null>(null);
+  const [livePosSalesLoading, setLivePosSalesLoading] = useState(false);
+  const [livePosInvoiceCount, setLivePosInvoiceCount] = useState(0);
+
+  const loadLivePosProductSales = React.useCallback(async (forcePersist = false) => {
+    if (!activePeriodId || activePeriodId === 'p-default') {
+      setLivePosProductSales(null);
+      setLivePosInvoiceCount(0);
+      return;
+    }
+    setLivePosSalesLoading(true);
+    try {
+      const res = await fetchPosProductSalesProjection(activePeriodId, activeBranchId, {
+        persist: forcePersist,
+      });
+      const rows = Array.isArray(res?.productSales) ? res.productSales : [];
+      setLivePosProductSales(rows);
+      setLivePosInvoiceCount(Number(res?.invoiceCount || 0));
+    } catch {
+      setLivePosProductSales(null);
+    } finally {
+      setLivePosSalesLoading(false);
+    }
+  }, [activePeriodId, activeBranchId]);
 
   React.useEffect(() => {
     setSelectedCogsMonth(defaultPeriodMonthYear.defaultMonth);
   }, [activePeriodId, defaultPeriodMonthYear.defaultMonth]);
+
+  React.useEffect(() => {
+    void loadLivePosProductSales(false);
+  }, [loadLivePosProductSales]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -454,8 +483,28 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const selectedSalesPeriodId = activePeriodId;
 
+  // Combine live `pos_invoices` sales projection (ERP POS + Sepidar + Online Store)
+  // with any manual/other-period `db.productSales` so COGS always uses live Sales data.
+  const effectiveProductSales = useMemo<ProductSale[]>(() => {
+    const dbSales = Array.isArray(db.productSales) ? db.productSales : [];
+    if (!livePosProductSales || livePosProductSales.length === 0) {
+      return dbSales;
+    }
+    const otherPeriods = dbSales.filter(s => s.periodId !== activePeriodId);
+    const liveKeySet = new Set(
+      livePosProductSales.map(s => `${s.year ?? ''}-${s.month ?? ''}::${s.productId}`)
+    );
+    const manualInActivePeriod = dbSales.filter(s => {
+      if (s.periodId !== activePeriodId) return false;
+      if (String(s.id || '').startsWith('uni-psale-')) return false;
+      const k = `${s.year ?? ''}-${s.month ?? ''}::${s.productId}`;
+      return !liveKeySet.has(k);
+    });
+    return [...otherPeriods, ...livePosProductSales, ...manualInActivePeriod];
+  }, [db.productSales, livePosProductSales, activePeriodId]);
+
   const activeSalesRecords = useMemo(() => {
-    return db.productSales.filter(s => {
+    return effectiveProductSales.filter(s => {
       if (s.periodId !== activePeriodId) return false;
       if (s.month !== undefined && s.year !== undefined) {
         return Number(s.month) === Number(selectedCogsMonth) && Number(s.year) === Number(selectedCogsYear);
@@ -463,7 +512,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       return Number(selectedCogsMonth) === Number(defaultPeriodMonthYear.defaultMonth) &&
              Number(selectedCogsYear) === Number(defaultPeriodMonthYear.defaultYear);
     });
-  }, [db.productSales, activePeriodId, selectedCogsMonth, selectedCogsYear, defaultPeriodMonthYear]);
+  }, [effectiveProductSales, activePeriodId, selectedCogsMonth, selectedCogsYear, defaultPeriodMonthYear]);
 
   const totalSalesRevenueNet = useMemo(() => {
     return activeSalesRecords.reduce((acc, current) => acc + current.netSalesAmount, 0);
@@ -483,14 +532,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const prevMonthHasSalesInPeriod = useMemo(() => {
     if (selectedCogsMonth <= 1) return false;
     const prevM = selectedCogsMonth - 1;
-    return db.productSales.some(s => {
+    return effectiveProductSales.some(s => {
       if (s.periodId !== activePeriodId) return false;
       if (s.month !== undefined && s.year !== undefined) {
         return Number(s.month) === prevM && Number(s.year) === Number(selectedCogsYear);
       }
       return prevM === Number(defaultPeriodMonthYear.defaultMonth) && Number(selectedCogsYear) === Number(defaultPeriodMonthYear.defaultYear);
     });
-  }, [db.productSales, activePeriodId, selectedCogsMonth, selectedCogsYear, defaultPeriodMonthYear]);
+  }, [effectiveProductSales, activePeriodId, selectedCogsMonth, selectedCogsYear, defaultPeriodMonthYear]);
 
   const comparisonPrevLabel = useMemo(() => {
     if (prevMonthHasSalesInPeriod) {
@@ -509,7 +558,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       let compSale: typeof sale | undefined;
       if (prevMonthHasSalesInPeriod) {
         const prevM = selectedCogsMonth - 1;
-        compSale = db.productSales.find(s => {
+        compSale = effectiveProductSales.find(s => {
           if (s.periodId !== activePeriodId || s.productId !== prodObj.id) return false;
           if (s.month !== undefined && s.year !== undefined) {
             return Number(s.month) === prevM && Number(s.year) === Number(selectedCogsYear);
@@ -522,7 +571,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           (p.name && p.name === prodObj.name)
         ));
         compSale = compProd 
-          ? db.productSales.find(s => s.periodId === comparedPeriodId && s.productId === compProd.id)
+          ? effectiveProductSales.find(s => s.periodId === comparedPeriodId && s.productId === compProd.id)
           : undefined;
       }
 
@@ -552,7 +601,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         revGrowthPct
       };
     }).filter(Boolean) as any[];
-  }, [activeSalesRecords, prevMonthHasSalesInPeriod, comparedPeriodId, selectedCogsMonth, selectedCogsYear, activePeriodId, defaultPeriodMonthYear, db.products, db.productSales]);
+  }, [activeSalesRecords, prevMonthHasSalesInPeriod, comparedPeriodId, selectedCogsMonth, selectedCogsYear, activePeriodId, defaultPeriodMonthYear, db.products, effectiveProductSales]);
 
   const searchedGrowthComparisonList = useMemo(() => {
     let list = growthComparisonList;
@@ -1154,7 +1203,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       stats[m] = { salesCount: 0, netSales: 0, payrollCount: 0, payrollCost: 0, hasOverhead: false, overheadNet: 0 };
     }
 
-    (db.productSales || []).forEach(s => {
+    (effectiveProductSales || []).forEach(s => {
       if (s.periodId !== activePeriodId) return;
       const m = s.month !== undefined ? Number(s.month) : defaultPeriodMonthYear.defaultMonth;
       const y = s.year !== undefined ? Number(s.year) : defaultPeriodMonthYear.defaultYear;
@@ -1194,7 +1243,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
 
     return stats;
-  }, [db.productSales, db.payrollItems, db.periodOverheads, activePeriodId, selectedCogsYear, defaultPeriodMonthYear, payrollPeriodIdsByYearMonth]);
+  }, [effectiveProductSales, db.payrollItems, db.periodOverheads, activePeriodId, selectedCogsYear, defaultPeriodMonthYear, payrollPeriodIdsByYearMonth]);
 
   const allocations = useMemo(() => (db.personnelAllocations || []).filter(a => a.periodId === activePeriodId), [db.personnelAllocations, activePeriodId]);
 
@@ -2799,7 +2848,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       });
       const perMonthProducedCatTotals: Record<string, Record<string, { qty: number; weight: number }>> = {};
       const perMonthGlobalTotals: Record<string, { qty: number; weight: number }> = {};
-      (db.productSales || []).forEach(s => {
+      (effectiveProductSales || []).forEach(s => {
         if (s.periodId !== activePeriodId || Number(s.qtySold || 0) <= 0) return;
         const prod = prodLookup[s.productId] || prodLookup[String(s.productId || '').trim().toLowerCase()];
         if (!prod) return;
@@ -3188,7 +3237,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
 
     return results;
-  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, db.productSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, resolveEffectiveRawPrice, recalcTrigger]);
+  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, effectiveProductSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, resolveEffectiveRawPrice, recalcTrigger]);
 
   // Real-time Profit & Loss analysis directly synced with fullCalculatedCOGSMap
   const productsWithLossAndProfit = useMemo(() => {
@@ -5696,18 +5745,50 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         <motion.div 
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
-          className="mb-6 p-4 bg-amber-950/20 border border-amber-500/20 rounded-2xl flex items-start gap-3.5 text-amber-200 text-xs leading-relaxed"
+          className="mb-6 p-4 bg-amber-950/20 border border-amber-500/20 rounded-2xl flex flex-col sm:flex-row sm:items-start justify-between gap-3.5 text-amber-200 text-xs leading-relaxed"
         >
-          <ShieldAlert className="h-5 w-5 text-amber-500 flex-shrink-0 mt-0.5" />
-          <div>
-            <strong className="block text-sm font-bold text-amber-400 mb-1">پیش‌شرط ناقص: ثبت فروش ماه فعال خالی است!</strong>
-            جهت تسهیم صحیح همزمان حقوق پرسنل بخش مشترک (Wages Matrix) و همچنین تخصیص بهینه هزینه‌های غیرمستقیم سربار کارخانه‌ای بر اساس مبالغ فروش محصول نهایی، لطفا ابتدا رکوردها و فاکتورهای فروش دوره فعال این ماه مالی را در بخش <span className="font-extrabold underline text-amber-400">"فروش ماهانه"</span> پورتال به صورت دستی یا فایل اکسل تکمیل بفرمایید. در حال حاضر محاسب سهم مشترک صفر تلقی می‌شود.
+          <div className="flex items-start gap-3.5">
+            <ShieldAlert className="h-5 w-5 text-amber-500 flex-shrink-0 mt-0.5" />
+            <div>
+              <strong className="block text-sm font-bold text-amber-400 mb-1">
+                {livePosSalesLoading
+                  ? 'در حال همگام‌سازی خودکار آمار فروش از فاکتورهای بخش فروش...'
+                  : 'پیش‌شرط ناقص: ثبت فروش ماه فعال خالی است!'}
+              </strong>
+              {livePosSalesLoading ? (
+                <span>لطفاً چند لحظه صبر کنید؛ اطلاعات فاکتورهای فروش ثبت‌شده در بخش فروش در حال بارگذاری است.</span>
+              ) : (
+                <span>
+                  جهت تسهیم صحیح حقوق پرسنل بخش مشترک (Wages Matrix) و سربار کارخانه‌ای بر اساس مبالغ فروش محصول نهایی، اطلاعات فروش از فاکتورهای ثبت‌شده در بخش <span className="font-extrabold underline text-amber-400">«فروش»</span> خوانده می‌شود. در ماه انتخاب‌شده ({PERSIAN_MONTHS[selectedCogsMonth - 1]} {toPersianDigits(selectedCogsYear)}) هنوز فروشی یافت نشد{livePosInvoiceCount > 0 ? ` (در کل دوره ${toPersianDigits(livePosInvoiceCount)} فاکتور در ماه‌های دیگر ثبت شده است)` : ''}.
+                </span>
+              )}
+            </div>
           </div>
+          <button
+            type="button"
+            disabled={livePosSalesLoading}
+            onClick={() => void loadLivePosProductSales(true)}
+            className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold text-xs transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCcw className={`h-3.5 w-3.5 ${livePosSalesLoading ? 'animate-spin' : ''}`} />
+            بروزرسانی از بخش فروش
+          </button>
         </motion.div>
       ) : (
-        <div className="mb-6 p-3 bg-emerald-950/20 border border-emerald-500/20 rounded-2xl flex items-center gap-2.5 text-emerald-300 text-xs text-right">
-          <CheckCircle className="h-4 w-4 text-emerald-500 flex-shrink-0" />
-          <span>تطبیق اطلاعات فروش دوره‌ای فعال با موفقیت برقرار شد. هزینه‌های حقوق مشترک و سربار کارگاهی به نسبت سهم فروش خالص (مجموع خالص: <strong className="font-sans font-black text-emerald-400 underline">{formatWithCommas(totalSalesVolumeAndValue.netTot)}</strong> ریال) به فرآورده‌ها تخصیص خواهند یافت.</span>
+        <div className="mb-6 p-3 bg-emerald-950/20 border border-emerald-500/20 rounded-2xl flex flex-wrap items-center justify-between gap-2.5 text-emerald-300 text-xs text-right">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle className="h-4 w-4 text-emerald-500 flex-shrink-0" />
+            <span>تطبیق اطلاعات فروش دوره‌ای فعال با موفقیت برقرار شد. هزینه‌های حقوق مشترک و سربار کارگاهی به نسبت سهم فروش خالص (مجموع خالص: <strong className="font-sans font-black text-emerald-400 underline">{formatWithCommas(totalSalesVolumeAndValue.netTot)}</strong> ریال) به فرآورده‌ها تخصیص خواهند یافت.</span>
+          </div>
+          <button
+            type="button"
+            disabled={livePosSalesLoading}
+            onClick={() => void loadLivePosProductSales(true)}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold text-[11px] transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCcw className={`h-3 w-3 ${livePosSalesLoading ? 'animate-spin' : ''}`} />
+            همگام‌سازی مجدد فروش
+          </button>
         </div>
       )}
 

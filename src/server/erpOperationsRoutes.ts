@@ -24,6 +24,7 @@ import {
   approveWasteSurplusEntry,
   bulkUpdateVatItemRules,
   closePosShift,
+  computeMonthlyProductSalesFromPosInvoices,
   createWasteSaleInvoice,
   createWasteSurplusEntry,
   finalizePosInvoice,
@@ -33,6 +34,7 @@ import {
   getInventorySettings,
   getPosReports,
   getProductionSalesWasteReconciliation,
+  getProjectedSalesTransactionsFromPosInvoices,
   linkPosInvoiceTreasuryReceipt,
   listInventoryMovements,
   listPayrollGlVouchers,
@@ -169,6 +171,19 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
   const requirePosAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!isAdminUser(req.authUser) && !canAccessTab(req.authUser, 'sales') && !canAccessAccountingModule(req.authUser)) {
       res.status(403).json({ ok: false, error: 'دسترسی به صندوق فروش (POS) مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireSalesOrCogsAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (
+      !isAdminUser(req.authUser) &&
+      !canAccessTab(req.authUser, 'sales') &&
+      !canAccessTab(req.authUser, 'cogs') &&
+      !canAccessAccountingModule(req.authUser)
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به آمار فروش و بهای تمام‌شده مجاز نیست.' });
       return;
     }
     next();
@@ -769,6 +784,35 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       res.json({ ok: true, ...stats, syncedOnlineCount });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در بازسازی آمار یکپارچه فروش و بهای تمام‌شده' });
+    }
+  });
+
+  app.get('/api/erp-ops/pos/product-sales-projection', deps.requireAuth, deps.requireBranchAccess, requireSalesOrCogsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const persist = String(req.query.persist || '') === '1' || String(req.query.persist || '') === 'true';
+      const result = await computeMonthlyProductSalesFromPosInvoices(branchOf(req), periodOf(req), {
+        persist,
+        actor: actorOf(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه خلاصه ماهانه فروش از فاکتورهای فروش' });
+    }
+  });
+
+  app.get('/api/erp-ops/pos/sales-transactions-projection', deps.requireAuth, deps.requireBranchAccess, requireSalesOrCogsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const year = req.query.year ? Number(req.query.year) : undefined;
+      const monthRaw = req.query.month ? String(req.query.month) : undefined;
+      const month = monthRaw && monthRaw !== 'ALL' ? Number(monthRaw) : 'ALL';
+      const result = await getProjectedSalesTransactionsFromPosInvoices(branchOf(req), periodOf(req), {
+        year: Number.isFinite(year) ? year : undefined,
+        month: month === 'ALL' || Number.isFinite(month) ? month : 'ALL',
+        actor: actorOf(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت تراکنش‌های فروش از فاکتورهای فروش' });
     }
   });
 

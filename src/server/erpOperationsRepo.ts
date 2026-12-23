@@ -8123,6 +8123,294 @@ export async function reconcileSepidarPosInvoiceReceiptLinks(
 }
 
 /**
+ * Constant-memory live projection of monthly `ProductSale[]` directly from `pos_invoices`
+ * (ERP POS + Sepidar + Online Store). Streams in 1,500-row batches (<10 MB RAM on 1 GB VPS)
+ * so COGS and P&L modules always see real recorded sales without waiting for heavy rebuilds.
+ */
+export async function computeMonthlyProductSalesFromPosInvoices(
+  branchId: string,
+  periodId: string,
+  options?: { persist?: boolean; actor?: AuthUserLike }
+): Promise<{
+  productSales: ProductSale[];
+  invoiceCount: number;
+  persisted: boolean;
+}> {
+  if (!isPostgresModeActive()) {
+    const allInvoices = await listPosInvoices(branchId, periodId, { unlimited: true });
+    const built = buildSalesProjectionsFromPosInvoices({
+      invoices: allInvoices,
+      products: [],
+      categories: [],
+      periodId,
+    });
+    return {
+      productSales: built.productSales,
+      invoiceCount: allInvoices.length,
+      persisted: false,
+    };
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return { productSales: [], invoiceCount: 0, persisted: false };
+  }
+
+  const systemActor: AuthUserLike = {
+    id: options?.actor?.id || 'system-unified-sales',
+    username: options?.actor?.username || 'system-unified-sales',
+    fullName: options?.actor?.fullName || 'موتور یکپارچه فروش',
+    role: 'مدیر ارشد',
+    permissions: ['*'],
+    allowedBranches: ['*'],
+    is2FA: false,
+    isActive: true,
+  };
+
+  const loaded = await loadCollectionsFromPg(
+    systemActor,
+    ['products', 'productCategories', 'productSales'],
+    branchId
+  );
+
+  const products = (Array.isArray(loaded.collections.products) ? loaded.collections.products : []) as Product[];
+  const categories = (
+    Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
+  ) as ProductCategory[];
+  const existingProductSales = (
+    Array.isArray(loaded.collections.productSales) ? loaded.collections.productSales : []
+  ) as ProductSale[];
+
+  const periodProducts = products.filter((p) => !p.periodId || p.periodId === periodId);
+  const periodCategories = categories.filter((c) => !c.periodId || c.periodId === periodId);
+
+  const projCtx = createSalesProjectionContext({
+    products: periodProducts.length > 0 ? periodProducts : products,
+    categories: periodCategories.length > 0 ? periodCategories : categories,
+    periodId,
+  });
+
+  const INV_BATCH = 1500;
+  let lastInvId = '';
+  let invoiceCount = 0;
+
+  while (true) {
+    const invRes = await pool.query(
+      `SELECT *
+       FROM pos_invoices
+       WHERE branch_id = $1
+         AND period_id = $2
+         AND status NOT IN ('suspended', 'voided')
+         AND ($3 = '' OR id > $3)
+       ORDER BY id ASC
+       LIMIT $4`,
+      [branchId, periodId, lastInvId, INV_BATCH]
+    );
+    if (invRes.rows.length === 0) break;
+    lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
+    invoiceCount += invRes.rows.length;
+    const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+    projectPosInvoicesBatch(mappedInvoices, projCtx);
+    if (invRes.rows.length < INV_BATCH) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  const builtProductSales = finalizeProductSalesFromContext(projCtx);
+  const existingForPeriod = existingProductSales.filter((ps) => ps.periodId === periodId);
+
+  // Auto-persist when explicitly requested OR when `productSales` for this period is missing/stale vs live invoices
+  const shouldPersist =
+    Boolean(options?.persist) ||
+    (builtProductSales.length > 0 && existingForPeriod.length !== builtProductSales.length) ||
+    (builtProductSales.length === 0 && existingForPeriod.some((ps) => String(ps.id || '').startsWith('uni-psale-')));
+
+  let persisted = false;
+  if (shouldPersist) {
+    const nextProductSales: ProductSale[] = [
+      ...existingProductSales.filter((ps) => ps.periodId !== periodId),
+      ...builtProductSales,
+    ];
+    const saveVersions: Record<string, number> = { ...(loaded.versions || {}) };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const syncRes = await syncCollectionsDeltaToPg(
+        systemActor,
+        { productSales: nextProductSales },
+        saveVersions,
+        undefined,
+        undefined,
+        branchId
+      );
+      if (syncRes.ok) {
+        persisted = true;
+        broadcastBranchUpdate(branchId, {
+          type: 'db_update',
+          keys: ['productSales'],
+          versions: syncRes.versions || {},
+          actorUsername: options?.actor?.username,
+        });
+        break;
+      }
+      if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
+        const freshVer = await getCollectionVersionFromPg(pool, 'productSales');
+        if (freshVer > 0) saveVersions.productSales = freshVer;
+        continue;
+      }
+      break;
+    }
+  }
+
+  return {
+    productSales: builtProductSales,
+    invoiceCount,
+    persisted,
+  };
+}
+
+/**
+ * Low-RAM live projection of `SalesTransaction[]` directly from `pos_invoices`
+ * filtered by period and optional Jalali year/month so Sales Analysis dashboards
+ * work immediately from recorded Sales invoices without loading 300k+ rows.
+ */
+export async function getProjectedSalesTransactionsFromPosInvoices(
+  branchId: string,
+  periodId: string,
+  options?: { year?: number; month?: number | 'ALL'; maxRows?: number; actor?: AuthUserLike }
+): Promise<{
+  salesTransactions: SalesTransaction[];
+  invoiceCount: number;
+  truncated: boolean;
+}> {
+  const maxRows = Math.min(80000, Math.max(1000, Number(options?.maxRows || 45000)));
+  const yearNum = options?.year && Number.isFinite(Number(options.year)) ? Math.floor(Number(options.year)) : undefined;
+  const monthNum =
+    options?.month && options.month !== 'ALL' && Number.isFinite(Number(options.month))
+      ? Math.floor(Number(options.month))
+      : undefined;
+
+  if (!isPostgresModeActive()) {
+    const allInvoices = await listPosInvoices(branchId, periodId, { unlimited: true });
+    const built = buildSalesProjectionsFromPosInvoices({
+      invoices: allInvoices,
+      products: [],
+      categories: [],
+      periodId,
+    });
+    const filtered = built.salesTransactions.filter((tx) => {
+      if (yearNum && tx.year !== yearNum) return false;
+      if (monthNum && tx.month !== monthNum) return false;
+      return true;
+    });
+    return {
+      salesTransactions: filtered.slice(0, maxRows),
+      invoiceCount: allInvoices.length,
+      truncated: filtered.length > maxRows,
+    };
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return { salesTransactions: [], invoiceCount: 0, truncated: false };
+  }
+
+  const systemActor: AuthUserLike = {
+    id: options?.actor?.id || 'system-unified-sales',
+    username: options?.actor?.username || 'system-unified-sales',
+    fullName: options?.actor?.fullName || 'موتور یکپارچه فروش',
+    role: 'مدیر ارشد',
+    permissions: ['*'],
+    allowedBranches: ['*'],
+    is2FA: false,
+    isActive: true,
+  };
+
+  const loaded = await loadCollectionsFromPg(systemActor, ['products', 'productCategories'], branchId);
+  const products = (Array.isArray(loaded.collections.products) ? loaded.collections.products : []) as Product[];
+  const categories = (
+    Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
+  ) as ProductCategory[];
+
+  const periodProducts = products.filter((p) => !p.periodId || p.periodId === periodId);
+  const periodCategories = categories.filter((c) => !c.periodId || c.periodId === periodId);
+
+  const projCtx = createSalesProjectionContext({
+    products: periodProducts.length > 0 ? periodProducts : products,
+    categories: periodCategories.length > 0 ? periodCategories : categories,
+    periodId,
+  });
+
+  // Optional SQL prefix filter on sale_date (supports both YYYY/MM and YYYY-MM, padded or unpadded)
+  const whereClauses: string[] = [
+    'branch_id = $1',
+    'period_id = $2',
+    "status NOT IN ('suspended', 'voided')",
+  ];
+  const params: any[] = [branchId, periodId];
+
+  if (yearNum && monthNum) {
+    const mm = String(monthNum).padStart(2, '0');
+    const mRaw = String(monthNum);
+    const pIdx = params.length + 1;
+    params.push(
+      `${yearNum}/${mm}/%`,
+      `${yearNum}-${mm}-%`,
+      `${yearNum}/${mRaw}/%`,
+      `${yearNum}-${mRaw}-%`
+    );
+    whereClauses.push(
+      `(sale_date LIKE $${pIdx} OR sale_date LIKE $${pIdx + 1} OR sale_date LIKE $${pIdx + 2} OR sale_date LIKE $${pIdx + 3})`
+    );
+  } else if (yearNum) {
+    const pIdx = params.length + 1;
+    params.push(`${yearNum}/%`, `${yearNum}-%`);
+    whereClauses.push(`(sale_date LIKE $${pIdx} OR sale_date LIKE $${pIdx + 1})`);
+  }
+
+  const INV_BATCH = 1500;
+  let lastInvId = '';
+  let invoiceCount = 0;
+  let truncated = false;
+  const collected: SalesTransaction[] = [];
+
+  while (true) {
+    const cursorIdx = params.length + 1;
+    const limitIdx = params.length + 2;
+    const invRes = await pool.query(
+      `SELECT *
+       FROM pos_invoices
+       WHERE ${whereClauses.join(' AND ')}
+         AND ($${cursorIdx} = '' OR id > $${cursorIdx})
+       ORDER BY id ASC
+       LIMIT $${limitIdx}`,
+      [...params, lastInvId, INV_BATCH]
+    );
+    if (invRes.rows.length === 0) break;
+    lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
+    invoiceCount += invRes.rows.length;
+
+    const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+    const batchTxs = projectPosInvoicesBatch(mappedInvoices, projCtx);
+    for (const tx of batchTxs) {
+      if (yearNum && tx.year !== yearNum) continue;
+      if (monthNum && tx.month !== monthNum) continue;
+      if (collected.length >= maxRows) {
+        truncated = true;
+        break;
+      }
+      collected.push(tx);
+    }
+
+    if (truncated || invRes.rows.length < INV_BATCH) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  return {
+    salesTransactions: collected,
+    invoiceCount,
+    truncated,
+  };
+}
+
+/**
  * Deterministically rebuilds `salesTransactions` and `productSales` for a fiscal period
  * strictly from the unified `pos_invoices` ledger (ERP POS + Sepidar + Online Store).
  * Streams `pos_invoices` in 1,500-row chunks directly into PostgreSQL `app_collection_records`
@@ -8180,7 +8468,20 @@ export async function rebuildSalesProjectionsFromPosInvoices(
     isActive: true,
   };
 
-  // 2) Load ONLY small reference collections (~1 MB total) — NEVER load 343k `salesTransactions` into RAM!
+  // 2) Persist fast monthly `productSales` aggregates FIRST so COGS & P&L are immediately up-to-date
+  //    even before streaming large `salesTransactions` batches.
+  let earlyProductSalesCount = 0;
+  try {
+    const fastPs = await computeMonthlyProductSalesFromPosInvoices(branchId, periodId, {
+      persist: true,
+      actor: systemActor,
+    });
+    earlyProductSalesCount = fastPs.productSales.length;
+  } catch (psErr: any) {
+    console.warn('[UnifiedSalesProjection] Non-fatal early productSales update:', psErr?.message || psErr);
+  }
+
+  // 3) Load ONLY small reference collections (~1 MB total) — NEVER load 343k `salesTransactions` into RAM!
   const loaded = await loadCollectionsFromPg(
     systemActor,
     ['products', 'productCategories', 'productSales'],
@@ -8204,7 +8505,7 @@ export async function rebuildSalesProjectionsFromPosInvoices(
     periodId,
   });
 
-  // 3) Stream `pos_invoices` in 1,500-row keyset chunks and write `salesTransactions` directly into PG
+  // 4) Stream `pos_invoices` in 1,500-row keyset chunks and write `salesTransactions` directly into PG
   let totalInvoices = 0;
   let totalSalesTxs = 0;
   let newSalesTxVersion = 1;
@@ -8326,7 +8627,7 @@ export async function rebuildSalesProjectionsFromPosInvoices(
     client.release();
   }
 
-  // 4) Persist monthly `productSales` aggregates (tiny: typically 200-2,000 rows) used by COGS & P&L Reports
+  // 5) Final sync of monthly `productSales` aggregates if changed during stream
   const builtProductSales = finalizeProductSalesFromContext(projCtx);
   const nextProductSales: ProductSale[] = [
     ...existingProductSales.filter((ps) => ps.periodId !== periodId),
@@ -8367,7 +8668,7 @@ export async function rebuildSalesProjectionsFromPosInvoices(
 
   return {
     salesTransactionsCount: totalSalesTxs,
-    productSalesCount: builtProductSales.length,
+    productSalesCount: Math.max(builtProductSales.length, earlyProductSalesCount),
     invoiceCount: totalInvoices,
     linkedReceiptsCount,
   };

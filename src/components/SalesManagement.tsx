@@ -33,6 +33,7 @@ import { BarcodeManagement } from './BarcodeManagement';
 import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
 import { detectDuplicateProducts, type ProductMergeSummary } from '../utils/productDuplicateEngine';
 import { remapSepidarMergedProductsApi } from '../services/sepidarPosService';
+import { fetchPosProductSalesProjection } from '../services/erpOperationsService';
 import { parseScannedBarcode, DEFAULT_BARCODE_PROFILES } from '../utils/barcodeParser';
 import {
   resolveProductSupplyType,
@@ -1543,17 +1544,53 @@ export default function SalesManagement({
     return categories.find(c => !isSharedProdCat(c))?.id || categories[0]?.id || '';
   }, [categories]);
   const salesPeriods = useMemo(() => db.salesPeriods.filter(s => s.periodId === activePeriodId), [db.salesPeriods, activePeriodId]);
-  
+  const [livePosProductSales, setLivePosProductSales] = useState<ProductSale[] | null>(null);
+
+  useEffect(() => {
+    if (!activePeriodId || activePeriodId === 'p-default') {
+      setLivePosProductSales(null);
+      return;
+    }
+    let cancelled = false;
+    fetchPosProductSalesProjection(activePeriodId, activeBranchId)
+      .then((res) => {
+        if (!cancelled) {
+          setLivePosProductSales(Array.isArray(res?.productSales) ? res.productSales : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLivePosProductSales(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePeriodId, activeBranchId]);
+
+  const effectiveProductSales = useMemo<ProductSale[]>(() => {
+    const dbSales = Array.isArray(db.productSales) ? db.productSales : [];
+    if (!livePosProductSales || livePosProductSales.length === 0) return dbSales;
+    const otherPeriods = dbSales.filter(s => s.periodId !== activePeriodId);
+    const liveKeySet = new Set(
+      livePosProductSales.map(s => `${s.year ?? ''}-${s.month ?? ''}::${s.productId}`)
+    );
+    const manualInActive = dbSales.filter(s => {
+      if (s.periodId !== activePeriodId) return false;
+      if (String(s.id || '').startsWith('uni-psale-')) return false;
+      return !liveKeySet.has(`${s.year ?? ''}-${s.month ?? ''}::${s.productId}`);
+    });
+    return [...otherPeriods, ...livePosProductSales, ...manualInActive];
+  }, [db.productSales, livePosProductSales, activePeriodId]);
+
   // Filter sales records for the selected month and year
   const salesRecords = useMemo(() => {
-    return db.productSales.filter(s => {
+    return effectiveProductSales.filter(s => {
       if (s.periodId !== activePeriodId) return false;
       if (s.month !== undefined && s.year !== undefined) {
         return Number(s.month) === Number(selectedSalesMonth) && Number(s.year) === Number(selectedSalesYear);
       }
       return selectedSalesMonth === defaultPeriodYM.month && selectedSalesYear === defaultPeriodYM.year;
     });
-  }, [db.productSales, activePeriodId, selectedSalesMonth, selectedSalesYear, defaultPeriodYM]);
+  }, [effectiveProductSales, activePeriodId, selectedSalesMonth, selectedSalesYear, defaultPeriodYM]);
 
   // Statistics per month for the 12-month selector grid
   const monthlySalesStats = useMemo(() => {
@@ -1561,7 +1598,7 @@ export default function SalesManagement({
     for (let m = 1; m <= 12; m++) {
       stats[m] = { count: 0, totalAmount: 0, totalQty: 0 };
     }
-    db.productSales.forEach(s => {
+    effectiveProductSales.forEach(s => {
       if (s.periodId !== activePeriodId) return;
       let m = s.month !== undefined ? Number(s.month) : undefined;
       let y = s.year !== undefined ? Number(s.year) : undefined;
@@ -1576,7 +1613,7 @@ export default function SalesManagement({
       }
     });
     return stats;
-  }, [db.productSales, activePeriodId, selectedSalesYear, defaultPeriodYM]);
+  }, [effectiveProductSales, activePeriodId, selectedSalesYear, defaultPeriodYM]);
 
   const departments = useMemo(() => {
     const list = (db.departments || []).filter(d => d.periodId === activePeriodId);
@@ -4267,6 +4304,7 @@ export default function SalesManagement({
                   db={db}
                   onUpdateDb={onUpdateDb}
                   activePeriodId={activePeriodId}
+                  activeBranchId={activeBranchId}
                   products={products}
                   categories={categories}
                   productMap={productMap}

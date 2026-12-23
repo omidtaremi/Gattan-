@@ -11,6 +11,10 @@ import {
 } from '../utils/persianUtils';
 import { createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
 import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
+import {
+  fetchPosProductSalesProjection,
+  fetchPosSalesTransactionsProjection,
+} from '../services/erpOperationsService';
 import { 
   FileSpreadsheet, Upload, AlertCircle, AlertTriangle, Info, BarChart3, PieChart, 
   Clock, Calendar, Sparkles, TrendingUp, HelpCircle, Check, 
@@ -43,6 +47,7 @@ interface SalesAnalysisDashboardProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
   products: Product[];
   categories: any[]; // ProductCategory
   productMap: Record<string, Product>;
@@ -268,6 +273,7 @@ export default function SalesAnalysisDashboard({
   db,
   onUpdateDb,
   activePeriodId,
+  activeBranchId,
   products,
   categories,
   productMap,
@@ -446,10 +452,68 @@ export default function SalesAnalysisDashboard({
     return [];
   }, [products, categories, activePeriodId]);
 
-  const [transactions, setTransactions] = useState<SalesTransaction[]>(defaultMockData);
+  const [transactions, setTransactions] = useState<SalesTransaction[]>([]);
+  const [livePosTxs, setLivePosTxs] = useState<SalesTransaction[] | null>(null);
+  const [livePosInvoiceCount, setLivePosInvoiceCount] = useState<number>(0);
+  const [livePosFetched, setLivePosFetched] = useState<boolean>(false);
+  const [liveMonthlySales, setLiveMonthlySales] = useState<ProductSale[]>([]);
+
+  // Fetch live monthly summaries (12 months) from `pos_invoices`
+  React.useEffect(() => {
+    if (!activePeriodId || activePeriodId === 'p-default') {
+      setLiveMonthlySales([]);
+      return;
+    }
+    let cancelled = false;
+    fetchPosProductSalesProjection(activePeriodId, activeBranchId)
+      .then((res) => {
+        if (!cancelled) {
+          setLiveMonthlySales(Array.isArray(res?.productSales) ? res.productSales : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLiveMonthlySales([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePeriodId, activeBranchId]);
+
+  // Fetch live line-level transactions for active year/month directly from `pos_invoices`
+  React.useEffect(() => {
+    if (!activePeriodId || activePeriodId === 'p-default') {
+      setLivePosTxs(null);
+      setLivePosInvoiceCount(0);
+      setLivePosFetched(true);
+      return;
+    }
+    let cancelled = false;
+    setLivePosFetched(false);
+    fetchPosSalesTransactionsProjection(activePeriodId, activeBranchId, {
+      year: activeYear,
+      month: activeMonth,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const rows = Array.isArray(res?.salesTransactions) ? (res.salesTransactions as unknown as SalesTransaction[]) : [];
+        setLivePosTxs(rows);
+        setLivePosInvoiceCount(Number(res?.invoiceCount || 0));
+        setLivePosFetched(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLivePosTxs(null);
+          setLivePosInvoiceCount(0);
+          setLivePosFetched(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePeriodId, activeBranchId, activeYear, activeMonth]);
 
   const periodTransactions = useMemo(() => {
-    let list = transactions.filter(tx => tx.periodId === activePeriodId);
+    let list = transactions.filter(tx => (tx as any).periodId === activePeriodId || !(tx as any).periodId);
 
     // Filter by activeYear
     if (activeYear) {
@@ -487,7 +551,7 @@ export default function SalesAnalysisDashboard({
     return list;
   }, [transactions, activePeriodId, activeMonth, activeYear]);
 
-  // Compute 12-month dashboard statistics
+  // Compute 12-month dashboard statistics (enriched with live `pos_invoices` monthly summaries)
   const monthlyDashboardStats = useMemo(() => {
     const stats: Record<number, { count: number; totalAmount: number; totalQty: number; invoiceCount: number }> = {};
     for (let m = 1; m <= 12; m++) {
@@ -495,7 +559,7 @@ export default function SalesAnalysisDashboard({
     }
 
     const yearTxs = transactions.filter(tx => {
-      if (tx.periodId !== activePeriodId) return false;
+      if ((tx as any).periodId && (tx as any).periodId !== activePeriodId) return false;
       if ((tx as any).year !== undefined && Number((tx as any).year) === Number(activeYear)) return true;
       if (tx.dateStr) {
         const parts = tx.dateStr.replace(/-/g, '/').split('/');
@@ -535,26 +599,57 @@ export default function SalesAnalysisDashboard({
       stats[m].invoiceCount = monthInvoices[m].size;
     }
 
-    return stats;
-  }, [transactions, activePeriodId, activeYear]);
+    // Fill other months from live `pos_invoices` monthly aggregates when only a single month's transactions are loaded
+    if (liveMonthlySales.length > 0) {
+      const liveAgg: Record<number, { count: number; totalAmount: number; totalQty: number }> = {};
+      for (const ps of liveMonthlySales) {
+        if (ps.periodId !== activePeriodId) continue;
+        const y = Number(ps.year || activeYear);
+        const m = Number(ps.month || 0);
+        if (y !== Number(activeYear) || m < 1 || m > 12) continue;
+        if (!liveAgg[m]) liveAgg[m] = { count: 0, totalAmount: 0, totalQty: 0 };
+        liveAgg[m].count += 1;
+        liveAgg[m].totalAmount += Number(ps.netSalesAmount || 0);
+        liveAgg[m].totalQty += Number(ps.qtySold || 0);
+      }
+      for (let m = 1; m <= 12; m++) {
+        if (stats[m].count === 0 && liveAgg[m] && liveAgg[m].count > 0) {
+          stats[m].count = liveAgg[m].count;
+          stats[m].totalAmount = liveAgg[m].totalAmount;
+          stats[m].totalQty = liveAgg[m].totalQty;
+        }
+      }
+    }
 
-  // Load & Sync Transactions from/to the persistent shared AppDatabase
+    return stats;
+  }, [transactions, liveMonthlySales, activePeriodId, activeYear]);
+
+  // Load & Sync Transactions: prefer live `pos_invoices` projection, then `db.salesTransactions`,
+  // and only fall back to mock data when zero real invoices exist in the period.
   React.useEffect(() => {
+    if (livePosTxs && livePosTxs.length > 0) {
+      setTransactions(livePosTxs);
+      return;
+    }
     const existing = db.salesTransactions?.filter(tx => tx.periodId === activePeriodId) || [];
     if (existing.length > 0) {
-      const isDifferent = transactions.length !== existing.length || 
+      const isDifferent = transactions.length !== existing.length ||
                           transactions.some((tx, idx) => tx.id !== existing[idx]?.id || tx.salesAmount !== existing[idx]?.salesAmount);
       if (isDifferent) {
-        setTransactions(existing);
+        setTransactions(existing as unknown as SalesTransaction[]);
       }
-    } else {
+      return;
+    }
+    if (livePosFetched && livePosInvoiceCount === 0 && liveMonthlySales.length === 0) {
       const isDifferent = transactions.length !== defaultMockData.length ||
                           transactions.some((tx, idx) => tx.id !== defaultMockData[idx]?.id);
       if (isDifferent) {
         setTransactions(defaultMockData);
       }
+    } else if (livePosFetched) {
+      setTransactions([]);
     }
-  }, [activePeriodId, db.salesTransactions, defaultMockData]);
+  }, [activePeriodId, db.salesTransactions, defaultMockData, livePosTxs, livePosFetched, livePosInvoiceCount, liveMonthlySales.length]);
 
   // Unified callback to update transactions locally and propagate to parent DB
   const updateTransactions = (newTxs: SalesTransaction[]) => {

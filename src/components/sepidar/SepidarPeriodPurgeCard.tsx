@@ -64,6 +64,7 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
   });
   const [previewLoading, setPreviewLoading] = useState(false);
   const [preview, setPreview] = useState<SepidarPeriodPurgePreview | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewStale, setPreviewStale] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [confirmChecked, setConfirmChecked] = useState(false);
@@ -76,6 +77,7 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
       periodId: defaultPeriodId,
     }));
     setPreview(null);
+    setPreviewError(null);
     setPreviewStale(false);
     setConfirmChecked(false);
     setConfirmText('');
@@ -89,6 +91,7 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
   ) => {
     setOptions((prev) => ({ ...prev, [key]: value }));
     setPreviewStale(true);
+    setPreviewError(null);
     setConfirmChecked(false);
   };
 
@@ -98,6 +101,7 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
       ...DEFAULT_SEPIDAR_PERIOD_PURGE_OPTIONS,
     });
     setPreview(null);
+    setPreviewError(null);
     setPreviewStale(false);
     setConfirmChecked(false);
     setConfirmText('');
@@ -106,10 +110,13 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
 
   const handleLoadPreview = async () => {
     if (!options.periodId) {
-      onNotify('لطفاً ابتدا دوره مالی هدف را انتخاب کنید.', 'error');
+      const msg = 'لطفاً ابتدا دوره مالی هدف را انتخاب کنید.';
+      setPreviewError(msg);
+      onNotify(msg, 'error');
       return;
     }
     setPreviewLoading(true);
+    setPreviewError(null);
     setConfirmChecked(false);
     setConfirmText('');
     try {
@@ -117,7 +124,10 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
       setPreview(res.preview);
       setPreviewStale(false);
     } catch (err: any) {
-      onNotify(err?.message || 'خطا در تهیه پیش‌نمایش پاک‌سازی دوره', 'error');
+      const msg = err?.message || 'خطا در تهیه پیش‌نمایش پاک‌سازی دوره';
+      setPreviewError(msg);
+      setPreview(null);
+      onNotify(msg, 'error');
     } finally {
       setPreviewLoading(false);
     }
@@ -246,9 +256,10 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
     }
     if (preview.options.resetDocSequences) {
       rows.push({
-        label: 'بازنشانی شمارنده‌های شماره‌گذاری یکتا در این دوره',
+        label: 'بازنشانی ایمن شمارنده‌های شماره‌گذاری یکتا در این دوره',
         count: c.docSequencesReset || 0,
-        detail: 'فقط شمارنده نوع‌اسناد انتخاب‌شده در دوره هدف به صفر بازگردانده می‌شود',
+        detail:
+          'شماره اسناد غیرسپیدار (ERP) تغییر نمی‌کند؛ شمارنده فقط تا آخرین شماره سند غیرسپیدار باقی‌مانده (و در نبود سند غیرسپیدار تا صفر) بازگردانده می‌شود',
         tone: 'info',
       });
     }
@@ -488,12 +499,19 @@ export const SepidarPeriodPurgeCard: React.FC<Props> = ({
                     بازنشانی شمارنده اسناد این دوره (شماره‌گذاری یکتا)
                   </div>
                   <div className="text-[11px] text-cyan-800/90 dark:text-cyan-300/80">
-                    شمارنده نوع‌اسناد انتخاب‌شده در همین دوره به صفر برمی‌گردد تا در همگام‌سازی مجدد شماره‌گذاری از ابتدا آغاز شود (اگر اسناد دستی در این دوره دارید، این گزینه را غیرفعال نگه دارید).
+                    شماره رکوردهای ثبت‌شده از طریق ERP یا سایر بخش‌ها به‌هیچ‌وجه تغییر نمی‌کند؛ شمارنده هر نوع سند فقط تا آخرین شماره سند غیرسپیدار باقی‌مانده در دوره (و اگر سند غیرسپیداری نباشد تا صفر) بازگردانده می‌شود تا هیچ تداخلی ایجاد نشود.
                   </div>
                 </div>
               </label>
             </div>
           </div>
+
+          {previewError && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 flex items-start gap-2 text-xs font-bold">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+              <span>{previewError}</span>
+            </div>
+          )}
 
           {/* Preview Results */}
           {preview && (

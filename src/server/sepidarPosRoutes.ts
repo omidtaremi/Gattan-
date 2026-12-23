@@ -2081,6 +2081,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
             purgeMasterData: Boolean(body.purgeMasterData),
             purgeAccountingDrafts: Boolean(body.purgeAccountingDrafts),
             purgeStagingAndCheckpoints: Boolean(body.purgeStagingAndCheckpoints),
+            resetDocSequences: Boolean(body.resetDocSequences),
           },
           actor: req.authUser!,
         });
@@ -2118,6 +2119,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
             purgeMasterData: Boolean(body.purgeMasterData),
             purgeAccountingDrafts: Boolean(body.purgeAccountingDrafts),
             purgeStagingAndCheckpoints: Boolean(body.purgeStagingAndCheckpoints),
+            resetDocSequences: Boolean(body.resetDocSequences),
           },
           confirmPurge: body.confirmPurge === true,
           confirmPhrase: typeof body.confirmPhrase === 'string' ? body.confirmPhrase : undefined,

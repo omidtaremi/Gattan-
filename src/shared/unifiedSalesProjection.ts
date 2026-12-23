@@ -92,10 +92,32 @@ export interface ProductSalesAggBucket {
   hasNonSepidar: boolean;
 }
 
+function normalizeProductCodeKey(raw: unknown): string {
+  const s = toEnDigits(String(raw ?? '').trim()).replace(/\s+/g, '').toLowerCase();
+  if (!s) return '';
+  if (/^\d+$/.test(s)) {
+    const stripped = s.replace(/^0+/, '');
+    return stripped || '0';
+  }
+  return s;
+}
+
+function normalizeProductNameKey(raw: unknown): string {
+  return toEnDigits(String(raw ?? '').trim())
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/[\u200c\u200f\u00a0]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export interface SalesProjectionContext {
   periodId: string;
   productById: Map<string, ProjectionProductLite>;
   productByCode: Map<string, ProjectionProductLite>;
+  productByNormCode: Map<string, ProjectionProductLite>;
+  productByNormName: Map<string, ProjectionProductLite>;
   productBySepidarId: Map<string, ProjectionProductLite>;
   catNameById: Map<string, string>;
   productSalesAgg: Map<string, ProductSalesAggBucket>;
@@ -110,15 +132,31 @@ export function createSalesProjectionContext(params: {
 
   const productById = new Map<string, ProjectionProductLite>();
   const productByCode = new Map<string, ProjectionProductLite>();
+  const productByNormCode = new Map<string, ProjectionProductLite>();
+  const productByNormName = new Map<string, ProjectionProductLite>();
   const productBySepidarId = new Map<string, ProjectionProductLite>();
   for (const p of products || []) {
     if (!p?.id) continue;
     productById.set(p.id, p);
-    if (p.code) productByCode.set(String(p.code).trim(), p);
-    if (p.accountId) productByCode.set(String(p.accountId).trim(), p);
+    if (p.code) {
+      const c = String(p.code).trim();
+      productByCode.set(c, p);
+      const nc = normalizeProductCodeKey(c);
+      if (nc && !productByNormCode.has(nc)) productByNormCode.set(nc, p);
+    }
+    if (p.accountId) {
+      const ac = String(p.accountId).trim();
+      productByCode.set(ac, p);
+      const nac = normalizeProductCodeKey(ac);
+      if (nac && !productByNormCode.has(nac)) productByNormCode.set(nac, p);
+    }
     if (p.sepidarSourceId) {
       const sepId = String(p.sepidarSourceId).trim();
       if (sepId) productBySepidarId.set(sepId, p);
+    }
+    if (p.name) {
+      const nn = normalizeProductNameKey(p.name);
+      if (nn && !productByNormName.has(nn)) productByNormName.set(nn, p);
     }
   }
 
@@ -131,6 +169,8 @@ export function createSalesProjectionContext(params: {
     periodId,
     productById,
     productByCode,
+    productByNormCode,
+    productByNormName,
     productBySepidarId,
     catNameById,
     productSalesAgg: new Map<string, ProductSalesAggBucket>(),
@@ -145,7 +185,16 @@ export function projectPosInvoicesBatch(
   invoices: PosInvoiceRecord[],
   ctx: SalesProjectionContext
 ): SalesTransaction[] {
-  const { periodId, productById, productByCode, productBySepidarId, catNameById, productSalesAgg } = ctx;
+  const {
+    periodId,
+    productById,
+    productByCode,
+    productByNormCode,
+    productByNormName,
+    productBySepidarId,
+    catNameById,
+    productSalesAgg,
+  } = ctx;
   const batchTxs: SalesTransaction[] = [];
 
   for (const inv of invoices || []) {
@@ -184,13 +233,18 @@ export function projectPosInvoicesBatch(
 
       const rawProdId = ln.productId ? String(ln.productId).trim() : '';
       const rawProdCode = ln.productCode ? String(ln.productCode).trim() : '';
+      const rawProdName = ln.productName ? String(ln.productName).trim() : '';
       const sepIdFromFallback = rawProdId.startsWith('sep-item-') ? rawProdId.slice('sep-item-'.length) : '';
+      const normCode = normalizeProductCodeKey(rawProdCode);
+      const normName = normalizeProductNameKey(rawProdName);
 
       const resolvedProduct =
         (rawProdId ? productById.get(rawProdId) : undefined) ||
         (sepIdFromFallback ? productBySepidarId.get(sepIdFromFallback) : undefined) ||
         (rawProdCode ? productByCode.get(rawProdCode) : undefined) ||
-        (rawProdCode ? productBySepidarId.get(rawProdCode) : undefined);
+        (rawProdCode ? productBySepidarId.get(rawProdCode) : undefined) ||
+        (normCode ? productByNormCode.get(normCode) : undefined) ||
+        (normName ? productByNormName.get(normName) : undefined);
 
       const qtySold = roundQty4(rawQty * sign);
       const discount = roundRial(rawDiscount * sign);

@@ -935,6 +935,42 @@ export const rebuildUnifiedSalesProjectionsApi = (
     branchId
   );
 
+export const fetchPosProductSalesProjection = (
+  periodId: string,
+  branchId?: string,
+  options?: { persist?: boolean }
+) =>
+  opsFetch<{
+    ok: true;
+    productSales: import('../types').ProductSale[];
+    invoiceCount: number;
+    persisted: boolean;
+  }>(
+    `/api/erp-ops/pos/product-sales-projection${qs({ periodId, persist: options?.persist ? '1' : undefined })}`,
+    undefined,
+    branchId
+  );
+
+export const fetchPosSalesTransactionsProjection = (
+  periodId: string,
+  branchId?: string,
+  filters?: { year?: number; month?: number | 'ALL' }
+) =>
+  opsFetch<{
+    ok: true;
+    salesTransactions: import('../types').SalesTransaction[];
+    invoiceCount: number;
+    truncated: boolean;
+  }>(
+    `/api/erp-ops/pos/sales-transactions-projection${qs({
+      periodId,
+      year: filters?.year,
+      month: filters?.month,
+    })}`,
+    undefined,
+    branchId
+  );
+
 export const fetchPosReports = (
   periodId: string,
   branchId?: string,
