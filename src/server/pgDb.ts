@@ -154,6 +154,7 @@ const branchSchemaReady = new Set<string>();
 let isPgConfigured = false;
 let isPgReady = false;
 let hasEverConnectedToPg = false;
+let previewLocalFallback = false;
 let lastPgError: string | null = null;
 let initPgInFlight: Promise<void> | null = null;
 let lastInitAttemptAt = 0;
@@ -161,6 +162,10 @@ let pgReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pgReconnectAttempts = 0;
 const PG_RECONNECT_THROTTLE_MS = 4_000;
 const MAX_BG_RECONNECT_ATTEMPTS = 24;
+const isAiStudioDevPreview =
+  Boolean(process.env.K_SERVICE) &&
+  process.env.NODE_ENV !== 'production' &&
+  process.env.APP_ENV !== 'production';
 
 function isPlaceholderValue(val?: string): boolean {
   if (!val) return false;
@@ -437,7 +442,7 @@ function schedulePostgresReconnectRetry(): void {
 
 export async function ensurePostgresReady(): Promise<boolean> {
   if (isPostgresModeActive()) return true;
-  if (!hasPostgresEnv()) {
+  if (!hasPostgresEnv() || previewLocalFallback) {
     isPgConfigured = false;
     return false;
   }
@@ -670,6 +675,15 @@ export async function initPostgres(): Promise<void> {
       lastPgError.includes('ECONNREFUSED') ||
       lastPgError.includes('starting up') ||
       lastPgError.includes('timeout');
+    if (isTransientConnErr && isAiStudioDevPreview && !hasEverConnectedToPg) {
+      // Ephemeral AI Studio dev preview container with no local PostgreSQL daemon on 127.0.0.1:5432
+      previewLocalFallback = true;
+      isPgConfigured = false;
+      console.log(
+        '[PostgreSQL] No local PostgreSQL instance detected in AI Studio preview; running in local browser storage mode.'
+      );
+      return;
+    }
     if (isTransientConnErr && attempt < maxStartupAttempts) {
       const retryWait = 1200;
       console.warn(
@@ -678,7 +692,7 @@ export async function initPostgres(): Promise<void> {
       await new Promise((r) => setTimeout(r, retryWait));
       continue;
     }
-    // Never flip isPgConfigured = false when PostgreSQL env vars are explicitly configured;
+    // Real VPS / production server: NEVER flip isPgConfigured = false when PostgreSQL env vars are configured;
     // keep mode='postgres' (connected=false) and auto-reconnect in the background.
     if (isTransientConnErr) {
       console.warn(
@@ -968,7 +982,7 @@ export async function getPostgresStatus(
   branchId?: string,
   options?: { light?: boolean }
 ): Promise<PgDbStatus> {
-  if (!hasPostgresEnv()) {
+  if (!hasPostgresEnv() || previewLocalFallback) {
     isPgConfigured = false;
     return {
       mode: 'local',
@@ -980,6 +994,14 @@ export async function getPostgresStatus(
 
   if (!pool || !isPgReady) {
     await ensurePostgresReady();
+  }
+
+  if (previewLocalFallback) {
+    return {
+      mode: 'local',
+      configured: false,
+      connected: false,
+    };
   }
 
   if (!pool) {
