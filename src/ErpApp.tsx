@@ -234,8 +234,16 @@ function ErpApplication({
   const currentUserRef = useRef<User | null>(null);
   const manualLoginStartedRef = useRef(false);
   const [isBootCheckingAuth, setIsBootCheckingAuth] = useState(true);
+  const [bootRetrySeq, setBootRetrySeq] = useState(0);
   const serverMode: 'postgres' | 'local' =
     serverStatus?.mode === 'postgres' && serverStatus?.connected ? 'postgres' : 'local';
+
+  const retryBootConnection = () => {
+    manualLoginStartedRef.current = false;
+    setPostLoginLoading(null);
+    setIsBootCheckingAuth(true);
+    setBootRetrySeq((seq) => seq + 1);
+  };
 
   useEffect(() => {
     currentUserRef.current = currentUser;
@@ -1820,10 +1828,14 @@ function ErpApplication({
     });
   };
 
-  const handleLoginSuccess = async (user: User, chosenBranchId: string) => {
+  const handleLoginSuccess = async (
+    user: User,
+    chosenBranchId: string,
+    authMode?: 'postgres' | 'local'
+  ) => {
     manualLoginStartedRef.current = true;
     const targetBranch = chosenBranchId || DEFAULT_BRANCH_ID;
-    const isPg = serverStatus?.mode === 'postgres';
+    const isPg = authMode === 'postgres' || serverStatus?.mode === 'postgres';
     const mode: 'postgres' | 'local' = isPg ? 'postgres' : 'local';
     const userFullName = user.fullName || user.name || user.username;
     let resolvedBranchName =
@@ -2102,8 +2114,17 @@ function ErpApplication({
       });
 
       try {
-        const bootBundle = await bootBundlePromise;
+        let bootBundle = await bootBundlePromise;
         if (!isMounted || manualLoginStartedRef.current) return;
+
+        // If server is configured for PostgreSQL (or client previously connected to PostgreSQL)
+        // but DB is still starting up / briefly unreachable, retry once before reporting disconnect.
+        if (bootBundle.status.mode === 'postgres' && !bootBundle.status.connected) {
+          await new Promise((r) => setTimeout(r, 1_200));
+          if (!isMounted || manualLoginStartedRef.current) return;
+          bootBundle = await fetchBootBundle(initialBranch);
+          if (!isMounted || manualLoginStartedRef.current) return;
+        }
 
         const { status, publicUsers: pubUsers, publicBranches: pubBranches, user: activeSessionUser, branches: authBranches } = bootBundle;
         setServerStatus(status);
@@ -2294,8 +2315,64 @@ function ErpApplication({
           }
           setCurrentUser(activeSessionUser);
           setPostLoginLoading(null);
+        } else if (status.mode === 'postgres' && !status.connected) {
+          // PostgreSQL IS configured (not a local-only deployment), but currently unreachable.
+          // NEVER silently drop the user into offline local storage; show explicit recovery & retry.
+          const cachedUser = activeSessionUser || getCachedAuthUser();
+          const errMsg =
+            status.error || 'ارتباط با پایگاه داده PostgreSQL برقرار نشد. لطفاً وضعیت سرور و دیتابیس را بررسی کنید.';
+          if (cachedUser) {
+            const [verifiedMeta, fallbackLocal] = await Promise.all([
+              loadBranchSyncMetaFromIDB(initialBranch).catch(() => null),
+              ensureLocalLoad().catch(() => null),
+            ]);
+            if (!isMounted || manualLoginStartedRef.current) return;
+            const canContinueOffline =
+              Boolean(fallbackLocal) &&
+              Boolean(verifiedMeta?.hydratedFull) &&
+              verifiedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION;
+            const cachedName = cachedUser.fullName || cachedUser.name || cachedUser.username;
+            setPostLoginLoading({
+              active: true,
+              userFullName: cachedName,
+              userRole: cachedUser.role,
+              branchName: initialBranch,
+              serverMode: 'postgres',
+              progress: 25,
+              statusLine: 'ارتباط با پایگاه داده PostgreSQL برقرار نشد.',
+              steps: advanceLoadingSteps(
+                buildInitialLoginLoadingSteps('postgres', cachedName),
+                'connect',
+                errMsg,
+                true
+              ),
+              error: errMsg,
+              canContinueOffline,
+              onRetry: retryBootConnection,
+              onContinueOffline: canContinueOffline
+                ? () => {
+                    if (fallbackLocal) {
+                      latestDbRef.current = fallbackLocal;
+                      lastSyncedDbRef.current = fallbackLocal;
+                      setDb(fallbackLocal);
+                      if (fallbackLocal.periods && fallbackLocal.periods.length > 0) {
+                        selectActivePeriod(resolveValidPeriodIdForBranch(fallbackLocal, initialBranch), initialBranch);
+                      }
+                    }
+                    setBranches(getLocalBranches());
+                    if (!canAccessTab(cachedUser, activeTab as SystemTabId)) {
+                      setActiveTab(getFirstAllowedTab(cachedUser));
+                    }
+                    setCurrentUser(cachedUser);
+                    setPgSyncState('offline');
+                    setPostLoginLoading(null);
+                  }
+                : undefined,
+              onCancel: () => setPostLoginLoading(null),
+            });
+          }
         } else {
-          // Local / Offline mode: load local IndexedDB store
+          // Local / Offline-only mode (server confirmed PostgreSQL is not configured)
           const loadedLocal = await ensureLocalLoad();
           if (!isMounted || manualLoginStartedRef.current) return;
           latestDbRef.current = loadedLocal;
@@ -2331,7 +2408,7 @@ function ErpApplication({
         bgArchiveTimerRef.current = null;
       }
     };
-  }, []);
+  }, [bootRetrySeq]);
 
   // 1b. Real-Time SSE Push + Instant Focus/Online Sync + Auto-Retry Outbox
   useEffect(() => {
@@ -2946,7 +3023,9 @@ function ErpApplication({
 
 
   // Wait for initial server/session probe (never block LoginScreen on heavy IndexedDB load in Postgres mode)
-  const needsDbBeforeRender = !db && (serverMode !== 'postgres' || (Boolean(currentUser) && !postLoginLoading?.active));
+  const isPgDisconnected = serverStatus?.mode === 'postgres' && !serverStatus?.connected;
+  const needsDbBeforeRender =
+    !db && !isPgDisconnected && (serverMode !== 'postgres' || (Boolean(currentUser) && !postLoginLoading?.active));
   if (isBootCheckingAuth || needsDbBeforeRender) {
     return (
       <div className="min-h-screen bg-slate-100 dark:bg-slate-900 flex items-center justify-center font-sans" dir="rtl">
@@ -2971,6 +3050,12 @@ function ErpApplication({
         initialBranchId={activeBranchId}
         onLoginSuccess={handleLoginSuccess}
         loadingState={postLoginLoading}
+        postgresConnectionError={
+          isPgDisconnected
+            ? (serverStatus?.error || 'اتصال به پایگاه داده PostgreSQL برقرار نیست.')
+            : null
+        }
+        onRetryPostgresConnection={retryBootConnection}
       />
     );
   }

@@ -13,6 +13,7 @@ import cors from 'cors';
 import compression from 'compression';
 import {
   initPostgres,
+  hasPostgresEnv,
   ensurePostgresReady,
   closePostgresPools,
   isPostgresModeActive,
@@ -569,9 +570,10 @@ async function startServer() {
       const status = await getPostgresStatus(branchId, { light });
       res.json(status);
     } catch (err: any) {
+      const pgConfigured = hasPostgresEnv();
       res.status(500).json({
-        mode: 'local',
-        configured: false,
+        mode: pgConfigured ? 'postgres' : 'local',
+        configured: pgConfigured,
         connected: false,
         error: err?.message || 'Status error',
       });
@@ -619,11 +621,12 @@ async function startServer() {
         sessionInvalid: Boolean(token && !user),
       });
     } catch (err: any) {
+      const pgConfigured = hasPostgresEnv();
       res.status(500).json({
         ok: false,
         status: {
-          mode: 'local',
-          configured: false,
+          mode: pgConfigured ? 'postgres' : 'local',
+          configured: pgConfigured,
           connected: false,
           error: err?.message || 'Boot error',
         },

@@ -293,10 +293,34 @@ async function fetchWithTransientRetry(
   throw lastError instanceof Error ? lastError : new Error('خطای شبکه در ارتباط با سرور');
 }
 
+const LAST_SERVER_MODE_KEY = 'gatan_last_server_mode';
+
+function markPostgresModeObserved(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(LAST_SERVER_MODE_KEY, 'postgres');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function wasPreviouslyPostgresMode(): boolean {
+  try {
+    if (typeof window !== 'undefined') {
+      return window.localStorage.getItem(LAST_SERVER_MODE_KEY) === 'postgres';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
 export async function fetchPostgresStatus(
   branchId?: string,
   options?: { light?: boolean }
 ): Promise<ServerDbStatus> {
+  const expectPg = wasPreviouslyPostgresMode() || Boolean(getAuthToken());
   try {
     const targetBranch = branchId || getSyncBranchId();
     const qs = options?.light ? '?light=1' : '';
@@ -318,20 +342,29 @@ export async function fetchPostgresStatus(
         return data as ServerDbStatus;
       }
       return {
-        mode: 'local',
-        configured: false,
+        mode: expectPg ? 'postgres' : 'local',
+        configured: expectPg,
         connected: false,
         error: `HTTP ${res.status}`,
       };
     }
     if (data && typeof data === 'object' && 'mode' in data) {
-      return data as ServerDbStatus;
+      const parsed = data as ServerDbStatus;
+      if (parsed.mode === 'postgres' && parsed.connected) {
+        markPostgresModeObserved();
+      }
+      return parsed;
     }
-    return { mode: 'local', configured: false, connected: false, error: 'پاسخ نامعتبر از سرور' };
+    return {
+      mode: expectPg ? 'postgres' : 'local',
+      configured: expectPg,
+      connected: false,
+      error: 'پاسخ نامعتبر از سرور',
+    };
   } catch (err: any) {
     return {
-      mode: 'local',
-      configured: false,
+      mode: expectPg ? 'postgres' : 'local',
+      configured: expectPg,
       connected: false,
       error: err?.name === 'AbortError' ? 'پاسخ‌گویی سرور با تأخیر مواجه شد.' : (err?.message || 'سرور در دسترس نیست.'),
     };
@@ -350,7 +383,7 @@ export interface BootBundleResponse {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 5_000
+  timeoutMs = 8_000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -361,9 +394,42 @@ async function fetchWithTimeout(
   }
 }
 
+async function fetchBootBundleLegacyFallback(targetBranch: string): Promise<BootBundleResponse> {
+  const status = await fetchPostgresStatus(targetBranch, { light: true });
+  if (status.mode !== 'postgres' || !status.connected) {
+    return {
+      status,
+      publicBranches: [],
+      publicUsers: [],
+      user: getAuthToken() ? getCachedAuthUser() : null,
+      branches: [],
+      offlineFallback: status.mode === 'postgres' && !status.connected,
+    };
+  }
+
+  markPostgresModeObserved();
+  const [publicBranches, publicUsers, user] = await Promise.all([
+    fetchPublicBranches().catch(() => []),
+    fetchPublicUsers().catch(() => []),
+    fetchCurrentUser().catch(() => null),
+  ]);
+  const branchesRes = user
+    ? await fetchBranches({ light: true }).catch(() => ({ ok: false, branches: [] as BranchStatusItem[] }))
+    : { ok: false, branches: [] as BranchStatusItem[] };
+
+  return {
+    status,
+    publicBranches,
+    publicUsers,
+    user,
+    branches: branchesRes.ok ? branchesRes.branches : [],
+  };
+}
+
 export async function fetchBootBundle(branchId?: string): Promise<BootBundleResponse> {
   const targetBranch = branchId || getSyncBranchId();
   const requestToken = getAuthToken();
+  const expectPg = wasPreviouslyPostgresMode() || Boolean(requestToken);
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'X-Branch-Id': targetBranch,
@@ -373,15 +439,24 @@ export async function fetchBootBundle(branchId?: string): Promise<BootBundleResp
   }
 
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchWithTransientRetry(
       '/api/boot',
       { method: 'GET', headers, cache: 'no-store' },
-      4_500
+      { timeoutMs: 10_000, maxRetries: 1, retryDelayMs: 650 }
     );
     const data = await res.json().catch(() => null);
-    if (!data || typeof data !== 'object' || !data.status) {
-      throw new Error(`HTTP ${res.status}`);
+
+    // If /api/boot is missing (404 on an older backend process) or returned non-JSON,
+    // transparently fall back to /api/db/status + individual endpoints instead of switching to local mode.
+    if (res.status === 404 || !data || typeof data !== 'object' || !data.status) {
+      return await fetchBootBundleLegacyFallback(targetBranch);
     }
+
+    const status = data.status as ServerDbStatus;
+    if (status.mode === 'postgres' && status.connected) {
+      markPostgresModeObserved();
+    }
+
     if (data.sessionInvalid && requestToken && getAuthToken() === requestToken) {
       clearAuthToken();
     }
@@ -389,17 +464,27 @@ export async function fetchBootBundle(branchId?: string): Promise<BootBundleResp
       setCachedAuthUser(data.user);
     }
     return {
-      status: data.status as ServerDbStatus,
+      status,
       publicBranches: Array.isArray(data.publicBranches) ? data.publicBranches : [],
       publicUsers: Array.isArray(data.publicUsers) ? data.publicUsers : [],
       user: data.user || null,
       branches: Array.isArray(data.branches) ? data.branches : [],
+      offlineFallback: status.mode === 'postgres' && !status.connected,
     };
   } catch (err: any) {
+    // One last fallback to /api/db/status before treating server as unreachable
+    try {
+      const legacy = await fetchBootBundleLegacyFallback(targetBranch);
+      if (legacy.status.connected || legacy.status.mode === 'postgres') {
+        return legacy;
+      }
+    } catch {
+      // fall through
+    }
     return {
       status: {
-        mode: 'local',
-        configured: false,
+        mode: expectPg ? 'postgres' : 'local',
+        configured: expectPg,
         connected: false,
         error: err?.name === 'AbortError' ? 'پاسخ‌گویی سرور با تأخیر مواجه شد.' : (err?.message || 'سرور در دسترس نیست.'),
       },

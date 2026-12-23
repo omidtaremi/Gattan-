@@ -78,8 +78,10 @@ interface LoginScreenProps {
   publicUsers?: PublicUserSummary[];
   branches?: LoginBranchOption[];
   initialBranchId?: string;
-  onLoginSuccess: (user: User, branchId: string) => void;
+  onLoginSuccess: (user: User, branchId: string, authMode?: 'postgres' | 'local') => void;
   loadingState?: LoginDatabaseLoadingState | null;
+  postgresConnectionError?: string | null;
+  onRetryPostgresConnection?: () => void;
 }
 
 export default function LoginScreen({
@@ -90,6 +92,8 @@ export default function LoginScreen({
   initialBranchId,
   onLoginSuccess,
   loadingState,
+  postgresConnectionError,
+  onRetryPostgresConnection,
 }: LoginScreenProps) {
   const { isDark, toggleTheme } = useTheme();
   const selectableUsers =
@@ -168,7 +172,7 @@ export default function LoginScreen({
       allowedForActualUser.some((b) => b.id === selectedBranchId)
       ? selectedBranchId
       : allowedForActualUser[0].id;
-    onLoginSuccess(loggedInUser, targetBranch);
+    onLoginSuccess(loggedInUser, targetBranch, serverMode);
     return true;
   };
 
@@ -176,6 +180,11 @@ export default function LoginScreen({
     e.preventDefault();
     setLoginError('');
     setMfaHint('');
+
+    if (postgresConnectionError && serverMode !== 'postgres') {
+      setLoginError('اتصال به پایگاه داده PostgreSQL برقرار نیست. لطفاً ابتدا روی «تلاش مجدد اتصال» کلیک کنید.');
+      return;
+    }
 
     if (allowedBranchesForSelectedUser.length === 0) {
       setLoginError('برای این کاربر هیچ شعبه فعالی مجاز نشده است. لطفاً با مدیر ارشد تماس بگیرید.');
@@ -364,10 +373,20 @@ export default function LoginScreen({
         <div className="mx-auto mb-4 h-16 w-16 rounded-2xl bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shadow-sm">
           <GattanBrandMark size={44} variant={isDark ? 'dark' : 'light'} />
         </div>
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 mb-4 font-mono select-none">
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-bold border mb-4 font-mono select-none ${
+            postgresConnectionError && serverMode !== 'postgres'
+              ? 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/25'
+              : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
+          }`}
+        >
           {serverMode === 'postgres' ? (
             <>
               <Server className="h-3 w-3" /> ● POSTGRESQL_SHARED_SERVER
+            </>
+          ) : postgresConnectionError ? (
+            <>
+              <AlertTriangle className="h-3 w-3" /> ● POSTGRESQL_DISCONNECTED
             </>
           ) : (
             '● SYSTEM_LOCAL_OFFLINE_ACTIVE'
@@ -595,6 +614,27 @@ export default function LoginScreen({
             </div>
           ) : step === 'credentials' ? (
             <form onSubmit={handleCredentialsSubmit} className="space-y-5">
+              {postgresConnectionError && serverMode !== 'postgres' && (
+                <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-right space-y-2.5">
+                  <div className="flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-rose-500" />
+                    <div>
+                      <p className="font-bold">اتصال به پایگاه داده PostgreSQL برقرار نشد</p>
+                      <p className="mt-1 opacity-90">{postgresConnectionError}</p>
+                    </div>
+                  </div>
+                  {onRetryPostgresConnection && (
+                    <button
+                      type="button"
+                      onClick={onRetryPostgresConnection}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      تلاش مجدد برای اتصال به PostgreSQL
+                    </button>
+                  )}
+                </div>
+              )}
               <div>
                 <label htmlFor="username-select" className="block text-xs font-semibold text-zinc-400 mb-2">کاربر سیستم</label>
                 <div className="mt-1 relative">

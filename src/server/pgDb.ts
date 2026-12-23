@@ -168,7 +168,7 @@ function isPlaceholderValue(val?: string): boolean {
   return trimmed === '' || trimmed.includes('CHANGE_ME_');
 }
 
-function hasPostgresEnv(): boolean {
+export function hasPostgresEnv(): boolean {
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   if (dbUrl && !isPlaceholderValue(dbUrl)) {
     return true;
@@ -437,8 +437,8 @@ function schedulePostgresReconnectRetry(): void {
 
 export async function ensurePostgresReady(): Promise<boolean> {
   if (isPostgresModeActive()) return true;
-  if (!hasPostgresEnv()) return false;
-  if (!isProductionPgEnv && !hasEverConnectedToPg && !isPgConfigured) {
+  if (!hasPostgresEnv()) {
+    isPgConfigured = false;
     return false;
   }
   isPgConfigured = true;
@@ -447,7 +447,7 @@ export async function ensurePostgresReady(): Promise<boolean> {
     return isPostgresModeActive();
   }
   const now = Date.now();
-  if (now - lastInitAttemptAt < PG_RECONNECT_THROTTLE_MS) {
+  if (lastInitAttemptAt > 0 && now - lastInitAttemptAt < PG_RECONNECT_THROTTLE_MS) {
     return isPostgresModeActive();
   }
   await initPostgres();
@@ -487,12 +487,18 @@ export async function initPostgres(): Promise<void> {
     }
 
     if (isProductionPgEnv) {
-      // Fail-fast in production if AUTH_SECRET is missing/placeholder
-      resolveSessionAuthSecret();
+      try {
+        // Fail-fast in production if AUTH_SECRET is missing/placeholder, but record error cleanly for status diagnostics
+        resolveSessionAuthSecret();
+      } catch (authErr: any) {
+        isPgReady = false;
+        lastPgError = authErr?.message || String(authErr);
+        console.error('[PostgreSQL] Configuration error:', lastPgError);
+        return;
+      }
     }
 
-    const shouldRetryStartup = isProductionPgEnv || hasEverConnectedToPg;
-    const maxStartupAttempts = shouldRetryStartup && pgReconnectAttempts === 0 ? 3 : 1;
+    const maxStartupAttempts = pgReconnectAttempts === 0 ? 3 : 1;
     for (let attempt = 1; attempt <= maxStartupAttempts; attempt++) {
       try {
         if (pool) {
@@ -660,35 +666,28 @@ export async function initPostgres(): Promise<void> {
       code === 'ECONNREFUSED' ||
       code === '57P03' || // the database system is starting up
       code === 'ETIMEDOUT' ||
+      code === 'ENOTFOUND' ||
       lastPgError.includes('ECONNREFUSED') ||
-      lastPgError.includes('starting up');
-    const shouldKeepRetryingPg = isProductionPgEnv || hasEverConnectedToPg;
+      lastPgError.includes('starting up') ||
+      lastPgError.includes('timeout');
     if (isTransientConnErr && attempt < maxStartupAttempts) {
-      const retryWait = shouldKeepRetryingPg ? 1500 : 400;
+      const retryWait = 1200;
       console.warn(
         `[PostgreSQL] Startup connection attempt ${attempt}/${maxStartupAttempts} failed (${lastPgError}); retrying in ${retryWait}ms...`
       );
       await new Promise((r) => setTimeout(r, retryWait));
       continue;
     }
-    if (isTransientConnErr && !shouldKeepRetryingPg) {
-      // Non-production dev/preview environment without a local PostgreSQL daemon: fall back cleanly to local storage mode
-      isPgConfigured = false;
-      console.log(
-        '[PostgreSQL] No local PostgreSQL instance detected in preview environment; running in local browser storage mode.'
-      );
-    } else if (isTransientConnErr) {
-      // Production VPS or previously connected server: keep isPgConfigured = true and retry automatically
+    // Never flip isPgConfigured = false when PostgreSQL env vars are explicitly configured;
+    // keep mode='postgres' (connected=false) and auto-reconnect in the background.
+    if (isTransientConnErr) {
       console.warn(
         `[PostgreSQL] Server temporarily unreachable (${lastPgError}). Scheduling automatic reconnect...`
       );
-      schedulePostgresReconnectRetry();
     } else {
       console.error('[PostgreSQL] Initialization failed:', lastPgError);
-      if (shouldKeepRetryingPg) {
-        schedulePostgresReconnectRetry();
-      }
     }
+    schedulePostgresReconnectRetry();
     return;
   }
     }
@@ -969,13 +968,15 @@ export async function getPostgresStatus(
   branchId?: string,
   options?: { light?: boolean }
 ): Promise<PgDbStatus> {
-  if (!isPgConfigured) {
+  if (!hasPostgresEnv()) {
+    isPgConfigured = false;
     return {
       mode: 'local',
       configured: false,
       connected: false,
     };
   }
+  isPgConfigured = true;
 
   if (!pool || !isPgReady) {
     await ensurePostgresReady();
@@ -986,7 +987,7 @@ export async function getPostgresStatus(
       mode: 'postgres',
       configured: true,
       connected: false,
-      error: lastPgError || 'PostgreSQL pool is not initialized',
+      error: lastPgError || 'اتصال به پایگاه داده PostgreSQL هنوز برقرار نشده است.',
     };
   }
 
