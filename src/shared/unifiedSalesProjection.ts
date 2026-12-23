@@ -1,6 +1,6 @@
-import type { Product, ProductCategory, ProductSale, SalesTransaction } from '../types';
-import type { PosInvoiceRecord, PosInvoiceSourceSystem } from './erpOperations';
-import { jalaliToGregorianYmd } from './cashbackWallet';
+import type { Product, ProductCategory, ProductSale, SalesTransaction } from '../types.ts';
+import type { PosInvoiceRecord, PosInvoiceSourceSystem } from './erpOperations.ts';
+import { jalaliToGregorianYmd } from './cashbackWallet.ts';
 
 const PERSIAN_WEEKDAYS = [
   'یکشنبه',
@@ -75,37 +75,51 @@ function roundRial(val: number): number {
   return Math.round(Number(val) || 0);
 }
 
-/**
- * Pure, deterministic projection engine:
- * Takes ALL `pos_invoices` (ERP POS + Sepidar + Online Store) for a period and builds:
- *   1. `salesTransactions` (line-level facts for Sales Analysis, CRM, SMS, Reconciliation, Online History)
- *   2. `productSales` (monthly per-product aggregates for COGS, Profit/Loss, Performance Comparison)
- *
- * Rules:
- * - `suspended` and `voided` invoices are excluded.
- * - Full-return parent invoices (`status === 'returned'` with no `originalInvoiceId` and not `isReturnDoc`)
- *   have zero net sales impact and are excluded.
- * - Partial-return child invoices (`originalInvoiceId` set) and Sepidar return invoices (`isReturnDoc === true`)
- *   are projected with negative quantities/amounts (`isReturn: true`) so net totals are exact.
- */
-export function buildSalesProjectionsFromPosInvoices(params: {
-  invoices: PosInvoiceRecord[];
-  products: Array<Pick<Product, 'id' | 'code' | 'accountId' | 'name' | 'categoryId'>>;
-  categories: Array<Pick<ProductCategory, 'id' | 'name'>>;
-  periodId: string;
-}): {
-  salesTransactions: SalesTransaction[];
-  productSales: ProductSale[];
-} {
-  const { invoices, products, categories, periodId } = params;
+export type ProjectionProductLite = Pick<Product, 'id' | 'code' | 'accountId' | 'name' | 'categoryId'> & {
+  sepidarSourceId?: string;
+};
 
-  const productById = new Map<string, Pick<Product, 'id' | 'code' | 'accountId' | 'name' | 'categoryId'>>();
-  const productByCode = new Map<string, Pick<Product, 'id' | 'code' | 'accountId' | 'name' | 'categoryId'>>();
+export type ProjectionCategoryLite = Pick<ProductCategory, 'id' | 'name'>;
+
+export interface ProductSalesAggBucket {
+  productId: string;
+  year: number;
+  month: number;
+  qtySold: number;
+  discount: number;
+  netSalesAmount: number;
+  hasSepidar: boolean;
+  hasNonSepidar: boolean;
+}
+
+export interface SalesProjectionContext {
+  periodId: string;
+  productById: Map<string, ProjectionProductLite>;
+  productByCode: Map<string, ProjectionProductLite>;
+  productBySepidarId: Map<string, ProjectionProductLite>;
+  catNameById: Map<string, string>;
+  productSalesAgg: Map<string, ProductSalesAggBucket>;
+}
+
+export function createSalesProjectionContext(params: {
+  products: ProjectionProductLite[];
+  categories: ProjectionCategoryLite[];
+  periodId: string;
+}): SalesProjectionContext {
+  const { products, categories, periodId } = params;
+
+  const productById = new Map<string, ProjectionProductLite>();
+  const productByCode = new Map<string, ProjectionProductLite>();
+  const productBySepidarId = new Map<string, ProjectionProductLite>();
   for (const p of products || []) {
     if (!p?.id) continue;
     productById.set(p.id, p);
     if (p.code) productByCode.set(String(p.code).trim(), p);
     if (p.accountId) productByCode.set(String(p.accountId).trim(), p);
+    if (p.sepidarSourceId) {
+      const sepId = String(p.sepidarSourceId).trim();
+      if (sepId) productBySepidarId.set(sepId, p);
+    }
   }
 
   const catNameById = new Map<string, string>();
@@ -113,7 +127,26 @@ export function buildSalesProjectionsFromPosInvoices(params: {
     if (c?.id) catNameById.set(c.id, c.name);
   }
 
-  const salesTransactions: SalesTransaction[] = [];
+  return {
+    periodId,
+    productById,
+    productByCode,
+    productBySepidarId,
+    catNameById,
+    productSalesAgg: new Map<string, ProductSalesAggBucket>(),
+  };
+}
+
+/**
+ * Projects a single batch of `pos_invoices` into `SalesTransaction[]` and folds them
+ * into `ctx.productSalesAgg` so large periods can be streamed in constant memory.
+ */
+export function projectPosInvoicesBatch(
+  invoices: PosInvoiceRecord[],
+  ctx: SalesProjectionContext
+): SalesTransaction[] {
+  const { periodId, productById, productByCode, productBySepidarId, catNameById, productSalesAgg } = ctx;
+  const batchTxs: SalesTransaction[] = [];
 
   for (const inv of invoices || []) {
     if (!inv || inv.periodId !== periodId) continue;
@@ -149,9 +182,15 @@ export function buildSalesProjectionsFromPosInvoices(params: {
 
       if (rawQty === 0 && rawNet === 0 && rawGross === 0) return;
 
+      const rawProdId = ln.productId ? String(ln.productId).trim() : '';
+      const rawProdCode = ln.productCode ? String(ln.productCode).trim() : '';
+      const sepIdFromFallback = rawProdId.startsWith('sep-item-') ? rawProdId.slice('sep-item-'.length) : '';
+
       const resolvedProduct =
-        (ln.productId ? productById.get(ln.productId) : undefined) ||
-        (ln.productCode ? productByCode.get(String(ln.productCode).trim()) : undefined);
+        (rawProdId ? productById.get(rawProdId) : undefined) ||
+        (sepIdFromFallback ? productBySepidarId.get(sepIdFromFallback) : undefined) ||
+        (rawProdCode ? productByCode.get(rawProdCode) : undefined) ||
+        (rawProdCode ? productBySepidarId.get(rawProdCode) : undefined);
 
       const qtySold = roundQty4(rawQty * sign);
       const discount = roundRial(rawDiscount * sign);
@@ -159,6 +198,7 @@ export function buildSalesProjectionsFromPosInvoices(params: {
       const unitPrice = roundRial(ln.unitPrice || (rawQty > 0 ? rawGross / rawQty : 0));
       const categoryId = resolvedProduct?.categoryId;
       const categoryName = categoryId ? catNameById.get(categoryId) : undefined;
+      const resolvedProductId = resolvedProduct?.id || rawProdId || undefined;
 
       const tx: SalesTransaction = {
         id: `uni-stx-${inv.id}-${ln.lineId || idx + 1}`,
@@ -167,7 +207,7 @@ export function buildSalesProjectionsFromPosInvoices(params: {
         invoiceNumber: inv.externalSourceCode || inv.invoiceNo,
         customerName: inv.customerName || 'مشتری عمومی',
         customerCode: inv.customerCode || undefined,
-        productCode: resolvedProduct?.accountId || resolvedProduct?.code || ln.productCode || 'ITEM',
+        productCode: resolvedProduct?.accountId || resolvedProduct?.code || rawProdCode || 'ITEM',
         dateStr,
         productName: resolvedProduct?.name || ln.productName || 'کالا',
         categoryName,
@@ -179,7 +219,7 @@ export function buildSalesProjectionsFromPosInvoices(params: {
         hour,
         dayOfMonth: day,
         weekday,
-        productId: resolvedProduct?.id || ln.productId || undefined,
+        productId: resolvedProductId,
         categoryId,
         month,
         year,
@@ -190,48 +230,37 @@ export function buildSalesProjectionsFromPosInvoices(params: {
         sepidarSourceCode: sourceSystem === 'sepidar' ? (inv.externalSourceCode || inv.invoiceNo) : undefined,
       };
 
-      salesTransactions.push(tx);
+      batchTxs.push(tx);
+
+      if (tx.productId && tx.month && tx.year) {
+        const key = `${tx.year}-${String(tx.month).padStart(2, '0')}::${tx.productId}`;
+        const cur = productSalesAgg.get(key) || {
+          productId: tx.productId,
+          year: tx.year,
+          month: tx.month,
+          qtySold: 0,
+          discount: 0,
+          netSalesAmount: 0,
+          hasSepidar: false,
+          hasNonSepidar: false,
+        };
+        cur.qtySold += Number(tx.qtySold || 0);
+        cur.discount += Number(tx.discount || 0);
+        cur.netSalesAmount += Number(tx.salesAmount || 0);
+        if (tx.sourceSystem === 'sepidar') cur.hasSepidar = true;
+        else cur.hasNonSepidar = true;
+        productSalesAgg.set(key, cur);
+      }
     });
   }
 
-  // Deterministic monthly per-product aggregate (`productSales`) for COGS & Profit/Loss
-  const agg = new Map<
-    string,
-    {
-      productId: string;
-      year: number;
-      month: number;
-      qtySold: number;
-      discount: number;
-      netSalesAmount: number;
-      hasSepidar: boolean;
-      hasNonSepidar: boolean;
-    }
-  >();
+  return batchTxs;
+}
 
-  for (const tx of salesTransactions) {
-    if (!tx.productId || !tx.month || !tx.year) continue;
-    const key = `${tx.year}-${String(tx.month).padStart(2, '0')}::${tx.productId}`;
-    const cur = agg.get(key) || {
-      productId: tx.productId,
-      year: tx.year,
-      month: tx.month,
-      qtySold: 0,
-      discount: 0,
-      netSalesAmount: 0,
-      hasSepidar: false,
-      hasNonSepidar: false,
-    };
-    cur.qtySold += Number(tx.qtySold || 0);
-    cur.discount += Number(tx.discount || 0);
-    cur.netSalesAmount += Number(tx.salesAmount || 0);
-    if (tx.sourceSystem === 'sepidar') cur.hasSepidar = true;
-    else cur.hasNonSepidar = true;
-    agg.set(key, cur);
-  }
-
+export function finalizeProductSalesFromContext(ctx: SalesProjectionContext): ProductSale[] {
+  const { periodId, productSalesAgg } = ctx;
   const productSales: ProductSale[] = [];
-  for (const [key, v] of agg.entries()) {
+  for (const [key, v] of productSalesAgg.entries()) {
     const qty = roundQty4(v.qtySold);
     const discount = roundRial(v.discount);
     const net = roundRial(v.netSalesAmount);
@@ -254,6 +283,37 @@ export function buildSalesProjectionsFromPosInvoices(params: {
       sepidarSourceId: isPureSepidar ? key : undefined,
     });
   }
+  return productSales;
+}
 
+/**
+ * Pure, deterministic projection engine:
+ * Takes ALL `pos_invoices` (ERP POS + Sepidar + Online Store) for a period and builds:
+ *   1. `salesTransactions` (line-level facts for Sales Analysis, CRM, SMS, Reconciliation, Online History)
+ *   2. `productSales` (monthly per-product aggregates for COGS, Profit/Loss, Performance Comparison)
+ *
+ * Rules:
+ * - `suspended` and `voided` invoices are excluded.
+ * - Full-return parent invoices (`status === 'returned'` with no `originalInvoiceId` and not `isReturnDoc`)
+ *   have zero net sales impact and are excluded.
+ * - Partial-return child invoices (`originalInvoiceId` set) and Sepidar return invoices (`isReturnDoc === true`)
+ *   are projected with negative quantities/amounts (`isReturn: true`) so net totals are exact.
+ */
+export function buildSalesProjectionsFromPosInvoices(params: {
+  invoices: PosInvoiceRecord[];
+  products: ProjectionProductLite[];
+  categories: ProjectionCategoryLite[];
+  periodId: string;
+}): {
+  salesTransactions: SalesTransaction[];
+  productSales: ProductSale[];
+} {
+  const ctx = createSalesProjectionContext({
+    products: params.products,
+    categories: params.categories,
+    periodId: params.periodId,
+  });
+  const salesTransactions = projectPosInvoicesBatch(params.invoices || [], ctx);
+  const productSales = finalizeProductSalesFromContext(ctx);
   return { salesTransactions, productSales };
 }

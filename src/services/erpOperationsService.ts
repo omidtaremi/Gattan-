@@ -927,6 +927,7 @@ export const rebuildUnifiedSalesProjectionsApi = (
     salesTransactionsCount: number;
     productSalesCount: number;
     invoiceCount: number;
+    linkedReceiptsCount?: number;
     syncedOnlineCount?: number;
   }>(
     `/api/erp-ops/pos/invoices/rebuild-projections`,

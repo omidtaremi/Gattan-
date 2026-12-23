@@ -1,5 +1,5 @@
-import type { Product, ProductSalePriceChangeSource, ProductSalePriceHistoryEntry } from '../types';
-import { formatIranJalaliDateTime } from './cashbackWallet';
+import type { Product, ProductSalePriceChangeSource, ProductSalePriceHistoryEntry } from '../types.ts';
+import { formatIranJalaliDateTime } from './cashbackWallet.ts';
 
 export const PRODUCT_SALE_PRICE_SOURCE_LABELS: Record<ProductSalePriceChangeSource, string> = {
   manual: 'ویرایش دستی محصول',

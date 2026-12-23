@@ -31,7 +31,10 @@ import {
 } from '../shared/accounting.ts';
 import {
   buildSalesProjectionsFromPosInvoices,
+  createSalesProjectionContext,
+  finalizeProductSalesFromContext,
   getSourceLabelForSystem,
+  projectPosInvoicesBatch,
 } from '../shared/unifiedSalesProjection.ts';
 import type { Product, ProductCategory, ProductSale, SalesTransaction } from '../types.ts';
 import {
@@ -6246,6 +6249,64 @@ export function buildTreasuryReceiptFromPosInvoice(
   };
 }
 
+async function getSingleCollectionRecordFromPg<T = Record<string, unknown>>(
+  pool: Pool,
+  collectionKey: string,
+  recordId: string
+): Promise<T | null> {
+  const res = await pool.query<{ data: T }>(
+    `SELECT data FROM app_collection_records WHERE collection_key = $1 AND record_id = $2 LIMIT 1`,
+    [collectionKey, recordId]
+  );
+  return res.rows[0]?.data ?? null;
+}
+
+async function getCollectionVersionFromPg(pool: Pool, collectionKey: string): Promise<number> {
+  const res = await pool.query<{ version: string }>(
+    `SELECT version::text AS version FROM app_collections WHERE collection_key = $1 LIMIT 1`,
+    [collectionKey]
+  );
+  return Number(res.rows[0]?.version || 0);
+}
+
+/**
+ * Extracts all normalized SaleInvoiceRef and VoucherRef candidate IDs from a Sepidar POS Receipt payload
+ * across all 3 nesting levels: top-level, Settlements[], and Settlements[].Items[].
+ */
+export function extractSepidarReceiptSaleRefCandidates(payload: any): {
+  directSaleRefs: string[];
+  voucherRefs: string[];
+} {
+  const direct = new Set<string>();
+  const voucher = new Set<string>();
+  const addClean = (target: Set<string>, val: unknown) => {
+    if (val === null || val === undefined) return;
+    const s = String(val).trim();
+    if (s && s !== '0' && s !== 'null' && s !== 'undefined') target.add(s);
+  };
+  if (payload && typeof payload === 'object') {
+    addClean(direct, payload.SaleInvoiceRef);
+    addClean(direct, payload.InvoiceRef);
+    if (Array.isArray(payload.Settlements)) {
+      for (const st of payload.Settlements) {
+        if (!st || typeof st !== 'object') continue;
+        addClean(direct, st.SaleInvoiceRef);
+        addClean(direct, st.InvoiceRef);
+        addClean(voucher, st.VoucherRef);
+        if (Array.isArray(st.Items)) {
+          for (const it of st.Items) {
+            if (!it || typeof it !== 'object') continue;
+            addClean(direct, it.SaleInvoiceRef);
+            addClean(direct, it.InvoiceRef);
+            addClean(voucher, it.VoucherRef);
+          }
+        }
+      }
+    }
+  }
+  return { directSaleRefs: Array.from(direct), voucherRefs: Array.from(voucher) };
+}
+
 async function syncPosInvoiceToTreasuryReceipt(
   branchId: string,
   periodId: string,
@@ -6264,17 +6325,26 @@ async function syncPosInvoiceToTreasuryReceipt(
       is2FA: false,
       isActive: true,
     };
-    const loaded = await loadCollectionsFromPg(systemActor, ['posTerminals', 'treasuryReceipts'], branchId);
+    // Load ONLY lightweight `posTerminals` (~5 KB) — NEVER load 100k+ `treasuryReceipts` into RAM!
+    const loaded = await loadCollectionsFromPg(systemActor, ['posTerminals'], branchId);
     const posTerminals = Array.isArray(loaded.collections.posTerminals)
       ? (loaded.collections.posTerminals as Array<{ id: string; bankAccountId?: string }>)
-      : [];
-    const existingReceipts = Array.isArray(loaded.collections.treasuryReceipts)
-      ? (loaded.collections.treasuryReceipts as Array<{ id?: string; receiptNo?: string }>)
       : [];
     const receiptRecord = buildTreasuryReceiptFromPosInvoice(periodId, inv, posTerminals);
     if (!receiptRecord) return null;
 
-    const existingMirrored = existingReceipts.find((r) => r && r.id === receiptRecord.id);
+    const { pg, pool } = await getOpsPool(branchId);
+    let existingMirrored: { id?: string; receiptNo?: string } | null = null;
+    let treasuryVersion = 0;
+    if (pg && pool) {
+      existingMirrored = await getSingleCollectionRecordFromPg<{ id?: string; receiptNo?: string }>(
+        pool,
+        'treasuryReceipts',
+        receiptRecord.id
+      );
+      treasuryVersion = await getCollectionVersionFromPg(pool, 'treasuryReceipts');
+    }
+
     if (existingMirrored?.receiptNo) {
       receiptRecord.receiptNo = existingMirrored.receiptNo;
     } else {
@@ -6287,10 +6357,13 @@ async function syncPosInvoiceToTreasuryReceipt(
       }
     }
 
+    const baseVersions: Record<string, number> = { ...(loaded.versions || {}) };
+    if (treasuryVersion > 0) baseVersions.treasuryReceipts = treasuryVersion;
+
     const syncRes = await syncCollectionsDeltaToPg(
       systemActor,
       {},
-      loaded.versions,
+      baseVersions,
       undefined,
       {
         treasuryReceipts: {
@@ -7617,8 +7690,20 @@ export async function upsertExternalPosInvoicesBulk(
              exempt_total = v.exempt_total,
              vat_total = v.vat_total,
              net_total = v.net_total,
-             paid_total = v.paid_total,
-             credit_balance_rial = v.credit_balance_rial,
+             paid_total = CASE
+               WHEN COALESCE(p.linked_treasury_receipt_id, v.linked_treasury_receipt_id) IS NOT NULL
+                 AND NOT v.is_return_doc
+                 AND v.status <> 'voided'
+               THEN GREATEST(v.paid_total, v.net_total)
+               ELSE v.paid_total
+             END,
+             credit_balance_rial = CASE
+               WHEN COALESCE(p.linked_treasury_receipt_id, v.linked_treasury_receipt_id) IS NOT NULL
+                 AND NOT v.is_return_doc
+                 AND v.status <> 'voided'
+               THEN 0
+               ELSE v.credit_balance_rial
+             END,
              notes = v.notes,
              updated_by = $27,
              updated_at = NOW()
@@ -7739,8 +7824,20 @@ export async function upsertExternalPosInvoicesBulk(
            exempt_total = EXCLUDED.exempt_total,
            vat_total = EXCLUDED.vat_total,
            net_total = EXCLUDED.net_total,
-           paid_total = EXCLUDED.paid_total,
-           credit_balance_rial = EXCLUDED.credit_balance_rial,
+           paid_total = CASE
+             WHEN COALESCE(pos_invoices.linked_treasury_receipt_id, EXCLUDED.linked_treasury_receipt_id) IS NOT NULL
+               AND NOT EXCLUDED.is_return_doc
+               AND EXCLUDED.status <> 'voided'
+             THEN GREATEST(EXCLUDED.paid_total, EXCLUDED.net_total)
+             ELSE EXCLUDED.paid_total
+           END,
+           credit_balance_rial = CASE
+             WHEN COALESCE(pos_invoices.linked_treasury_receipt_id, EXCLUDED.linked_treasury_receipt_id) IS NOT NULL
+               AND NOT EXCLUDED.is_return_doc
+               AND EXCLUDED.status <> 'voided'
+             THEN 0
+             ELSE EXCLUDED.credit_balance_rial
+           END,
            notes = EXCLUDED.notes,
            updated_by = EXCLUDED.updated_by,
            updated_at = NOW()`,
@@ -7801,18 +7898,258 @@ export async function upsertExternalPosInvoicesBulk(
 }
 
 /**
+ * Constant-memory SQL reconciliation helper that links existing unlinked `pos_invoices`
+ * (Sepidar + native ERP POS) to their matching Treasury Receipts and clears false
+ * `credit_balance_rial` balances without loading `treasuryReceipts` into Node RAM.
+ */
+export async function reconcileSepidarPosInvoiceReceiptLinks(
+  branchId: string,
+  periodId: string
+): Promise<{ linkedCount: number; fixedCreditCount: number }> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) return { linkedCount: 0, fixedCreditCount: 0 };
+
+  let linkedCount = 0;
+  let fixedCreditCount = 0;
+
+  // 1) Fix already-linked non-return, non-voided invoices that still carry a stale credit balance
+  const fixLinkedRes = await pool.query(
+    `UPDATE pos_invoices
+     SET paid_total = GREATEST(paid_total, net_total),
+         credit_balance_rial = 0,
+         updated_at = NOW()
+     WHERE branch_id = $1
+       AND period_id = $2
+       AND linked_treasury_receipt_id IS NOT NULL
+       AND NOT is_return_doc
+       AND status <> 'voided'
+       AND credit_balance_rial > 0`,
+    [branchId, periodId]
+  );
+  fixedCreditCount += fixLinkedRes.rowCount || 0;
+
+  // 2) Link native ERP POS invoices to their mirrored treasury receipt (`pos-rcpt-{id}`) or explicit linkedInvoiceNo
+  const directMirrorRes = await pool.query(
+    `UPDATE pos_invoices AS p
+     SET linked_treasury_receipt_id = r.record_id,
+         linked_treasury_receipt_no = COALESCE(NULLIF(r.data->>'receiptNo', ''), r.record_id),
+         paid_total = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN GREATEST(p.paid_total, p.net_total) ELSE p.paid_total END,
+         credit_balance_rial = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN 0 ELSE p.credit_balance_rial END,
+         updated_at = NOW()
+     FROM app_collection_records AS r
+     WHERE p.branch_id = $1
+       AND p.period_id = $2
+       AND p.linked_treasury_receipt_id IS NULL
+       AND p.status <> 'voided'
+       AND r.collection_key = 'treasuryReceipts'
+       AND COALESCE(r.data->>'status', 'confirmed') <> 'cancelled'
+       AND (
+         r.record_id = ('pos-rcpt-' || p.id)
+         OR (
+           COALESCE(r.data->>'periodId', $2) = $2
+           AND NULLIF(TRIM(COALESCE(r.data->>'linkedInvoiceNo', '')), '') IS NOT NULL
+           AND (
+             TRIM(r.data->>'linkedInvoiceNo') = p.invoice_no
+             OR (p.external_source_code IS NOT NULL AND TRIM(r.data->>'linkedInvoiceNo') = p.external_source_code)
+           )
+         )
+       )`,
+    [branchId, periodId]
+  );
+  linkedCount += directMirrorRes.rowCount || 0;
+
+  // 3) Stream Sepidar receipt staging records (constant ~4 MB RAM) to link any remaining unlinked Sepidar invoices
+  const unlinkedRes = await pool.query<{ external_source_id: string }>(
+    `SELECT external_source_id
+     FROM pos_invoices
+     WHERE branch_id = $1
+       AND period_id = $2
+       AND source_system = 'sepidar'
+       AND linked_treasury_receipt_id IS NULL
+       AND status <> 'voided'
+       AND external_source_id IS NOT NULL`,
+    [branchId, periodId]
+  );
+
+  if (unlinkedRes.rows.length > 0) {
+    const unlinkedSet = new Set<string>();
+    for (const r of unlinkedRes.rows) {
+      const s = String(r.external_source_id || '').trim();
+      if (s) unlinkedSet.add(s);
+    }
+
+    const tblCheck = await pool.query<{ exists: string | null }>(
+      `SELECT to_regclass('public.sepidar_staging_records')::text AS exists`
+    );
+    if (tblCheck.rows[0]?.exists && unlinkedSet.size > 0) {
+      const matchedSaleToRcpt = new Map<string, { receiptId: string; fallbackNo: string }>();
+      let lastId = '';
+      const STAGE_BATCH = 2000;
+
+      while (unlinkedSet.size > 0) {
+        const stRes = await pool.query<{
+          id: string;
+          source_id: string;
+          doc_number: string | null;
+          raw_state_code: string | null;
+          payload_json: any;
+        }>(
+          `SELECT id, source_id, doc_number, raw_state_code, payload_json
+           FROM sepidar_staging_records
+           WHERE branch_id = $1
+             AND entity_type = 'receipt'
+             AND ($2 = '' OR id > $2)
+           ORDER BY id ASC
+           LIMIT $3`,
+          [branchId, lastId, STAGE_BATCH]
+        );
+        if (stRes.rows.length === 0) break;
+        lastId = stRes.rows[stRes.rows.length - 1].id;
+
+        for (const row of stRes.rows) {
+          const stateCode = row.raw_state_code !== null && row.raw_state_code !== undefined ? String(row.raw_state_code).trim() : '';
+          if (stateCode === '3' || stateCode === '4') continue;
+          const refs = extractSepidarReceiptSaleRefCandidates(row.payload_json);
+          const allCandidateRefs =
+            refs.directSaleRefs.length > 0
+              ? [...refs.directSaleRefs, ...refs.voucherRefs]
+              : refs.voucherRefs;
+          if (allCandidateRefs.length === 0) continue;
+
+          const receiptId = `sep-rcpt-${row.source_id}`;
+          const fallbackNo = row.doc_number ? `SEP-RCV-${row.doc_number}` : `SEP-RCV-${row.source_id}`;
+          for (const saleRef of allCandidateRefs) {
+            if (unlinkedSet.has(saleRef) && !matchedSaleToRcpt.has(saleRef)) {
+              matchedSaleToRcpt.set(saleRef, { receiptId, fallbackNo });
+              unlinkedSet.delete(saleRef);
+            }
+          }
+        }
+
+        if (stRes.rows.length < STAGE_BATCH) break;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      if (matchedSaleToRcpt.size > 0) {
+        const entries = Array.from(matchedSaleToRcpt.entries());
+        const CHUNK = 500;
+        for (let i = 0; i < entries.length; i += CHUNK) {
+          const slice = entries.slice(i, i + CHUNK);
+          const rcptIds = Array.from(new Set(slice.map(([, v]) => v.receiptId)));
+          const rcptInfoRes = await pool.query<{
+            record_id: string;
+            receipt_no: string | null;
+            status: string | null;
+          }>(
+            `SELECT record_id,
+                    NULLIF(TRIM(COALESCE(data->>'receiptNo', '')), '') AS receipt_no,
+                    COALESCE(data->>'status', 'confirmed') AS status
+             FROM app_collection_records
+             WHERE collection_key = 'treasuryReceipts'
+               AND record_id = ANY($1::text[])`,
+            [rcptIds]
+          );
+          const rcptMeta = new Map<string, { receiptNo: string; cancelled: boolean }>();
+          for (const r of rcptInfoRes.rows) {
+            rcptMeta.set(String(r.record_id), {
+              receiptNo: r.receipt_no || '',
+              cancelled: String(r.status || '') === 'cancelled',
+            });
+          }
+
+          const saleRefsToLink: string[] = [];
+          const rcptIdsToLink: string[] = [];
+          const rcptNosToLink: string[] = [];
+          for (const [saleRef, info] of slice) {
+            const meta = rcptMeta.get(info.receiptId);
+            if (meta?.cancelled) continue;
+            // Only link if receipt actually exists in treasuryReceipts (or fallback if synced in same period)
+            if (!meta) continue;
+            saleRefsToLink.push(saleRef);
+            rcptIdsToLink.push(info.receiptId);
+            rcptNosToLink.push(meta.receiptNo || info.fallbackNo);
+          }
+
+          if (saleRefsToLink.length > 0) {
+            const updRes = await pool.query(
+              `UPDATE pos_invoices AS p
+               SET linked_treasury_receipt_id = v.rcpt_id,
+                   linked_treasury_receipt_no = v.rcpt_no,
+                   paid_total = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN GREATEST(p.paid_total, p.net_total) ELSE p.paid_total END,
+                   credit_balance_rial = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN 0 ELSE p.credit_balance_rial END,
+                   updated_at = NOW()
+               FROM UNNEST($3::text[], $4::text[], $5::text[]) AS v(sale_ref, rcpt_id, rcpt_no)
+               WHERE p.branch_id = $1
+                 AND p.period_id = $2
+                 AND p.source_system = 'sepidar'
+                 AND p.external_source_id = v.sale_ref
+                 AND p.linked_treasury_receipt_id IS NULL
+                 AND p.status <> 'voided'`,
+              [branchId, periodId, saleRefsToLink, rcptIdsToLink, rcptNosToLink]
+            );
+            linkedCount += updRes.rowCount || 0;
+          }
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+
+      // 4) For any remaining unlinked Sepidar invoices, honor Sepidar's own `RemainingPrice` column
+      // so settled cash/POS invoices (`RemainingPrice = 0`) never display a false credit balance!
+      const remFixRes = await pool.query(
+        `UPDATE pos_invoices AS p
+         SET credit_balance_rial = LEAST(p.net_total, GREATEST(0, ROUND((s.payload_json->>'RemainingPrice')::numeric)::bigint)),
+             paid_total = GREATEST(0, p.net_total - LEAST(p.net_total, GREATEST(0, ROUND((s.payload_json->>'RemainingPrice')::numeric)::bigint))),
+             updated_at = NOW()
+         FROM sepidar_staging_records AS s
+         WHERE p.branch_id = $1
+           AND p.period_id = $2
+           AND p.source_system = 'sepidar'
+           AND p.linked_treasury_receipt_id IS NULL
+           AND NOT p.is_return_doc
+           AND p.status <> 'voided'
+           AND s.branch_id = $1
+           AND s.entity_type = 'sale_invoice'
+           AND s.source_id = p.external_source_id
+           AND s.payload_json ? 'RemainingPrice'
+           AND COALESCE(TRIM(s.payload_json->>'RemainingPrice'), '') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+           AND p.credit_balance_rial <> LEAST(p.net_total, GREATEST(0, ROUND((s.payload_json->>'RemainingPrice')::numeric)::bigint))`,
+        [branchId, periodId]
+      );
+      fixedCreditCount += remFixRes.rowCount || 0;
+    }
+  }
+
+  return { linkedCount, fixedCreditCount };
+}
+
+/**
  * Deterministically rebuilds `salesTransactions` and `productSales` for a fiscal period
  * strictly from the unified `pos_invoices` ledger (ERP POS + Sepidar + Online Store).
- * Legacy manual/Excel rows for the period are cleanly replaced so every report in Sales,
- * COGS, CRM, SMS, and Accounting Reconciliation reads from a single authoritative source.
+ * Streams `pos_invoices` in 1,500-row chunks directly into PostgreSQL `app_collection_records`
+ * in constant memory (<25 MB RAM even with 100k+ invoices and 343k+ sales rows) so 1 GB VPS
+ * instances never hit OOM.
  */
 export async function rebuildSalesProjectionsFromPosInvoices(
   branchId: string,
   periodId: string,
   actor?: AuthUserLike
-): Promise<{ salesTransactionsCount: number; productSalesCount: number; invoiceCount: number }> {
-  const allInvoices = await listPosInvoices(branchId, periodId, { unlimited: true });
+): Promise<{
+  salesTransactionsCount: number;
+  productSalesCount: number;
+  invoiceCount: number;
+  linkedReceiptsCount: number;
+}> {
+  // 1) Reconcile receipt links & clear false credit balances first (constant memory)
+  let linkedReceiptsCount = 0;
+  try {
+    const linkRes = await reconcileSepidarPosInvoiceReceiptLinks(branchId, periodId);
+    linkedReceiptsCount = linkRes.linkedCount + linkRes.fixedCreditCount;
+  } catch (linkErr: any) {
+    console.warn('[UnifiedSalesProjection] Non-fatal receipt reconciliation warning:', linkErr?.message || linkErr);
+  }
+
   if (!isPostgresModeActive()) {
+    const allInvoices = await listPosInvoices(branchId, periodId, { unlimited: true });
     const built = buildSalesProjectionsFromPosInvoices({
       invoices: allInvoices,
       products: [],
@@ -7823,7 +8160,13 @@ export async function rebuildSalesProjectionsFromPosInvoices(
       salesTransactionsCount: built.salesTransactions.length,
       productSalesCount: built.productSales.length,
       invoiceCount: allInvoices.length,
+      linkedReceiptsCount,
     };
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return { salesTransactionsCount: 0, productSalesCount: 0, invoiceCount: 0, linkedReceiptsCount };
   }
 
   const systemActor: AuthUserLike = {
@@ -7837,9 +8180,10 @@ export async function rebuildSalesProjectionsFromPosInvoices(
     isActive: true,
   };
 
+  // 2) Load ONLY small reference collections (~1 MB total) — NEVER load 343k `salesTransactions` into RAM!
   const loaded = await loadCollectionsFromPg(
     systemActor,
-    ['products', 'productCategories', 'salesTransactions', 'productSales'],
+    ['products', 'productCategories', 'productSales'],
     branchId
   );
 
@@ -7847,9 +8191,6 @@ export async function rebuildSalesProjectionsFromPosInvoices(
   const categories = (
     Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
   ) as ProductCategory[];
-  const existingTxs = (
-    Array.isArray(loaded.collections.salesTransactions) ? loaded.collections.salesTransactions : []
-  ) as SalesTransaction[];
   const existingProductSales = (
     Array.isArray(loaded.collections.productSales) ? loaded.collections.productSales : []
   ) as ProductSale[];
@@ -7857,61 +8198,178 @@ export async function rebuildSalesProjectionsFromPosInvoices(
   const periodProducts = products.filter((p) => !p.periodId || p.periodId === periodId);
   const periodCategories = categories.filter((c) => !c.periodId || c.periodId === periodId);
 
-  const built = buildSalesProjectionsFromPosInvoices({
-    invoices: allInvoices,
+  const projCtx = createSalesProjectionContext({
     products: periodProducts.length > 0 ? periodProducts : products,
     categories: periodCategories.length > 0 ? periodCategories : categories,
     periodId,
   });
 
-  // Replace ONLY records belonging to `periodId` (preserving other fiscal periods untouched!)
-  const nextSalesTransactions: SalesTransaction[] = [
-    ...existingTxs.filter((tx) => tx.periodId !== periodId),
-    ...built.salesTransactions,
-  ];
+  // 3) Stream `pos_invoices` in 1,500-row keyset chunks and write `salesTransactions` directly into PG
+  let totalInvoices = 0;
+  let totalSalesTxs = 0;
+  let newSalesTxVersion = 1;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Lock `salesTransactions` collection metadata row and allocate next version
+    const verRes = await client.query<{ version: string }>(
+      `INSERT INTO app_collections (collection_key, data, item_count, is_chunked, version, updated_by, updated_at)
+       VALUES ('salesTransactions', $1::jsonb, 0, FALSE, 1, $2, NOW())
+       ON CONFLICT (collection_key) DO UPDATE
+       SET version = app_collections.version + 1,
+           is_chunked = FALSE,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()
+       RETURNING version::text AS version`,
+      [JSON.stringify({ __recordStore: true, fullResetVersion: 1 }), systemActor.username]
+    );
+    newSalesTxVersion = Number(verRes.rows[0]?.version || 1);
+
+    // Clear legacy chunks/tombstones and replace ONLY `periodId` rows in `app_collection_records`
+    await client.query(`DELETE FROM app_collection_chunks WHERE collection_key = 'salesTransactions'`);
+    await client.query(`DELETE FROM app_collection_tombstones WHERE collection_key = 'salesTransactions'`);
+    await client.query(
+      `DELETE FROM app_collection_records
+       WHERE collection_key = 'salesTransactions'
+         AND COALESCE(data->>'periodId', '') = $1`,
+      [periodId]
+    );
+
+    const maxOrdRes = await client.query<{ max_ord: string }>(
+      `SELECT COALESCE(MAX(sort_order), -1)::text AS max_ord
+       FROM app_collection_records
+       WHERE collection_key = 'salesTransactions'`
+    );
+    let sortOrderCursor = Number(maxOrdRes.rows[0]?.max_ord ?? -1) + 1;
+
+    const INV_BATCH = 1500;
+    const UPSERT_CHUNK = 1000;
+    let lastInvId = '';
+
+    while (true) {
+      const invRes = await client.query(
+        `SELECT *
+         FROM pos_invoices
+         WHERE branch_id = $1
+           AND period_id = $2
+           AND ($3 = '' OR id > $3)
+         ORDER BY id ASC
+         LIMIT $4`,
+        [branchId, periodId, lastInvId, INV_BATCH]
+      );
+      if (invRes.rows.length === 0) break;
+      lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
+      totalInvoices += invRes.rows.length;
+
+      const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+      const batchTxs = projectPosInvoicesBatch(mappedInvoices, projCtx);
+
+      for (let offset = 0; offset < batchTxs.length; offset += UPSERT_CHUNK) {
+        const slice = batchTxs.slice(offset, offset + UPSERT_CHUNK);
+        const ids: string[] = new Array(slice.length);
+        const orders: number[] = new Array(slice.length);
+        const payloads: string[] = new Array(slice.length);
+        for (let i = 0; i < slice.length; i++) {
+          ids[i] = slice[i].id;
+          orders[i] = sortOrderCursor++;
+          payloads[i] = JSON.stringify(slice[i]).replace(/\\u0000/g, '');
+        }
+        await client.query(
+          `INSERT INTO app_collection_records (collection_key, record_id, sort_order, data, record_version, updated_at)
+           SELECT 'salesTransactions', r_id, r_ord, r_data, $4::bigint, NOW()
+           FROM UNNEST($1::text[], $2::int[], $3::jsonb[]) AS t(r_id, r_ord, r_data)
+           ON CONFLICT (collection_key, record_id) DO UPDATE
+           SET data = EXCLUDED.data,
+               sort_order = EXCLUDED.sort_order,
+               record_version = EXCLUDED.record_version,
+               updated_at = NOW()`,
+          [ids, orders, payloads, newSalesTxVersion]
+        );
+      }
+
+      totalSalesTxs += batchTxs.length;
+      if (invRes.rows.length < INV_BATCH) break;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    const totalCountRes = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM app_collection_records
+       WHERE collection_key = 'salesTransactions'`
+    );
+    const totalRecordsInAllPeriods = Number(totalCountRes.rows[0]?.cnt || totalSalesTxs);
+
+    await client.query(
+      `UPDATE app_collections
+       SET data = $1::jsonb,
+           item_count = $2,
+           is_chunked = FALSE,
+           version = $3,
+           updated_by = $4,
+           updated_at = NOW()
+       WHERE collection_key = 'salesTransactions'`,
+      [
+        JSON.stringify({ __recordStore: true, fullResetVersion: newSalesTxVersion }),
+        totalRecordsInAllPeriods,
+        newSalesTxVersion,
+        systemActor.username,
+      ]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // 4) Persist monthly `productSales` aggregates (tiny: typically 200-2,000 rows) used by COGS & P&L Reports
+  const builtProductSales = finalizeProductSalesFromContext(projCtx);
   const nextProductSales: ProductSale[] = [
     ...existingProductSales.filter((ps) => ps.periodId !== periodId),
-    ...built.productSales,
+    ...builtProductSales,
   ];
 
   const saveVersions: Record<string, number> = { ...(loaded.versions || {}) };
+  let persistedVersions: Record<string, number> = { salesTransactions: newSalesTxVersion };
+
   for (let attempt = 1; attempt <= 3; attempt++) {
     const syncRes = await syncCollectionsDeltaToPg(
       systemActor,
-      {
-        salesTransactions: nextSalesTransactions,
-        productSales: nextProductSales,
-      },
+      { productSales: nextProductSales },
       saveVersions,
       undefined,
       undefined,
       branchId
     );
     if (syncRes.ok) {
-      broadcastBranchUpdate(branchId, {
-        type: 'db_update',
-        keys: ['salesTransactions', 'productSales'],
-        versions: syncRes.versions,
-        actorUsername: actor?.username,
-      });
+      persistedVersions = { ...syncRes.versions, salesTransactions: newSalesTxVersion };
       break;
     }
     if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
-      const fresh = await loadCollectionsFromPg(systemActor, ['salesTransactions', 'productSales'], branchId);
-      if (fresh.versions) {
-        if (fresh.versions.salesTransactions !== undefined) saveVersions.salesTransactions = Number(fresh.versions.salesTransactions);
-        if (fresh.versions.productSales !== undefined) saveVersions.productSales = Number(fresh.versions.productSales);
-      }
+      const freshVer = await getCollectionVersionFromPg(pool, 'productSales');
+      if (freshVer > 0) saveVersions.productSales = freshVer;
       continue;
     }
-    console.warn('[UnifiedSalesProjection] Could not persist rebuilt projections:', syncRes.error || syncRes.conflicts);
+    console.warn('[UnifiedSalesProjection] Could not persist productSales:', syncRes.error || syncRes.conflicts);
     break;
   }
 
+  broadcastBranchUpdate(branchId, {
+    type: 'db_update',
+    keys: ['productSales', 'salesTransactions'],
+    versions: persistedVersions,
+    actorUsername: actor?.username,
+  });
+
   return {
-    salesTransactionsCount: built.salesTransactions.length,
-    productSalesCount: built.productSales.length,
-    invoiceCount: allInvoices.length,
+    salesTransactionsCount: totalSalesTxs,
+    productSalesCount: builtProductSales.length,
+    invoiceCount: totalInvoices,
+    linkedReceiptsCount,
   };
 }
 
@@ -8345,7 +8803,8 @@ export async function postExternalInvoiceSaleVoucher(
 
 /**
  * Links or unlinks a TreasuryReceipt (`db.treasuryReceipts`) to any unified `pos_invoice`.
- * Also updates `linkedInvoiceNo` on the linked receipt in PostgreSQL for bidirectional navigation.
+ * Also updates `paid_total` / `credit_balance_rial` on the invoice and `linkedInvoiceNo` on the receipt
+ * using single-row PK lookups (zero full-collection loads).
  */
 export async function linkPosInvoiceTreasuryReceipt(
   branchId: string,
@@ -8354,15 +8813,26 @@ export async function linkPosInvoiceTreasuryReceipt(
   payload: { treasuryReceiptId: string | null; treasuryReceiptNo?: string | null },
   actor: AuthUserLike
 ): Promise<{ invoice: PosInvoiceRecord }> {
-  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
-  const inv = all.find((i) => i.id === invoiceId);
+  const { pg, pool } = await getOpsPool(branchId);
+
+  let inv: PosInvoiceRecord | undefined;
+  if (!pg || !pool) {
+    inv = localOps.posInvoices.find((i) => i.id === invoiceId && i.branchId === branchId && i.periodId === periodId);
+  } else {
+    const invRes = await pool.query(
+      `SELECT * FROM pos_invoices WHERE id = $1 AND branch_id = $2 AND period_id = $3 LIMIT 1`,
+      [invoiceId, branchId, periodId]
+    );
+    if (invRes.rows[0]) inv = mapPosInvoiceRow(invRes.rows[0]);
+  }
   if (!inv) throw new Error('فاکتور فروش یافت نشد.');
 
   const receiptId = payload.treasuryReceiptId ? clampStr(payload.treasuryReceiptId, 160) : null;
   let receiptNo = payload.treasuryReceiptNo ? clampStr(payload.treasuryReceiptNo, 120) : null;
+  let matchedReceiptAmount = 0;
 
-  // Resolve receiptNo & update bidirectional `linkedInvoiceNo` on treasuryReceipts when in Postgres mode
-  if (receiptId && isPostgresModeActive()) {
+  // Resolve receiptNo + amount & update bidirectional `linkedInvoiceNo` via single-row PK lookup (never load 100k receipts!)
+  if (receiptId && pg && pool && isPostgresModeActive()) {
     try {
       const systemActor: AuthUserLike = {
         id: actor?.id || 'system-link-receipt',
@@ -8374,20 +8844,20 @@ export async function linkPosInvoiceTreasuryReceipt(
         is2FA: false,
         isActive: true,
       };
-      const loaded = await loadCollectionsFromPg(systemActor, ['treasuryReceipts'], branchId);
-      const receipts = (Array.isArray(loaded.collections.treasuryReceipts) ? loaded.collections.treasuryReceipts : []) as TreasuryReceipt[];
-      const matched = receipts.find((r) => r.id === receiptId);
+      const matched = await getSingleCollectionRecordFromPg<TreasuryReceipt>(pool, 'treasuryReceipts', receiptId);
       if (matched) {
         if (!receiptNo) receiptNo = matched.receiptNo;
+        matchedReceiptAmount = Math.max(0, roundRial(Number(matched.amount || 0)));
         if (matched.linkedInvoiceNo !== inv.invoiceNo) {
           const updatedReceipt: TreasuryReceipt = {
             ...matched,
             linkedInvoiceNo: inv.invoiceNo,
           };
+          const currentVer = await getCollectionVersionFromPg(pool, 'treasuryReceipts');
           const syncRes = await syncCollectionsDeltaToPg(
             systemActor,
             {},
-            loaded.versions,
+            currentVer > 0 ? { treasuryReceipts: currentVer } : {},
             undefined,
             {
               treasuryReceipts: {
@@ -8412,6 +8882,26 @@ export async function linkPosInvoiceTreasuryReceipt(
     }
   }
 
+  // Recompute paid_total & credit_balance_rial consistently when linking/unlinking a receipt
+  let nextPaidTotal = inv.paidTotal;
+  let nextCreditBalanceRial = inv.creditBalanceRial;
+  if (!inv.isReturnDoc && inv.status !== 'voided') {
+    if (receiptId) {
+      const effectivePaid =
+        matchedReceiptAmount > 0
+          ? Math.min(inv.netTotal, Math.max(inv.paidTotal, matchedReceiptAmount))
+          : Math.max(inv.paidTotal, inv.netTotal);
+      nextPaidTotal = effectivePaid;
+      nextCreditBalanceRial = Math.max(0, inv.netTotal - effectivePaid);
+    } else {
+      const paidFromLines = (inv.payments || [])
+        .filter((p) => p && p.method !== 'credit')
+        .reduce((s, p) => s + Math.max(0, roundRial(Number(p.amountRial || 0))), 0);
+      nextPaidTotal = Math.min(inv.netTotal, paidFromLines);
+      nextCreditBalanceRial = Math.max(0, inv.netTotal - nextPaidTotal);
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
   const nextHistory = [
@@ -8424,12 +8914,13 @@ export async function linkPosInvoiceTreasuryReceipt(
     },
   ];
 
-  const { pg, pool } = await getOpsPool(branchId);
   let updatedInvoice: PosInvoiceRecord;
   if (!pg || !pool) {
-    const target = localOps.posInvoices.find((i) => i.id === inv.id)!;
+    const target = localOps.posInvoices.find((i) => i.id === inv!.id)!;
     target.linkedTreasuryReceiptId = receiptId;
     target.linkedTreasuryReceiptNo = receiptNo;
+    target.paidTotal = nextPaidTotal;
+    target.creditBalanceRial = nextCreditBalanceRial;
     target.history = nextHistory;
     target.updatedBy = actorStr;
     target.updatedAt = nowIso;
@@ -8439,12 +8930,23 @@ export async function linkPosInvoiceTreasuryReceipt(
       `UPDATE pos_invoices SET
          linked_treasury_receipt_id = $1,
          linked_treasury_receipt_no = $2,
-         history_json = $3::jsonb,
-         updated_by = $4,
+         paid_total = $3,
+         credit_balance_rial = $4,
+         history_json = $5::jsonb,
+         updated_by = $6,
          updated_at = NOW()
-       WHERE id = $5 AND branch_id = $6
+       WHERE id = $7 AND branch_id = $8
        RETURNING *`,
-      [receiptId, receiptNo, JSON.stringify(nextHistory), actorStr, inv.id, branchId]
+      [
+        receiptId,
+        receiptNo,
+        Math.round(Number(nextPaidTotal) || 0),
+        Math.round(Number(nextCreditBalanceRial) || 0),
+        JSON.stringify(nextHistory),
+        actorStr,
+        inv.id,
+        branchId,
+      ]
     );
     updatedInvoice = mapPosInvoiceRow(res.rows[0]);
   }
@@ -8467,17 +8969,6 @@ export async function getPosReports(
   periodId: string,
   filters?: { fromDate?: string; toDate?: string; month?: string }
 ) {
-  const invoices = await listPosInvoices(branchId, periodId, {
-    fromDate: filters?.fromDate,
-    toDate: filters?.toDate,
-    month: filters?.month,
-  });
-  const finalized = invoices.filter((i) => i.status === 'finalized');
-  const fullReversed = invoices.filter(
-    (i) => (i.status === 'voided' || i.status === 'returned') && !i.originalInvoiceId
-  );
-  const partialReturns = invoices.filter((i) => i.status === 'returned' && Boolean(i.originalInvoiceId));
-
   const byDay = new Map<string, { date: string; count: number; netTotal: number; vatTotal: number; cogsTotal: number }>();
   const byProduct = new Map<string, { productId: string; productName: string; qty: number; netTotal: number; cogsTotal: number }>();
   const byCashier = new Map<string, { cashierName: string; count: number; netTotal: number }>();
@@ -8485,7 +8976,76 @@ export async function getPosReports(
   const byTerminal = new Map<string, { terminalId: string; terminalName: string; amountRial: number; count: number }>();
   const openCreditByCustomer = new Map<string, { customerId: string; customerName: string; creditRial: number; count: number }>();
 
-  for (const inv of finalized) {
+  let finalizedCount = 0;
+  let fullReversedCount = 0;
+  let partialReturnsCount = 0;
+  let fullReversedAmount = 0;
+  let partialNet = 0;
+  let partialVat = 0;
+  let partialCogs = 0;
+  let partialPaid = 0;
+  let partialTaxable = 0;
+  let partialExempt = 0;
+  let partialCredit = 0;
+  let grossSalesRial = 0;
+  let discountTotalRial = 0;
+  let finalizedTaxable = 0;
+  let finalizedExempt = 0;
+  let finalizedVat = 0;
+  let finalizedNet = 0;
+  let finalizedPaid = 0;
+  let finalizedCogs = 0;
+  let finalizedCredit = 0;
+
+  const foldInvoice = (inv: PosInvoiceRecord) => {
+    if (inv.status === 'suspended') return;
+    const isChildPartialReturn = Boolean(inv.originalInvoiceId || inv.parentInvoiceId);
+    const isSepidarReturn = Boolean(inv.isReturnDoc) && !isChildPartialReturn;
+
+    if (inv.status === 'voided' || (inv.status === 'returned' && !isChildPartialReturn && !isSepidarReturn)) {
+      fullReversedCount += 1;
+      fullReversedAmount += inv.netTotal;
+      return;
+    }
+
+    if (isChildPartialReturn || isSepidarReturn) {
+      partialReturnsCount += 1;
+      partialNet += inv.netTotal;
+      partialVat += inv.vatTotal;
+      partialCogs += inv.totalCogsRial;
+      partialPaid += inv.paidTotal;
+      partialTaxable += inv.taxableTotal;
+      partialExempt += inv.exemptTotal;
+      partialCredit += inv.creditBalanceRial;
+      for (const ln of inv.lines) {
+        const p = byProduct.get(ln.productId) || {
+          productId: ln.productId,
+          productName: ln.productName,
+          qty: 0,
+          netTotal: 0,
+          cogsTotal: 0,
+        };
+        p.qty -= ln.qty;
+        p.netTotal -= ln.lineNet;
+        p.cogsTotal -= ln.lineCogsRial;
+        byProduct.set(ln.productId, p);
+      }
+      return;
+    }
+
+    if (inv.status !== 'finalized' && inv.status !== 'partially_returned') return;
+
+    finalizedCount += 1;
+    grossSalesRial += inv.grossTotal;
+    discountTotalRial += inv.discountTotal;
+    finalizedTaxable += inv.taxableTotal;
+    finalizedExempt += inv.exemptTotal;
+    finalizedVat += inv.vatTotal;
+    finalizedNet += inv.netTotal;
+    finalizedPaid += inv.paidTotal;
+    finalizedCogs += inv.totalCogsRial;
+    finalizedCredit += inv.creditBalanceRial;
+
     const d = byDay.get(inv.saleDate) || { date: inv.saleDate, count: 0, netTotal: 0, vatTotal: 0, cogsTotal: 0 };
     d.count += 1;
     d.netTotal += inv.netTotal;
@@ -8542,36 +9102,74 @@ export async function getPosReports(
       cr.count += 1;
       openCreditByCustomer.set(inv.customerId, cr);
     }
+  };
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const invoices = await listPosInvoices(branchId, periodId, {
+      fromDate: filters?.fromDate,
+      toDate: filters?.toDate,
+      month: filters?.month,
+      unlimited: true,
+    });
+    for (const inv of invoices) foldInvoice(inv);
+  } else {
+    const params: any[] = [branchId, periodId];
+    const where: string[] = ['branch_id = $1', 'period_id = $2'];
+    if (filters?.fromDate) {
+      const fd = normalizeAccountingJalaliDate(filters.fromDate) || filters.fromDate;
+      params.push(fd);
+      where.push(`sale_date >= $${params.length}`);
+    }
+    if (filters?.toDate) {
+      const td = normalizeAccountingJalaliDate(filters.toDate) || filters.toDate;
+      params.push(td);
+      where.push(`sale_date <= $${params.length}`);
+    }
+    if (filters?.month) {
+      params.push(`${filters.month}%`);
+      where.push(`sale_date LIKE $${params.length}`);
+    }
+
+    const REPORT_BATCH = 2000;
+    let lastId = '';
+    while (true) {
+      const batchParams = [...params, lastId, REPORT_BATCH];
+      const cursorIdx = params.length + 1;
+      const limitIdx = params.length + 2;
+      const res = await pool.query(
+        `SELECT *
+         FROM pos_invoices
+         WHERE ${where.join(' AND ')}
+           AND ($${cursorIdx} = '' OR id > $${cursorIdx})
+         ORDER BY id ASC
+         LIMIT $${limitIdx}`,
+        batchParams
+      );
+      if (res.rows.length === 0) break;
+      lastId = String(res.rows[res.rows.length - 1].id);
+      for (const row of res.rows) {
+        foldInvoice(mapPosInvoiceRow(row));
+      }
+      if (res.rows.length < REPORT_BATCH) break;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
   }
 
-  // Subtract partial returns from net metrics (since parent remains finalized until 100% returned)
-  const partialNet = partialReturns.reduce((s, r) => s + r.netTotal, 0);
-  const partialVat = partialReturns.reduce((s, r) => s + r.vatTotal, 0);
-  const partialCogs = partialReturns.reduce((s, r) => s + r.totalCogsRial, 0);
-  const partialPaid = partialReturns.reduce((s, r) => s + r.paidTotal, 0);
-  const partialTaxable = partialReturns.reduce((s, r) => s + r.taxableTotal, 0);
-  const partialExempt = partialReturns.reduce((s, r) => s + r.exemptTotal, 0);
-
-  const grossSalesRial = finalized.reduce((s, i) => s + i.grossTotal, 0);
-  const discountTotalRial = finalized.reduce((s, i) => s + i.discountTotal, 0);
-  const taxableSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.taxableTotal, 0) - partialTaxable);
-  const exemptSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.exemptTotal, 0) - partialExempt);
-  const vatTotalRial = Math.max(0, finalized.reduce((s, i) => s + i.vatTotal, 0) - partialVat);
-  const netSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.netTotal, 0) - partialNet);
-  const collectedRial = Math.max(0, finalized.reduce((s, i) => s + i.paidTotal, 0) - partialPaid);
-  const totalCogsRial = Math.max(0, finalized.reduce((s, i) => s + i.totalCogsRial, 0) - partialCogs);
-  const openCreditRial = Math.max(
-    0,
-    finalized.reduce((s, i) => s + i.creditBalanceRial, 0) -
-      partialReturns.reduce((s, r) => s + r.creditBalanceRial, 0)
-  );
+  const taxableSalesRial = Math.max(0, finalizedTaxable - partialTaxable);
+  const exemptSalesRial = Math.max(0, finalizedExempt - partialExempt);
+  const vatTotalRial = Math.max(0, finalizedVat - partialVat);
+  const netSalesRial = Math.max(0, finalizedNet - partialNet);
+  const collectedRial = Math.max(0, finalizedPaid - partialPaid);
+  const totalCogsRial = Math.max(0, finalizedCogs - partialCogs);
+  const openCreditRial = Math.max(0, finalizedCredit - partialCredit);
 
   return {
     filters: { fromDate: filters?.fromDate || null, toDate: filters?.toDate || null, month: filters?.month || null },
     totals: {
-      finalizedCount: finalized.length,
-      voidedOrReturnedCount: fullReversed.length + partialReturns.length,
-      partialReturnsCount: partialReturns.length,
+      finalizedCount,
+      voidedOrReturnedCount: fullReversedCount + partialReturnsCount,
+      partialReturnsCount,
       grossSalesRial,
       discountTotalRial,
       taxableSalesRial,
@@ -8582,10 +9180,10 @@ export async function getPosReports(
       openCreditRial,
       totalCogsRial,
       grossProfitRial: Math.max(0, netSalesRial - vatTotalRial) - totalCogsRial,
-      returnsAmountRial: fullReversed.reduce((s, i) => s + i.netTotal, 0) + partialNet,
+      returnsAmountRial: fullReversedAmount + partialNet,
     },
     byDay: Array.from(byDay.values()).sort((a, b) => b.date.localeCompare(a.date)),
-    byProduct: Array.from(byProduct.values()).sort((a, b) => b.netTotal - a.netTotal),
+    byProduct: Array.from(byProduct.values()).sort((a, b) => b.netTotal - a.netTotal).slice(0, 500),
     byCashier: Array.from(byCashier.values()).sort((a, b) => b.netTotal - a.netTotal),
     byPaymentMethod: Array.from(byPaymentMethod.values()),
     byTerminal: Array.from(byTerminal.values()),

@@ -169,10 +169,22 @@ export const IMAGE_BEARING_COLLECTIONS = new Set<string>([
 export function getUploadsRootDir(): string {
   const configured = (process.env.UPLOADS_DIR || '').trim();
   const dir = configured ? path.resolve(configured) : path.resolve(process.cwd(), 'uploads');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+  } catch {
+    const tmpDir = '/tmp/gatan-uploads';
+    try {
+      if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      }
+    } catch {
+      // ignore
+    }
+    return tmpDir;
   }
-  return dir;
 }
 
 function sanitizeBranchFolder(branchId?: string): string {

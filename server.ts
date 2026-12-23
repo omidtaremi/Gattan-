@@ -405,8 +405,6 @@ async function requirePrintAgentAuth(
 }
 
 async function startServer() {
-  await initPostgres();
-
   const app = express();
   app.set('trust proxy', 1);
   // Exclude SSE event streams from gzip compression so events flush instantaneously
@@ -2087,12 +2085,20 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     });
   }
 
-  // Start automated Tehran-timezone server backup schedulers (06:00, 23:59 & 30-min change-triggered with 3-day retention)
-  startServerBackupSchedulers();
+  // Start automated Tehran-timezone server backup schedulers (non-fatal on read-only containers)
+  try {
+    startServerBackupSchedulers();
+  } catch (schedErr: any) {
+    console.warn('[Server] Non-fatal backup scheduler init warning:', schedErr?.message || schedErr);
+  }
 
   const port = Number(process.env.PORT || 3000);
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[Server] Gatan System running on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'})`);
+    // Initialize PostgreSQL pool after the HTTP port is bound so Cloud Run startup probes never time out
+    void initPostgres().catch((pgErr: any) => {
+      console.warn('[Server] Deferred PostgreSQL startup notice:', pgErr?.message || pgErr);
+    });
   });
 
   let shuttingDown = false;

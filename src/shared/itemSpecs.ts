@@ -19,7 +19,7 @@ import type {
   StockCountUnitMode,
   UnitConversion,
   UnitOfMeasurement,
-} from '../types';
+} from '../types.ts';
 
 export const ITEM_STORAGE_OPTIONS: Array<{ value: ItemStorageType; label: string }> = [
   { value: '', label: 'تعیین نشده' },

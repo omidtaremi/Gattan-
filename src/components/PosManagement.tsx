@@ -127,10 +127,28 @@ function createCheckoutIdempotencyKey(): string {
 }
 
 function normalizeJalaliCmp(dateStr: string): string {
-  const parts = String(dateStr || '').trim().split('/');
-  if (parts.length !== 3) return String(dateStr || '').trim();
+  const ascii = String(dateStr || '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/-/g, '/');
+  const parts = ascii.split('/');
+  if (parts.length !== 3) return ascii;
   return `${parts[0].padStart(4, '0')}/${parts[1].padStart(2, '0')}/${parts[2].padStart(2, '0')}`;
 }
+
+function normalizeJalaliInput(dateStr: string): string {
+  const ascii = String(dateStr || '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/-/g, '/');
+  const m = ascii.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+  if (!m) return '';
+  return `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')}`;
+}
+
+type InvoiceDateFilterMode = 'today' | 'current_month' | 'single' | 'range' | 'all';
 
 export default function PosManagement({
   db,
@@ -165,6 +183,10 @@ export default function PosManagement({
   const INVOICE_PAGE_SIZE = 50;
   const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | PosInvoiceSourceSystem>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
+  const [invoiceDateFilterMode, setInvoiceDateFilterMode] = useState<InvoiceDateFilterMode>('today');
+  const [invoiceSingleJalali, setInvoiceSingleJalali] = useState<string>(() => getTodayJalali());
+  const [invoiceRangeFrom, setInvoiceRangeFrom] = useState<string>('');
+  const [invoiceRangeTo, setInvoiceRangeTo] = useState<string>('');
   const [rebuildingProjections, setRebuildingProjections] = useState(false);
   const [detailInvoice, setDetailInvoice] = useState<PosInvoiceRecord | null>(null);
   const [detailWarehouseId, setDetailWarehouseId] = useState<string>('');
@@ -332,15 +354,82 @@ export default function PosManagement({
     [activeBranchId, activePeriodId, feedback, reportFromDate, reportMonth, reportToDate]
   );
 
+  const activeInvoiceDateFilter = useMemo(() => {
+    const todayStr = normalizeJalaliInput(getTodayJalali()) || getTodayJalali();
+    if (invoiceDateFilterMode === 'today') {
+      return {
+        saleDate: todayStr,
+        fromDate: undefined as string | undefined,
+        toDate: undefined as string | undefined,
+        month: undefined as string | undefined,
+        label: `امروز (${toPersianDigits(todayStr)})`,
+      };
+    }
+    if (invoiceDateFilterMode === 'current_month') {
+      const parts = todayStr.split('/');
+      const ym = parts.length >= 2 ? `${parts[0]}/${parts[1].padStart(2, '0')}` : '';
+      const monthIdx = parts.length >= 2 ? Number(parts[1]) - 1 : -1;
+      const monthName = monthIdx >= 0 && monthIdx < JALALI_MONTHS.length ? JALALI_MONTHS[monthIdx] : '';
+      return {
+        saleDate: undefined as string | undefined,
+        fromDate: undefined as string | undefined,
+        toDate: undefined as string | undefined,
+        month: ym || undefined,
+        label: monthName ? `ماه جاری (${monthName} ${toPersianDigits(parts[0])})` : `ماه جاری (${toPersianDigits(ym)})`,
+      };
+    }
+    if (invoiceDateFilterMode === 'single') {
+      const cleanSingle = normalizeJalaliInput(invoiceSingleJalali);
+      return {
+        saleDate: cleanSingle || undefined,
+        fromDate: undefined as string | undefined,
+        toDate: undefined as string | undefined,
+        month: undefined as string | undefined,
+        label: cleanSingle ? `تاریخ ${toPersianDigits(cleanSingle)}` : '',
+      };
+    }
+    if (invoiceDateFilterMode === 'range') {
+      const cleanFrom = normalizeJalaliInput(invoiceRangeFrom);
+      const cleanTo = normalizeJalaliInput(invoiceRangeTo);
+      const label =
+        cleanFrom && cleanTo
+          ? `از ${toPersianDigits(cleanFrom)} تا ${toPersianDigits(cleanTo)}`
+          : cleanFrom
+            ? `از ${toPersianDigits(cleanFrom)}`
+            : cleanTo
+              ? `تا ${toPersianDigits(cleanTo)}`
+              : '';
+      return {
+        saleDate: undefined as string | undefined,
+        fromDate: cleanFrom || undefined,
+        toDate: cleanTo || undefined,
+        month: undefined as string | undefined,
+        label,
+      };
+    }
+    return {
+      saleDate: undefined as string | undefined,
+      fromDate: undefined as string | undefined,
+      toDate: undefined as string | undefined,
+      month: undefined as string | undefined,
+      label: '',
+    };
+  }, [invoiceDateFilterMode, invoiceSingleJalali, invoiceRangeFrom, invoiceRangeTo]);
+
   const loadAll = useCallback(async () => {
     if (!activePeriodId || activePeriodId === 'p-default') return;
     setLoading(true);
     try {
+      const applyInvoiceDateFilters = tab === 'invoices';
       const [shRes, invRes, qiRes, vrRes, setRes, repRes] = await Promise.all([
         fetchPosShifts(activePeriodId, activeBranchId),
         fetchPosInvoices(activePeriodId, activeBranchId, {
           sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
           status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
+          saleDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.saleDate : undefined,
+          fromDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.fromDate : undefined,
+          toDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.toDate : undefined,
+          month: applyInvoiceDateFilters ? activeInvoiceDateFilter.month : undefined,
           search: invoiceSearchQuery.trim() || undefined,
           page: invoicePage,
           pageSize: INVOICE_PAGE_SIZE,
@@ -401,6 +490,10 @@ export default function PosManagement({
     }
   }, [
     activeBranchId,
+    activeInvoiceDateFilter.fromDate,
+    activeInvoiceDateFilter.month,
+    activeInvoiceDateFilter.saleDate,
+    activeInvoiceDateFilter.toDate,
     activePeriodId,
     feedback,
     invoicePage,
@@ -410,6 +503,7 @@ export default function PosManagement({
     reportFromDate,
     reportMonth,
     reportToDate,
+    tab,
   ]);
 
   useEffect(() => {
@@ -564,7 +658,7 @@ export default function PosManagement({
     try {
       const res = await rebuildUnifiedSalesProjectionsApi(activePeriodId, activeBranchId);
       feedback.success(
-        `یکپارچه‌سازی انجام شد: ${toPersianDigits(res.invoiceCount)} فاکتور → ${toPersianDigits(res.salesTransactionsCount)} ردیف فروش و ${toPersianDigits(res.productSalesCount)} جمع ماهانه COGS${res.syncedOnlineCount ? ` (${toPersianDigits(res.syncedOnlineCount)} سفارش آنلاین)` : ''}`
+        `یکپارچه‌سازی انجام شد: ${toPersianDigits(res.invoiceCount)} فاکتور → ${toPersianDigits(res.salesTransactionsCount)} ردیف فروش و ${toPersianDigits(res.productSalesCount)} جمع ماهانه COGS${res.linkedReceiptsCount ? ` · ${toPersianDigits(res.linkedReceiptsCount)} فاکتور به دریافت متناظر متصل/اصلاح شد` : ''}${res.syncedOnlineCount ? ` (${toPersianDigits(res.syncedOnlineCount)} سفارش آنلاین)` : ''}`
       );
       await loadAll();
     } catch (err: any) {
@@ -2186,6 +2280,113 @@ export default function PosManagement({
                   بروزرسانی
                 </ErpButton>
               </div>
+            </div>
+
+            {/* Date Filter Bar (matching Sepidar Documents style: Today default, Current Month, Single Day, Range, All) */}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-300">
+                  <Calendar className="w-4 h-4 text-sky-400" />
+                  <span>فیلتر تاریخ:</span>
+                </div>
+
+                <select
+                  value={invoiceDateFilterMode}
+                  onChange={(e) => {
+                    const next = e.target.value as InvoiceDateFilterMode;
+                    setInvoiceDateFilterMode(next);
+                    setInvoicePage(1);
+                    if (next === 'single' && !invoiceSingleJalali) {
+                      setInvoiceSingleJalali(getTodayJalali());
+                    }
+                  }}
+                  className="h-9 px-3 rounded-xl border border-slate-700 bg-slate-950 text-xs font-bold text-slate-100 outline-none focus:border-sky-500"
+                >
+                  <option value="today">امروز</option>
+                  <option value="current_month">ماه جاری</option>
+                  <option value="single">یک روز مشخص (شمسی)</option>
+                  <option value="range">بازه تاریخ (از ... تا ...)</option>
+                  <option value="all">همه زمان‌ها</option>
+                </select>
+
+                {invoiceDateFilterMode === 'single' && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={invoiceSingleJalali}
+                      onChange={(e) => {
+                        setInvoiceSingleJalali(e.target.value);
+                        setInvoicePage(1);
+                      }}
+                      placeholder="1405/01/15"
+                      className="h-9 w-28 px-2.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-mono font-bold text-center text-slate-100 outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInvoiceSingleJalali(getTodayJalali());
+                        setInvoicePage(1);
+                      }}
+                      className="h-9 px-2.5 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-bold text-slate-200 cursor-pointer"
+                    >
+                      امروز
+                    </button>
+                  </div>
+                )}
+
+                {invoiceDateFilterMode === 'range' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-400">از:</span>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={invoiceRangeFrom}
+                      onChange={(e) => {
+                        setInvoiceRangeFrom(e.target.value);
+                        setInvoicePage(1);
+                      }}
+                      placeholder="1405/01/01"
+                      className="h-9 w-28 px-2.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-mono font-bold text-center text-slate-100 outline-none focus:border-sky-500"
+                    />
+                    <span className="text-[11px] text-slate-400">تا:</span>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={invoiceRangeTo}
+                      onChange={(e) => {
+                        setInvoiceRangeTo(e.target.value);
+                        setInvoicePage(1);
+                      }}
+                      placeholder="1405/01/31"
+                      className="h-9 w-28 px-2.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-mono font-bold text-center text-slate-100 outline-none focus:border-sky-500"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {invoiceDateFilterMode !== 'all' && (
+                <div className="flex items-center gap-2 text-xs">
+                  {activeInvoiceDateFilter.label && (
+                    <span className="font-bold text-sky-400">
+                      بازه فعال: {activeInvoiceDateFilter.label}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInvoiceDateFilterMode('all');
+                      setInvoiceRangeFrom('');
+                      setInvoiceRangeTo('');
+                      setInvoicePage(1);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-400 hover:text-slate-100 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    نمایش همه
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">

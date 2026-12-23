@@ -330,8 +330,12 @@ function gzipAsync(buf: Buffer, level = 4): Promise<Buffer> {
 }
 
 function ensureBackupsDir(): void {
-  if (!fs.existsSync(BACKUPS_DIR)) {
-    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(BACKUPS_DIR)) {
+      fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    }
+  } catch (err: any) {
+    console.warn('[ServerBackup] Unable to initialize backups directory:', err?.message || err);
   }
 }
 

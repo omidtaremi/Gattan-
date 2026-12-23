@@ -49,7 +49,9 @@ import {
 import { derivePrimaryPaymentMethod } from '../shared/treasuryReceipt.ts';
 import type { PosInvoiceLine } from '../shared/erpOperations.ts';
 import {
+  extractSepidarReceiptSaleRefCandidates,
   rebuildSalesProjectionsFromPosInvoices,
+  reconcileSepidarPosInvoiceReceiptLinks,
   upsertExternalPosInvoicesBulk,
   type UpsertExternalPosInvoiceInput,
 } from './erpOperationsRepo.ts';
@@ -72,7 +74,7 @@ import type {
   TreasuryPayment,
   TreasuryReceipt,
   TreasuryReceiptPaymentLine,
-} from '../types';
+} from '../types.ts';
 
 const AUTO_SYNC_SETTINGS_DDL = `
 CREATE TABLE IF NOT EXISTS sepidar_auto_sync_settings (
@@ -2906,12 +2908,9 @@ export async function runSepidarAutoSyncForBranch(params: {
         for (const rec of batch) {
           const p = rec.payload || {};
           if (!p.PartyRef) {
-            if (p.SaleInvoiceRef) missingSaleRefs.add(String(p.SaleInvoiceRef).trim());
-            if (Array.isArray(p.Settlements)) {
-              for (const st of p.Settlements) {
-                if (!st?.PartyRef && st?.SaleInvoiceRef) missingSaleRefs.add(String(st.SaleInvoiceRef).trim());
-              }
-            }
+            const refs = extractSepidarReceiptSaleRefCandidates(p);
+            for (const r of refs.directSaleRefs) missingSaleRefs.add(r);
+            for (const r of refs.voucherRefs) missingSaleRefs.add(r);
           }
         }
         const batchSalePartyMap = new Map<string, string>();
@@ -2936,14 +2935,17 @@ export async function runSepidarAutoSyncForBranch(params: {
         for (const rec of batch) {
           const p = rec.payload || {};
           if (p.PartyRef) batchPartyRefs.add(String(p.PartyRef).trim());
-          if (p.SaleInvoiceRef && batchSalePartyMap.has(String(p.SaleInvoiceRef).trim())) {
-            batchPartyRefs.add(batchSalePartyMap.get(String(p.SaleInvoiceRef).trim())!);
+          const refs = extractSepidarReceiptSaleRefCandidates(p);
+          for (const sRef of [...refs.directSaleRefs, ...refs.voucherRefs]) {
+            if (batchSalePartyMap.has(sRef)) batchPartyRefs.add(batchSalePartyMap.get(sRef)!);
           }
           if (Array.isArray(p.Settlements)) {
             for (const st of p.Settlements) {
               if (st?.PartyRef) batchPartyRefs.add(String(st.PartyRef).trim());
-              if (st?.SaleInvoiceRef && batchSalePartyMap.has(String(st.SaleInvoiceRef).trim())) {
-                batchPartyRefs.add(batchSalePartyMap.get(String(st.SaleInvoiceRef).trim())!);
+              if (Array.isArray(st?.Items)) {
+                for (const si of st.Items) {
+                  if (si?.PartyRef) batchPartyRefs.add(String(si.PartyRef).trim());
+                }
               }
             }
           }
@@ -3010,6 +3012,8 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
         let allocatedReceiptCursor = 0;
 
+        const batchConfirmedSaleLinks = new Map<string, { receiptId: string; receiptNo: string }>();
+
         for (let idxR = 0; idxR < batch.length; idxR++) {
           if (idxR > 0 && idxR % 200 === 0) await yieldToEventLoop();
           const rec = batch[idxR];
@@ -3020,22 +3024,20 @@ export async function runSepidarAutoSyncForBranch(params: {
           const fallbackRcptNo =
             existingRecPre?.receiptNo ||
             (rec.docNumber ? `SEP-RCV-${rec.docNumber}` : `SEP-RCV-${rec.sourceId}`);
+          const rcptRefs = extractSepidarReceiptSaleRefCandidates(rp);
+          const allRcptSaleRefs =
+            rcptRefs.directSaleRefs.length > 0
+              ? [...rcptRefs.directSaleRefs, ...rcptRefs.voucherRefs]
+              : rcptRefs.voucherRefs;
 
-          const registerReceiptSaleLinks = (resolvedId: string, resolvedNo: string) => {
-            if (rp.SaleInvoiceRef) {
-              sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), {
+          const registerReceiptSaleLinks = (resolvedId: string, resolvedNo: string, isConfirmed: boolean) => {
+            for (const saleRef of allRcptSaleRefs) {
+              sepidarReceiptBySaleInvoiceRef.set(saleRef, {
                 id: resolvedId,
                 receiptNo: resolvedNo,
               });
-            }
-            if (Array.isArray(rp.Settlements)) {
-              for (const st of rp.Settlements) {
-                if (st?.SaleInvoiceRef) {
-                  sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), {
-                    id: resolvedId,
-                    receiptNo: resolvedNo,
-                  });
-                }
+              if (isConfirmed) {
+                batchConfirmedSaleLinks.set(saleRef, { receiptId: resolvedId, receiptNo: resolvedNo });
               }
             }
           };
@@ -3049,7 +3051,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               periodEndJalali
             )
           ) {
-            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo);
+            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo, false);
             stats.receipt.skipped++;
             continue;
           }
@@ -3086,14 +3088,19 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           if (meaning !== 'confirmed') {
-            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo);
+            registerReceiptSaleLinks(deterministicRcptId, fallbackRcptNo, false);
             stats.receipt.skipped++;
             continue;
           }
 
           let partyRef = rp.PartyRef ? String(rp.PartyRef).trim() : '';
-          if (!partyRef && rp.SaleInvoiceRef) {
-            partyRef = batchSalePartyMap.get(String(rp.SaleInvoiceRef).trim()) || '';
+          if (!partyRef) {
+            for (const sRef of allRcptSaleRefs) {
+              if (batchSalePartyMap.has(sRef)) {
+                partyRef = batchSalePartyMap.get(sRef) || '';
+                if (partyRef) break;
+              }
+            }
           }
           if (!partyRef && Array.isArray(rp.Settlements)) {
             for (const st of rp.Settlements) {
@@ -3101,9 +3108,14 @@ export async function runSepidarAutoSyncForBranch(params: {
                 partyRef = String(st.PartyRef).trim();
                 break;
               }
-              if (st?.SaleInvoiceRef && batchSalePartyMap.has(String(st.SaleInvoiceRef).trim())) {
-                partyRef = batchSalePartyMap.get(String(st.SaleInvoiceRef).trim()) || '';
-                break;
+              if (Array.isArray(st?.Items)) {
+                for (const si of st.Items) {
+                  if (si?.PartyRef) {
+                    partyRef = String(si.PartyRef).trim();
+                    break;
+                  }
+                }
+                if (partyRef) break;
               }
             }
           }
@@ -3132,7 +3144,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             allocatedReceiptNo,
           });
 
-          registerReceiptSaleLinks(built.id, built.receiptNo);
+          registerReceiptSaleLinks(built.id, built.receiptNo, true);
 
           let mutated = false;
           if (existingRec) {
@@ -3179,6 +3191,40 @@ export async function runSepidarAutoSyncForBranch(params: {
         params.onProgress?.(`همگام‌سازی دریافت‌های صندوق: ${receiptProcessed.toLocaleString('fa-IR')} سند...`);
         await flushDirtyCollections();
         await flushStagingAndArchive(batchUpdates, batchImported);
+
+        // Immediately back-link any already-existing `pos_invoices` matched by receipts in this batch
+        if (batchConfirmedSaleLinks.size > 0) {
+          const linkEntries = Array.from(batchConfirmedSaleLinks.entries());
+          for (let iL = 0; iL < linkEntries.length; iL += 500) {
+            const slice = linkEntries.slice(iL, iL + 500);
+            try {
+              await pool.query(
+                `UPDATE pos_invoices AS p
+                 SET linked_treasury_receipt_id = COALESCE(p.linked_treasury_receipt_id, v.rcpt_id),
+                     linked_treasury_receipt_no = COALESCE(p.linked_treasury_receipt_no, v.rcpt_no),
+                     paid_total = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN GREATEST(p.paid_total, p.net_total) ELSE p.paid_total END,
+                     credit_balance_rial = CASE WHEN NOT p.is_return_doc AND p.status <> 'voided' THEN 0 ELSE p.credit_balance_rial END,
+                     updated_at = NOW()
+                 FROM UNNEST($3::text[], $4::text[], $5::text[]) AS v(sale_ref, rcpt_id, rcpt_no)
+                 WHERE p.branch_id = $1
+                   AND p.period_id = $2
+                   AND p.source_system = 'sepidar'
+                   AND p.external_source_id = v.sale_ref
+                   AND p.status <> 'voided'
+                   AND (p.linked_treasury_receipt_id IS NULL OR (NOT p.is_return_doc AND p.credit_balance_rial > 0))`,
+                [
+                  branchId,
+                  activePeriodId,
+                  slice.map(([saleRef]) => saleRef),
+                  slice.map(([, v]) => v.receiptId),
+                  slice.map(([, v]) => v.receiptNo),
+                ]
+              );
+            } catch (backLinkErr: any) {
+              console.warn('[SepidarAutoSync] Non-fatal receipt back-link warning:', backLinkErr?.message || backLinkErr);
+            }
+          }
+        }
       });
     }
 
@@ -3352,6 +3398,19 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (posLines.length > 0) {
             const taxableTotal = posLines.reduce((s, l) => s + l.taxableBase, 0);
             const exemptTotal = posLines.reduce((s, l) => s + l.exemptBase, 0);
+            const hasRemainingPrice =
+              p.RemainingPrice !== undefined &&
+              p.RemainingPrice !== null &&
+              String(p.RemainingPrice).trim() !== '' &&
+              Number.isFinite(Number(p.RemainingPrice));
+            const computedCreditRial = isReturnDoc
+              ? 0
+              : linkedRcpt
+              ? 0
+              : hasRemainingPrice
+              ? Math.max(0, Math.min(netTotal, toRialInteger(p.RemainingPrice)))
+              : netTotal;
+            const computedPaidRial = isReturnDoc ? 0 : Math.max(0, netTotal - computedCreditRial);
             pendingPosInvoiceUpserts.push({
               sourceSystem: 'sepidar',
               sourceLabel: 'سپیدار',
@@ -3375,8 +3434,8 @@ export async function runSepidarAutoSyncForBranch(params: {
               exemptTotal,
               vatTotal,
               netTotal,
-              paidTotal: linkedRcpt ? netTotal : 0,
-              creditBalanceRial: linkedRcpt ? 0 : netTotal,
+              paidTotal: computedPaidRial,
+              creditBalanceRial: computedCreditRial,
               notes:
                 String(p.Description || p.Descriptoin || '').trim() ||
                 `فاکتور همگام‌سازی‌شده از سپیدار (شماره ${rec.docNumber || rec.sourceId})`,
@@ -4090,15 +4149,19 @@ export async function runSepidarAutoSyncForBranch(params: {
       });
     }
 
-    // Final flush & ONCE-ONLY sales projection rebuild
+    // Final flush, receipt-link reconciliation & ONCE-ONLY streaming sales projection rebuild
     await flushDirtyCollections();
     if (totalPosInvoicesMutated > 0) {
-      params.onProgress?.('بازسازی گزارش‌های یکپارچه فروش و بهای تمام‌شده...');
+      params.onProgress?.('اتصال دریافت‌ها و بازسازی گزارش‌های یکپارچه فروش و بهای تمام‌شده...');
       await rebuildSalesProjectionsFromPosInvoices(branchId, activePeriodId, actor).catch((err) => {
         console.warn('[SepidarAutoSync] Non-fatal unified sales projection rebuild warning:', err?.message || err);
       });
       touchedCollectionsSet.add('salesTransactions');
       touchedCollectionsSet.add('productSales');
+    } else if (config.syncReceipts || config.syncSaleInvoices) {
+      await reconcileSepidarPosInvoiceReceiptLinks(branchId, activePeriodId).catch((err) => {
+        console.warn('[SepidarAutoSync] Non-fatal receipt link reconciliation warning:', err?.message || err);
+      });
     }
 
     const touchedCollections = Array.from(touchedCollectionsSet);

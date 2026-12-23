@@ -20,11 +20,11 @@ import type {
   ItemConversionMode,
   Product,
   ProductFormula,
-} from '../types';
+} from '../types.ts';
 import type {
   InventoryBalanceRow,
   PosInvoiceRecord,
-} from './erpOperations';
+} from './erpOperations.ts';
 
 export function isSubItem(item?: Item | null): boolean {
   return Boolean(item && item.parentItemId && String(item.parentItemId).trim() !== '');

@@ -7,7 +7,7 @@
  * while maintaining 100% backward compatibility with legacy single-method receipts.
  */
 
-import type { TreasuryReceipt, TreasuryReceiptPaymentLine } from '../types';
+import type { TreasuryReceipt, TreasuryReceiptPaymentLine } from '../types.ts';
 
 export type TreasuryReceiptChannelMethod = 'cash' | 'pos' | 'bank_transfer' | 'cheque';
 export type TreasuryReceiptMethod = TreasuryReceiptChannelMethod | 'composite';
