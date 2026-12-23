@@ -41,7 +41,6 @@ import LoginScreen, {
   type LoginDatabaseLoadingStep,
 } from './components/LoginScreen';
 import { GattanBrandMark } from './components/GattanBrandMark';
-import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
 import { purgeServerPeriodDataApi } from './services/erpSuiteService';
 
@@ -216,7 +215,6 @@ function ErpApplication({
   const [showLocalMigrationBanner, setShowLocalMigrationBanner] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [backupRevision, setBackupRevision] = useState(0);
-  const [pendingBackupFolderPrompt, setPendingBackupFolderPrompt] = useState(false);
   const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
   const [sseConnected, setSseConnected] = useState(false);
   const [isRetryingOutbox, setIsRetryingOutbox] = useState(false);
@@ -2396,48 +2394,6 @@ function ErpApplication({
     };
   }, [serverMode, currentUser?.id, activeBranchId, sseConnected, pendingOutboxCount]);
 
-  // Automatic Daily Database Backup Scheduler (System Admin Only)
-  useEffect(() => {
-    if (!currentUser || !isAdminUser(currentUser) || !db) return;
-
-    let cancelled = false;
-    const checkAndRunDailyBackup = async () => {
-      if (cancelled) return;
-      const latest = latestDbRef.current || db;
-      if (!latest || !currentUserRef.current || !isAdminUser(currentUserRef.current)) return;
-
-      const res = await performDatabaseBackup({
-        trigger: 'auto',
-        serverMode,
-        currentDb: latest,
-        currentUser: currentUserRef.current,
-        interactiveFolderPrompt: false,
-      });
-
-      if (cancelled) return;
-      if (res.needsFolderPermission) {
-        setPendingBackupFolderPrompt(true);
-      } else if (res.ok && !res.skipped) {
-        setPendingBackupFolderPrompt(false);
-        setBackupRevision((prev) => prev + 1);
-      }
-    };
-
-    const initTimer = setTimeout(() => {
-      checkAndRunDailyBackup().catch(() => {});
-    }, 4500);
-
-    const intervalId = setInterval(() => {
-      checkAndRunDailyBackup().catch(() => {});
-    }, 15 * 60 * 1000);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(initTimer);
-      clearInterval(intervalId);
-    };
-  }, [currentUser?.id, serverMode, Boolean(db)]);
-
   // Update central state and save to local storage + durable outbox + schedule PostgreSQL delta sync
   const handleUpdateDatabase = (updatedDb: AppDatabase) => {
     const sanitized = sanitizeChangedCollections(latestDbRef.current, updatedDb);
@@ -2546,28 +2502,6 @@ function ErpApplication({
     }
     setBackupRevision((prev) => prev + 1);
     return true;
-  };
-
-  const handleGrantBackupFolderWrite = async () => {
-    if (!db || !currentUser || !isAdminUser(currentUser)) return;
-    const res = await performDatabaseBackup({
-      trigger: 'manual',
-      serverMode,
-      currentDb: latestDbRef.current || db,
-      currentUser,
-      interactiveFolderPrompt: true,
-    });
-    if (res.ok) {
-      setPendingBackupFolderPrompt(false);
-      setBackupRevision((prev) => prev + 1);
-      feedback.success(
-        res.method === 'folder'
-          ? 'نسخه پشتیبان روزانه امروز با موفقیت در پوشه متصل سیستم ذخیره شد.'
-          : `فایل پشتیبان (${res.filename}) با موفقیت ذخیره شد.`
-      );
-    } else if (res.error) {
-      feedback.error(res.error);
-    }
   };
 
   const handleExportExcelBackup = async () => {
@@ -3282,9 +3216,6 @@ function ErpApplication({
             >
               <Database className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
               <span>پشتیبان و بازیابی</span>
-              {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
-                <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
-              )}
             </button>
 
             {/* Active Branch & Period Switchers */}
@@ -3445,9 +3376,6 @@ function ErpApplication({
                 >
                   <Database className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>پشتیبان‌گیری</span>
-                  {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
-                    <span className="h-2 w-2 rounded-full bg-amber-400" />
-                  )}
                 </button>
 
                 {isAdminUser(currentUser) ? (
@@ -3496,8 +3424,8 @@ function ErpApplication({
         </div>
       )}
 
-      {/* Offline Mode / Durable Outbox / First-Time Migration / Sync Conflict / Daily Backup Banner */}
-      {(!browserOnline || pendingOutboxCount > 0 || showLocalMigrationBanner || syncNotice || (pendingBackupFolderPrompt && isAdminUser(currentUser))) && (
+      {/* Offline Mode / Durable Outbox / First-Time Migration / Sync Conflict Banner */}
+      {(!browserOnline || pendingOutboxCount > 0 || showLocalMigrationBanner || syncNotice) && (
         <div className="max-w-7xl w-full mx-auto px-2.5 sm:px-4 md:px-6 lg:px-8 pt-3 lg:pt-4 space-y-2">
           {(!browserOnline || pendingOutboxCount > 0) && (
             <div
@@ -3546,30 +3474,6 @@ function ErpApplication({
                     <span>دانلود پشتیبان صف (JSON)</span>
                   </button>
                 )}
-              </div>
-            </div>
-          )}
-          {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
-            <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-700/45 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-              <div className="text-amber-100 leading-relaxed">
-                <strong className="text-amber-300 block mb-0.5">تایید دسترسی پوشه پشتیبان‌گیری روزانه</strong>
-                <span>مرورگر پس از باز شدن مجدد نیاز به تایید یک‌کلیکی برای ذخیره مستقیم فایل بکاپ امروز در پوشه انتخاب‌شده سیستم شما دارد.</span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleGrantBackupFolderWrite}
-                  className="bg-amber-600 hover:bg-amber-500 text-white font-bold px-4 py-2 rounded-xl cursor-pointer transition-colors"
-                >
-                  ذخیره بکاپ امروز در پوشه
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPendingBackupFolderPrompt(false)}
-                  className="bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold px-3 py-2 rounded-xl cursor-pointer"
-                >
-                  بستن
-                </button>
               </div>
             </div>
           )}

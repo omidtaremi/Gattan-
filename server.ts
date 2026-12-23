@@ -319,7 +319,12 @@ function requireImageUploadAccess(
   next();
 }
 
-const isProductionEnv = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+const hasBuiltDist = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+const isProductionEnv =
+  process.env.NODE_ENV === 'production' ||
+  process.env.APP_ENV === 'production' ||
+  (process.env.npm_lifecycle_event === 'start' && hasBuiltDist) ||
+  (Boolean(process.env.K_SERVICE) && process.env.NODE_ENV !== 'development' && hasBuiltDist);
 
 async function requirePrintQueueAccess(
   req: AuthenticatedRequest,
@@ -1932,7 +1937,12 @@ async function startServer() {
   });
 
   // 5. Vite Middleware (Dev) or Static Dist (Production)
-  const isProd = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+  const distIndexExists = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.APP_ENV === 'production' ||
+    (process.env.npm_lifecycle_event === 'start' && distIndexExists) ||
+    (Boolean(process.env.K_SERVICE) && process.env.NODE_ENV !== 'development' && distIndexExists);
   if (!isProd) {
     // In Vite 6 middlewareMode with HMR disabled, Vite still injects /@vite/client which tries
     // to connect to ws://host:24678 and fails behind reverse proxies. Serve the exact client
