@@ -334,6 +334,9 @@ async function requirePrintQueueAccess(
 ): Promise<void> {
   req.branchId = extractBranchId(req);
   if (!isPostgresModeActive()) {
+    await ensurePostgresReady();
+  }
+  if (!isPostgresModeActive()) {
     if (isProductionEnv) {
       res.status(503).json({ ok: false, error: 'پایگاه داده PostgreSQL متصل نیست.' });
       return;
@@ -368,6 +371,9 @@ async function requirePrintAdminAccess(
   next: NextFunction
 ): Promise<void> {
   req.branchId = extractBranchId(req);
+  if (!isPostgresModeActive()) {
+    await ensurePostgresReady();
+  }
   if (!isPostgresModeActive()) {
     if (isProductionEnv) {
       res.status(503).json({ ok: false, error: 'پایگاه داده PostgreSQL متصل نیست.' });
@@ -2164,12 +2170,21 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
   }
 
   const port = Number(process.env.PORT || 3000);
+  const pgInitPromise = initPostgres().catch((pgErr: any) => {
+    console.warn('[Server] PostgreSQL startup notice:', pgErr?.message || pgErr);
+  });
+
+  // On self-hosted VPS (non-Cloud-Run), wait briefly for PostgreSQL pool before opening port
+  // so the very first HTTP request never hits a cold-start race condition.
+  if (!process.env.K_SERVICE && hasPostgresEnv()) {
+    await Promise.race([
+      pgInitPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 6_000)),
+    ]);
+  }
+
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[Server] Gatan System running on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'})`);
-    // Initialize PostgreSQL pool after the HTTP port is bound so Cloud Run startup probes never time out
-    void initPostgres().catch((pgErr: any) => {
-      console.warn('[Server] Deferred PostgreSQL startup notice:', pgErr?.message || pgErr);
-    });
   });
 
   let shuttingDown = false;

@@ -24,7 +24,12 @@ import {
   type PromoDiscountType,
   type PromoValidationResult,
 } from '../shared/onlineStore.ts';
-import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
+import {
+  ensurePostgresReady,
+  getLastPostgresError,
+  getPgPoolAsync,
+  isPostgresModeActive,
+} from './pgDb.ts';
 
 function toSafeIntegerRial(value: unknown): number {
   const n = Number(value);
@@ -149,8 +154,16 @@ async function getEngagementPool(
 ): Promise<{ pool: Pool | null; branchId: string }> {
   const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
   if (!isPostgresModeActive()) {
+    await ensurePostgresReady();
+  }
+  if (!isPostgresModeActive()) {
     if (isProductionEnv) {
-      throw new Error('پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.');
+      const reason = getLastPostgresError();
+      throw new Error(
+        reason
+          ? `پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست: ${reason}`
+          : 'پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.'
+      );
     }
     return { pool: null, branchId: safeBranch };
   }

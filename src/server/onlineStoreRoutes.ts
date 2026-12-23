@@ -17,7 +17,13 @@ import {
   canManageSmsAndCampaigns,
 } from '../shared/rbac.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
-import { isPostgresModeActive, resolveBranchRecord, type PgUserPublic } from './pgDb.ts';
+import {
+  ensurePostgresReady,
+  getLastPostgresError,
+  isPostgresModeActive,
+  resolveBranchRecord,
+  type PgUserPublic,
+} from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { enqueuePrintJob } from './printQueue.ts';
 import {
@@ -279,8 +285,17 @@ export function mountOnlineStoreRoutes(
     return async (req: AuthReq, res: Response, next: NextFunction): Promise<void> => {
       req.branchId = extractBranchId(req);
       if (!isPostgresModeActive()) {
+        await ensurePostgresReady();
+      }
+      if (!isPostgresModeActive()) {
         if (isProductionEnv) {
-          res.status(503).json({ ok: false, error: 'پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.' });
+          const reason = getLastPostgresError();
+          res.status(503).json({
+            ok: false,
+            error: reason
+              ? `پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست: ${reason}`
+              : 'پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.',
+          });
           return;
         }
         req.authUser = {

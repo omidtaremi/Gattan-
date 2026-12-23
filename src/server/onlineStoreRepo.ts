@@ -13,6 +13,8 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
+  ensurePostgresReady,
+  getLastPostgresError,
   getPgPoolAsync,
   getPublicBranchesFromPg,
   isPostgresModeActive,
@@ -539,8 +541,16 @@ CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_courier
 export async function getReadyPool(branchId?: string): Promise<{ pool: Pool | null; branchId: string }> {
   const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
   if (!isPostgresModeActive()) {
+    await ensurePostgresReady();
+  }
+  if (!isPostgresModeActive()) {
     if (isProductionEnv) {
-      throw new Error('پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.');
+      const reason = getLastPostgresError();
+      throw new Error(
+        reason
+          ? `پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست: ${reason}`
+          : 'پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.'
+      );
     }
     return { pool: null, branchId: safeBranch };
   }

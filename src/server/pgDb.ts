@@ -418,6 +418,10 @@ export function isPostgresModeActive(): boolean {
   return isPgConfigured && isPgReady && pool !== null;
 }
 
+export function getLastPostgresError(): string | null {
+  return lastPgError;
+}
+
 function clearScheduledPgReconnect(): void {
   if (pgReconnectTimer) {
     clearTimeout(pgReconnectTimer);
