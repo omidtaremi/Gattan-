@@ -821,11 +821,13 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
 
-  // Re-sequencing modal state
+  // Re-sequencing modal & existing-document update state
   const [quickReseqType, setQuickReseqType] = useState<ErpDocumentType>('purchase_invoice');
   const [reseqPreview, setReseqPreview] = useState<ErpResequenceResult | null>(null);
   const [reseqLoadingType, setReseqLoadingType] = useState<ErpDocumentType | null>(null);
   const [reseqCommitting, setReseqCommitting] = useState(false);
+  const [applyToExistingOnSave, setApplyToExistingOnSave] = useState(true);
+  const [bulkApplyingAll, setBulkApplyingAll] = useState(false);
 
   const loadConfigs = useCallback(async () => {
     setLoading(true);
@@ -861,12 +863,12 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
     setDrafts((prev) => {
       const cur = prev[docType];
       if (!cur) return prev;
-      const next = { ...cur, ...patch };
+      const next = { ...cur, ...patch, padLength: 1 };
       const nextNum = Math.max(next.lastValue + 1, Number(next.startNumber || 1));
       next.nextPreview = formatDocumentNumber({
         prefix: next.prefix,
         separator: next.separator,
-        padLength: Number(next.padLength || 5),
+        padLength: 1,
         sequenceNumber: nextNum,
       });
       return { ...prev, [docType]: next };
@@ -884,14 +886,53 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
           docType,
           prefix: d.prefix,
           separator: d.separator,
-          padLength: Number(d.padLength || 5),
+          padLength: 1,
           startNumber: Number(d.startNumber || 1),
           scopeMode: d.scopeMode,
         },
         activeBranchId
       );
+
+      let existingMsg = '';
+      if (applyToExistingOnSave) {
+        const kind = ERP_DOCUMENT_STORAGE_KIND[docType];
+        if (kind === 'server') {
+          const rRes = await resequenceDocumentsApi(
+            activePeriodId,
+            {
+              docType,
+              dryRun: false,
+              prefix: d.prefix,
+              separator: d.separator,
+              padLength: 1,
+              startNumber: Number(d.startNumber || 1),
+            },
+            activeBranchId
+          );
+          if (rRes.result.affectedCount > 0) {
+            existingMsg = ` و ${toPersianDigits(rRes.result.affectedCount)} سند موجود اصلاح شد`;
+          }
+        } else if (db && onUpdateDb) {
+          const plan = buildClientResequencePlan(db, activePeriodId, docType, {
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: 1,
+            startNumber: Number(d.startNumber || 1),
+          });
+          if (plan.result.affectedCount > 0) {
+            onUpdateDb(plan.applyToDb());
+            await syncClientDocSequenceLastValueApi(
+              activePeriodId,
+              { docType, lastValue: plan.result.newLastValue },
+              activeBranchId
+            ).catch(() => undefined);
+            existingMsg = ` و ${toPersianDigits(plan.result.affectedCount)} رکورد موجود اصلاح شد`;
+          }
+        }
+      }
+
       feedback.success(
-        `سری شماره‌گذاری «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» ذخیره شد (شماره بعدی: ${res.config.nextPreview}).`
+        `سری شماره‌گذاری «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» ذخیره شد${existingMsg} (شماره بعدی: ${res.config.nextPreview}).`
       );
       invalidateDocNumberingCache(activePeriodId, activeBranchId);
       await loadConfigs();
@@ -899,6 +940,90 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
       feedback.error(err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری');
     } finally {
       setSavingKey(null);
+    }
+  };
+
+  const handleApplyAllExisting = async () => {
+    if (!canApprove || configs.length === 0) return;
+    setBulkApplyingAll(true);
+    try {
+      let totalAffected = 0;
+      let totalCascaded = 0;
+      let workingDb = db;
+      let clientDbMutated = false;
+
+      for (const cfg of configs) {
+        const d = drafts[cfg.docType] || cfg;
+        const kind = ERP_DOCUMENT_STORAGE_KIND[cfg.docType];
+        if (kind === 'server') {
+          try {
+            const res = await resequenceDocumentsApi(
+              activePeriodId,
+              {
+                docType: cfg.docType,
+                dryRun: false,
+                prefix: d.prefix,
+                separator: d.separator,
+                padLength: 1,
+                startNumber: Number(d.startNumber || 1),
+              },
+              activeBranchId
+            );
+            totalAffected += res.result.affectedCount;
+            totalCascaded += res.result.cascadedRefsCount;
+          } catch {
+            // continue applying remaining sections even if a specific table is empty/absent
+          }
+        } else if (workingDb && onUpdateDb) {
+          const plan = buildClientResequencePlan(workingDb, activePeriodId, cfg.docType, {
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: 1,
+            startNumber: Number(d.startNumber || 1),
+          });
+          if (plan.result.affectedCount > 0) {
+            workingDb = plan.applyToDb();
+            clientDbMutated = true;
+            totalAffected += plan.result.affectedCount;
+            totalCascaded += plan.result.cascadedRefsCount;
+          }
+          await saveDocSequenceConfigApi(
+            activePeriodId,
+            {
+              docType: cfg.docType,
+              prefix: d.prefix,
+              separator: d.separator,
+              padLength: 1,
+              startNumber: Number(d.startNumber || 1),
+              scopeMode: d.scopeMode,
+            },
+            activeBranchId
+          ).catch(() => undefined);
+          if (plan.result.newLastValue > 0) {
+            await syncClientDocSequenceLastValueApi(
+              activePeriodId,
+              { docType: cfg.docType, lastValue: plan.result.newLastValue },
+              activeBranchId
+            ).catch(() => undefined);
+          }
+        }
+      }
+
+      if (clientDbMutated && workingDb && onUpdateDb) {
+        onUpdateDb(workingDb);
+      }
+
+      invalidateDocNumberingCache(activePeriodId, activeBranchId);
+      await loadConfigs();
+      feedback.success(
+        totalAffected > 0
+          ? `الگوی بدون طول ثابت روی تمامی اسناد موجود اعمال شد (${toPersianDigits(totalAffected)} سند/رکورد و ${toPersianDigits(totalCascaded)} ارجاع بروزرسانی شد).`
+          : 'شماره تمامی اسناد موجود از قبل مطابق الگوی جدید و بدون طول ثابت است.'
+      );
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در بروزرسانی یکجای اسناد موجود');
+    } finally {
+      setBulkApplyingAll(false);
     }
   };
 
@@ -916,7 +1041,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             dryRun: true,
             prefix: d.prefix,
             separator: d.separator,
-            padLength: Number(d.padLength || 5),
+            padLength: 1,
             startNumber: Number(d.startNumber || 1),
           },
           activeBranchId
@@ -930,7 +1055,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
         const plan = buildClientResequencePlan(db, activePeriodId, docType, {
           prefix: d.prefix,
           separator: d.separator,
-          padLength: Number(d.padLength || 4),
+          padLength: 1,
           startNumber: Number(d.startNumber || 1),
         });
         setReseqPreview(plan.result);
@@ -959,7 +1084,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             dryRun: false,
             prefix: d.prefix,
             separator: d.separator,
-            padLength: Number(d.padLength || 5),
+            padLength: 1,
             startNumber: Number(d.startNumber || 1),
           },
           activeBranchId
@@ -977,7 +1102,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
         const plan = buildClientResequencePlan(db, activePeriodId, docType, {
           prefix: d.prefix,
           separator: d.separator,
-          padLength: Number(d.padLength || 4),
+          padLength: 1,
           startNumber: Number(d.startNumber || 1),
         });
         const updatedDb = plan.applyToDb();
@@ -990,7 +1115,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             docType,
             prefix: d.prefix,
             separator: d.separator,
-            padLength: Number(d.padLength || 4),
+            padLength: 1,
             startNumber: Number(d.startNumber || 1),
             scopeMode: d.scopeMode,
           },
@@ -1069,10 +1194,34 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             </p>
           </div>
         </div>
-        <ErpButton variant="secondary" size="sm" onClick={() => void loadConfigs()} disabled={loading}>
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          بروزرسانی
-        </ErpButton>
+        <div className="flex flex-wrap items-center gap-2">
+          {canApprove && (
+            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={applyToExistingOnSave}
+                onChange={(e) => setApplyToExistingOnSave(e.target.checked)}
+                className="rounded accent-indigo-600"
+              />
+              <span>اعمال روی اسناد موجود هنگام ذخیره</span>
+            </label>
+          )}
+          {canApprove && (
+            <ErpButton
+              variant="primary"
+              size="sm"
+              onClick={() => void handleApplyAllExisting()}
+              disabled={bulkApplyingAll || loading}
+            >
+              <ArrowUpDown className={`w-4 h-4 ${bulkApplyingAll ? 'animate-spin' : ''}`} />
+              {bulkApplyingAll ? 'در حال بروزرسانی همه اسناد...' : 'اعمال روی همه اسناد موجود'}
+            </ErpButton>
+          )}
+          <ErpButton variant="secondary" size="sm" onClick={() => void loadConfigs()} disabled={loading || bulkApplyingAll}>
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            بروزرسانی
+          </ErpButton>
+        </div>
       </div>
 
       {/* Filter & Quick Section Re-sequencer Bar */}
@@ -1163,7 +1312,6 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
               <th className="py-3 px-3 font-bold">بخش / نوع سند</th>
               <th className="py-3 px-2 font-bold">پیشوند</th>
               <th className="py-3 px-2 font-bold">جداکننده</th>
-              <th className="py-3 px-2 font-bold">طول رقم</th>
               <th className="py-3 px-2 font-bold">شماره شروع</th>
               <th className="py-3 px-2 font-bold">دامنه شمارش</th>
               <th className="py-3 px-2 font-bold">آخرین شماره</th>
@@ -1232,17 +1380,6 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                       value={d.separator}
                       onChange={(e) => updateDraft(cfg.docType, { separator: e.target.value })}
                       className="w-11 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
-                    />
-                  </td>
-                  <td className="py-2 px-2">
-                    <input
-                      type="number"
-                      min={1}
-                      max={12}
-                      disabled={!canApprove}
-                      value={d.padLength}
-                      onChange={(e) => updateDraft(cfg.docType, { padLength: Number(e.target.value) })}
-                      className="w-14 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
                     />
                   </td>
                   <td className="py-2 px-2">

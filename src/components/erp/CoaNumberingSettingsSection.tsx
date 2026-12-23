@@ -117,10 +117,11 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  // Resequencing state
+  // Resequencing & existing-code update state
   const [reseqTarget, setReseqTarget] = useState<CoaResequenceTarget>('all_coa');
   const [protectSystemAccounts, setProtectSystemAccounts] = useState(true);
   const [protectExternalSaman, setProtectExternalSaman] = useState(true);
+  const [applyToExistingOnSave, setApplyToExistingOnSave] = useState(true);
   const [reseqLoading, setReseqLoading] = useState(false);
   const [reseqCommitting, setReseqCommitting] = useState(false);
   const [reseqPreview, setReseqPreview] = useState<CoaResequenceResult | null>(null);
@@ -182,7 +183,7 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
     }));
   };
 
-  const applyPreset = (preset: 'iranian_std' | 'two_digit_kol' | 'hyphenated' | 'independent_numeric') => {
+  const applyPreset = (preset: 'iranian_std' | 'hyphenated' | 'dotted' | 'independent_numeric') => {
     if (!canApprove) return;
     setDraft((prev) => {
       if (preset === 'iranian_std') {
@@ -190,34 +191,34 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
           ...prev,
           group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
           kol: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
-          moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
-          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
-        };
-      }
-      if (preset === 'two_digit_kol') {
-        return {
-          ...prev,
-          group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
-          kol: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
-          moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
-          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 3, startNumber: 1, step: 1 },
+          moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
+          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
         };
       }
       if (preset === 'hyphenated') {
         return {
           ...prev,
           group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
-          kol: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 2, startNumber: 1, step: 1 },
-          moin: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 3, startNumber: 1, step: 1 },
-          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 3, startNumber: 1, step: 1 },
+          kol: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+          moin: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+        };
+      }
+      if (preset === 'dotted') {
+        return {
+          ...prev,
+          group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
+          kol: { mode: 'hierarchical', prefix: '', separator: '.', padLength: 1, startNumber: 1, step: 1 },
+          moin: { mode: 'hierarchical', prefix: '', separator: '.', padLength: 1, startNumber: 1, step: 1 },
+          tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '.', padLength: 1, startNumber: 1, step: 1 },
         };
       }
       return {
         ...prev,
         group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
-        kol: { mode: 'independent', prefix: '', separator: '', padLength: 3, startNumber: 101, step: 1 },
-        moin: { mode: 'independent', prefix: '', separator: '', padLength: 4, startNumber: 1001, step: 1 },
-        tafsiliAccount: { mode: 'independent', prefix: '', separator: '', padLength: 5, startNumber: 10001, step: 1 },
+        kol: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 101, step: 1 },
+        moin: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1001, step: 1 },
+        tafsiliAccount: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 10001, step: 1 },
       };
     });
   };
@@ -227,7 +228,28 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
     try {
       const res = await saveCoaNumberingConfigApi(draft, activeBranchId);
       setDraft(res.config);
-      feedback.success('تنظیمات روش شماره‌گذاری سرفصل‌های کل، معین و تفصیلی با موفقیت ذخیره شد.');
+      let existingMsg = '';
+      if (applyToExistingOnSave) {
+        const reseqRes = await resequenceCoaCodesApi(
+          {
+            target: 'all_coa',
+            dryRun: false,
+            protectSystemAccounts,
+            protectExternalSaman,
+            configOverride: res.config,
+          },
+          activeBranchId
+        );
+        if (reseqRes.result.affectedCount > 0) {
+          existingMsg = ` و ${toPersianDigits(reseqRes.result.affectedCount)} سرفصل/تفصیلی موجود بروزرسانی شد`;
+          if (onCoaChanged) {
+            await onCoaChanged();
+          }
+        }
+      }
+      feedback.success(
+        `تنظیمات روش شماره‌گذاری سرفصل‌های کل، معین و تفصیلی با موفقیت ذخیره شد${existingMsg}.`
+      );
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری کدینگ');
     } finally {
@@ -319,15 +341,26 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <ErpButton variant="secondary" size="sm" onClick={() => void loadConfig()} disabled={loading}>
+          <div className="flex flex-wrap items-center gap-2">
+            {canApprove && (
+              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyToExistingOnSave}
+                  onChange={(e) => setApplyToExistingOnSave(e.target.checked)}
+                  className="rounded accent-emerald-600"
+                />
+                <span>اعمال هم‌زمان روی کدهای موجود</span>
+              </label>
+            )}
+            <ErpButton variant="secondary" size="sm" onClick={() => void loadConfig()} disabled={loading || saving}>
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               بروزرسانی
             </ErpButton>
             {canApprove && (
               <ErpButton variant="primary" size="sm" onClick={() => void handleSave()} disabled={saving}>
                 <Save className="w-4 h-4" />
-                {saving ? 'در حال ذخیره...' : 'ذخیره الگوی کدینگ'}
+                {saving ? 'در حال ذخیره و اعمال...' : 'ذخیره الگوی کدینگ'}
               </ErpButton>
             )}
           </div>
@@ -369,28 +402,28 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                 onClick={() => applyPreset('iranian_std')}
                 className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 cursor-pointer"
               >
-                استاندارد ایرانی (۱ ← ۱۱ ← ۱۱۰۱)
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset('two_digit_kol')}
-                className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 cursor-pointer"
-              >
-                کل ۲رقمی (۱ ← ۱۰۱ ← ۱۰۱۰۱)
+                پیوسته ساده (۱ ← ۱۱ ← ۱۱۱)
               </button>
               <button
                 type="button"
                 onClick={() => applyPreset('hyphenated')}
                 className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 cursor-pointer"
               >
-                خط‌تیره‌دار (۱-۰۱-۰۰۱)
+                خط‌تیره‌دار (۱ ← ۱-۱ ← ۱-۱-۱)
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPreset('dotted')}
+                className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 cursor-pointer"
+              >
+                نقطه‌دار (۱ ← ۱.۱ ← ۱.۱.۱)
               </button>
               <button
                 type="button"
                 onClick={() => applyPreset('independent_numeric')}
                 className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 cursor-pointer"
               >
-                مستقل عددی
+                مستقل عددی (۱ ← ۱۰۱ ← ۱۰۰۱)
               </button>
             </div>
           )}
@@ -434,7 +467,6 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                 <th className="py-2.5 px-2 font-bold">روش شماره‌گذاری</th>
                 <th className="py-2.5 px-2 font-bold">پیشوند اختیاری</th>
                 <th className="py-2.5 px-2 font-bold">جداکننده</th>
-                <th className="py-2.5 px-2 font-bold">تعداد ارقام</th>
                 <th className="py-2.5 px-2 font-bold">شماره شروع</th>
                 <th className="py-2.5 px-2 font-bold">گام افزایش</th>
                 <th className="py-2.5 px-3 font-bold">نمونه کد تولیدی</th>
@@ -501,17 +533,6 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                           </option>
                         ))}
                       </select>
-                    </td>
-                    <td className="py-2 px-2">
-                      <input
-                        type="number"
-                        min={1}
-                        max={8}
-                        disabled={!canApprove}
-                        value={rule.padLength}
-                        onChange={(e) => updateAccountRule(row.field, { padLength: Number(e.target.value) || 1 })}
-                        className="w-14 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
-                      />
                     </td>
                     <td className="py-2 px-2">
                       <input
@@ -598,7 +619,7 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
 
         {draft.subledger.strategy === 'unified' ? (
           <div className="p-4">
-            <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 items-end text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 items-end text-xs">
               <div>
                 <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">پیشوند (خالی = عددی)</label>
                 <input
@@ -625,18 +646,6 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">طول رقم</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  disabled={!canApprove}
-                  value={draft.subledger.unified.padLength}
-                  onChange={(e) => updateUnifiedSubRule({ padLength: Number(e.target.value) || 4 })}
-                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
-                />
               </div>
               <div>
                 <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">شماره شروع</label>
@@ -684,7 +693,6 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                   <th className="py-2.5 px-3 font-bold">نوع تفصیلی</th>
                   <th className="py-2.5 px-2 font-bold">پیشوند (خالی = عددی)</th>
                   <th className="py-2.5 px-2 font-bold">جداکننده</th>
-                  <th className="py-2.5 px-2 font-bold">طول رقم</th>
                   <th className="py-2.5 px-2 font-bold">شماره شروع</th>
                   <th className="py-2.5 px-2 font-bold">گام</th>
                   <th className="py-2.5 px-3 font-bold">پیش‌نمایش</th>
@@ -724,17 +732,6 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                             </option>
                           ))}
                         </select>
-                      </td>
-                      <td className="py-1.5 px-2">
-                        <input
-                          type="number"
-                          min={1}
-                          max={10}
-                          disabled={!canApprove}
-                          value={rule.padLength}
-                          onChange={(e) => updatePerTypeSubRule(key, { padLength: Number(e.target.value) || 4 })}
-                          className="w-14 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
-                        />
                       </td>
                       <td className="py-1.5 px-2">
                         <input

@@ -177,37 +177,37 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   ErpDocumentType,
   { prefix: string; separator: string; padLength: number; startNumber: number; scopeMode: 'branch_period' | 'branch_global' }
 > = {
-  sale_invoice: { prefix: 'POS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  online_order: { prefix: 'ONL', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_global' },
-  purchase_invoice: { prefix: 'PI', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  purchase_receipt: { prefix: 'GRN', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  inventory_issue: { prefix: 'ISS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  warehouse_transfer: { prefix: 'TRF', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  journal_voucher: { prefix: 'JV', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  production_order: { prefix: 'PRD', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  production_receipt: { prefix: 'PRC', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  daily_production_order: { prefix: 'DPO', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  stock_count: { prefix: 'STK', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  waste_surplus: { prefix: 'WSP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  waste_sale_invoice: { prefix: 'WSL', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  expense_voucher: { prefix: 'EXP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  item_catalog: { prefix: 'ITM', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
-  product_catalog: { prefix: 'PRO', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
-  customer_profile: { prefix: 'CUS', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
-  supplier_profile: { prefix: 'SUP', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
-  customer_order: { prefix: 'ORD', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  procurement_order: { prefix: 'PO', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_receipt: { prefix: 'RCV', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_payment: { prefix: 'PAY', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_barter: { prefix: 'BTR', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_barter_contract: { prefix: 'CTR', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_settlement: { prefix: 'SET', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_shift_closeout: { prefix: 'CLS', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
-  treasury_cash_drawer: { prefix: 'CSH', separator: '-', padLength: 3, startNumber: 1, scopeMode: 'branch_global' },
-  treasury_cashier: { prefix: 'CSHR', separator: '-', padLength: 3, startNumber: 1, scopeMode: 'branch_global' },
-  personnel_code: { prefix: 'EMP', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
-  personnel_settlement: { prefix: 'PSET', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
-  stock_count_audit: { prefix: 'AUD', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
+  sale_invoice: { prefix: 'POS', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  online_order: { prefix: 'ONL', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  purchase_invoice: { prefix: 'PI', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  purchase_receipt: { prefix: 'GRN', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  inventory_issue: { prefix: 'ISS', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  warehouse_transfer: { prefix: 'TRF', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  journal_voucher: { prefix: 'JV', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  production_order: { prefix: 'PRD', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  production_receipt: { prefix: 'PRC', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  daily_production_order: { prefix: 'DPO', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  stock_count: { prefix: 'STK', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  waste_surplus: { prefix: 'WSP', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  waste_sale_invoice: { prefix: 'WSL', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  expense_voucher: { prefix: 'EXP', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  item_catalog: { prefix: 'ITM', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  product_catalog: { prefix: 'PRO', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  customer_profile: { prefix: 'CUS', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  supplier_profile: { prefix: 'SUP', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  customer_order: { prefix: 'ORD', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  procurement_order: { prefix: 'PO', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_receipt: { prefix: 'RCV', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_payment: { prefix: 'PAY', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_barter: { prefix: 'BTR', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_barter_contract: { prefix: 'CTR', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_settlement: { prefix: 'SET', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_shift_closeout: { prefix: 'CLS', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_cash_drawer: { prefix: 'CSH', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  treasury_cashier: { prefix: 'CSHR', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  personnel_code: { prefix: 'EMP', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
+  personnel_settlement: { prefix: 'PSET', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  stock_count_audit: { prefix: 'AUD', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
 };
 
 export interface ErpDocSequenceConfig {
@@ -256,7 +256,7 @@ function getCurrentJalaliYearEn(): string {
 export function formatDocumentNumber(params: {
   prefix: string;
   separator?: string;
-  padLength: number;
+  padLength?: number;
   sequenceNumber: number;
   jalaliYear?: string;
 }): string {
@@ -264,9 +264,8 @@ export function formatDocumentNumber(params: {
   const rawPrefix = String(params.prefix || 'DOC').trim().toUpperCase();
   const prefix = rawPrefix.replace(/\{YEAR\}/gi, year);
   const sep = params.separator ?? '-';
-  const pad = Math.min(12, Math.max(1, Math.round(params.padLength || 5)));
   const num = Math.max(1, Math.floor(params.sequenceNumber || 1));
-  return `${prefix}${sep}${String(num).padStart(pad, '0')}`;
+  return `${prefix}${sep}${String(num)}`;
 }
 
 // ============================================================================
@@ -359,17 +358,17 @@ export const COA_SUBLEDGER_KEYS: CoaSubledgerKey[] = [
 ];
 
 export const DEFAULT_COA_SUBLEDGER_BY_TYPE: Record<CoaSubledgerKey, CoaSubledgerTypeRule> = {
-  customer: { prefix: 'CUS', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  supplier: { prefix: 'SUP', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  bank: { prefix: 'BNK', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  cash: { prefix: 'CSH', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  pos: { prefix: 'POS', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  warehouse: { prefix: 'WH', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  personnel: { prefix: 'EMP', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  cost_center: { prefix: 'CC', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  shareholder: { prefix: 'SHR', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  item: { prefix: 'ITM', separator: '-', padLength: 4, startNumber: 1, step: 1 },
-  other: { prefix: 'TAF', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  customer: { prefix: 'CUS', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  supplier: { prefix: 'SUP', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  bank: { prefix: 'BNK', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  cash: { prefix: 'CSH', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  pos: { prefix: 'POS', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  warehouse: { prefix: 'WH', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  personnel: { prefix: 'EMP', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  cost_center: { prefix: 'CC', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  shareholder: { prefix: 'SHR', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  item: { prefix: 'ITM', separator: '-', padLength: 1, startNumber: 1, step: 1 },
+  other: { prefix: 'TAF', separator: '-', padLength: 1, startNumber: 1, step: 1 },
 };
 
 export function createDefaultCoaNumberingConfig(branchId: string): ErpCoaNumberingConfig {
@@ -382,11 +381,11 @@ export function createDefaultCoaNumberingConfig(branchId: string): ErpCoaNumberi
     enforceAutoCode: false,
     group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
     kol: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
-    moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
-    tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
+    moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
+    tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
     subledger: {
       strategy: 'per_type',
-      unified: { prefix: '', separator: '', padLength: 5, startNumber: 10001, step: 1 },
+      unified: { prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
       byType,
     },
     updatedBy: 'system',
@@ -423,7 +422,7 @@ function sanitizeCoaRule(
     mode,
     prefix: raw?.prefix !== undefined ? sanitizeCoaPrefix(raw.prefix) : fallback.prefix,
     separator: raw?.separator !== undefined ? sanitizeCoaSeparator(raw.separator) : fallback.separator,
-    padLength: Math.min(8, Math.max(1, Math.round(Number(raw?.padLength ?? fallback.padLength) || fallback.padLength))),
+    padLength: 1,
     startNumber: Math.max(1, Math.floor(Number(raw?.startNumber ?? fallback.startNumber) || fallback.startNumber)),
     step: Math.min(1000, Math.max(1, Math.floor(Number(raw?.step ?? fallback.step) || fallback.step))),
   };
@@ -436,7 +435,7 @@ function sanitizeSubledgerRule(
   return {
     prefix: raw?.prefix !== undefined ? sanitizeCoaPrefix(raw.prefix) : fallback.prefix,
     separator: raw?.separator !== undefined ? sanitizeCoaSeparator(raw.separator) : fallback.separator,
-    padLength: Math.min(10, Math.max(1, Math.round(Number(raw?.padLength ?? fallback.padLength) || fallback.padLength))),
+    padLength: 1,
     startNumber: Math.max(1, Math.floor(Number(raw?.startNumber ?? fallback.startNumber) || fallback.startNumber)),
     step: Math.min(1000, Math.max(1, Math.floor(Number(raw?.step ?? fallback.step) || fallback.step))),
   };
@@ -494,10 +493,7 @@ export function formatCoaAccountCode(
   sequenceNumber: number,
   parentCode?: string | null
 ): string {
-  const numStr = String(Math.max(1, Math.floor(sequenceNumber))).padStart(
-    Math.min(8, Math.max(1, Math.round(rule.padLength || 1))),
-    '0'
-  );
+  const numStr = String(Math.max(1, Math.floor(sequenceNumber)));
   const sep = rule.separator || '';
   const prefix = rule.prefix || '';
   const cleanParent = normalizeAsciiDigits(parentCode || '');
@@ -587,10 +583,7 @@ export function formatCoaSubledgerCode(
   rule: CoaSubledgerTypeRule,
   sequenceNumber: number
 ): string {
-  const numStr = String(Math.max(1, Math.floor(sequenceNumber))).padStart(
-    Math.min(10, Math.max(1, Math.round(rule.padLength || 4))),
-    '0'
-  );
+  const numStr = String(Math.max(1, Math.floor(sequenceNumber)));
   const prefix = rule.prefix || '';
   const sep = prefix ? rule.separator || '' : '';
   return prefix ? `${prefix}${sep}${numStr}` : numStr;

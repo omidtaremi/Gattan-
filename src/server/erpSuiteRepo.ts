@@ -215,7 +215,7 @@ export async function listDocSequenceConfigs(
       savedMap.set(r.doc_type as ErpDocumentType, {
         prefix: String(r.prefix),
         separator: String(r.separator ?? '-'),
-        padLength: Number(r.pad_length || 5),
+        padLength: 1,
         startNumber: Number(r.start_number || 1),
         scopeMode: r.scope_mode === 'branch_global' ? 'branch_global' : 'branch_period',
         updatedBy: String(r.updated_by || 'system'),
@@ -238,7 +238,7 @@ export async function listDocSequenceConfigs(
     const saved = savedMap.get(docType);
     const prefix = saved?.prefix || def.prefix;
     const separator = saved?.separator ?? def.separator;
-    const padLength = saved?.padLength || def.padLength;
+    const padLength = 1;
     const startNumber = saved?.startNumber || def.startNumber;
     const scopeMode: 'branch_period' | 'branch_global' = saved?.scopeMode || def.scopeMode;
     const effectivePeriodKey = scopeMode === 'branch_global' ? '__global__' : periodId;
@@ -284,7 +284,7 @@ export async function saveDocSequenceConfig(
   const prefix = clampStr(payload.prefix, 24).replace(/[^A-Za-z0-9\u0600-\u06FF_{}-]/g, '');
   if (!prefix) throw new Error('پیشوند شماره سند نمی‌تواند خالی باشد.');
   const separator = clampStr(payload.separator ?? '-', 3);
-  const padLength = Math.min(12, Math.max(1, Math.round(Number(payload.padLength || 5))));
+  const padLength = 1;
   const startNumber = Math.max(1, Math.floor(Number(payload.startNumber || 1)));
   const scopeMode = payload.scopeMode === 'branch_global' ? 'branch_global' : 'branch_period';
 
@@ -4309,7 +4309,7 @@ export async function resequenceServerDocuments(
   const currentCfg = configs.find((c) => c.docType === payload.docType)!;
   const prefix = clampStr(payload.prefix ?? currentCfg.prefix, 24).replace(/[^A-Za-z0-9\u0600-\u06FF_{}-]/g, '') || currentCfg.prefix;
   const separator = clampStr(payload.separator ?? currentCfg.separator, 3);
-  const padLength = Math.min(12, Math.max(1, Math.round(Number(payload.padLength ?? currentCfg.padLength ?? 5))));
+  const padLength = 1;
   const startNumber = Math.max(1, Math.floor(Number(payload.startNumber ?? currentCfg.startNumber ?? 1)));
   const dryRun = Boolean(payload.dryRun);
   const docType = payload.docType;
@@ -4668,46 +4668,93 @@ export async function resequenceServerDocuments(
     let cascadedRefsCount = 0;
     const cascadedTargets: string[] = [];
 
-    // Phase 1: Stage primary document numbers to temporary unique values to prevent unique-constraint collisions
-    for (let i = 0; i < changedRows.length; i++) {
-      const ch = changedRows[i];
-      await client.query(
-        `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
-        [spec.integerNo ? -(1_000_000 + i) : `__RSQ_${stageToken}_${i}`, ch.id, branchId]
-      );
+    const CHUNK_SIZE = 1000;
+
+    // Phase 1: Stage primary document numbers to temporary unique values in batched UNNEST chunks
+    for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
+      const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
+      const ids = slice.map((ch) => ch.id);
+      if (spec.integerNo) {
+        const temps = slice.map((_, idx) => -(1_000_000 + offset + idx));
+        await client.query(
+          `UPDATE ${spec.table} AS t
+           SET ${spec.noCol} = v.tmp_no
+           FROM UNNEST($1::text[], $2::int[]) AS v(id, tmp_no)
+           WHERE t.id = v.id AND t.branch_id = $3`,
+          [ids, temps, branchId]
+        );
+      } else {
+        const temps = slice.map((_, idx) => `__RSQ_${stageToken}_${offset + idx}`);
+        await client.query(
+          `UPDATE ${spec.table} AS t
+           SET ${spec.noCol} = v.tmp_no
+           FROM UNNEST($1::text[], $2::text[]) AS v(id, tmp_no)
+           WHERE t.id = v.id AND t.branch_id = $3`,
+          [ids, temps, branchId]
+        );
+      }
     }
 
-    // Phase 2: Assign final formatted numbers on primary table
-    for (const ch of changedRows) {
-      await client.query(
-        `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
-        [spec.integerNo ? ch.seqNum : ch.newNo, ch.id, branchId]
-      );
+    // Phase 2: Assign final formatted numbers on primary table in batched UNNEST chunks
+    for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
+      const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
+      const ids = slice.map((ch) => ch.id);
+      if (spec.integerNo) {
+        const finals = slice.map((ch) => ch.seqNum);
+        await client.query(
+          `UPDATE ${spec.table} AS t
+           SET ${spec.noCol} = v.new_no
+           FROM UNNEST($1::text[], $2::int[]) AS v(id, new_no)
+           WHERE t.id = v.id AND t.branch_id = $3`,
+          [ids, finals, branchId]
+        );
+      } else {
+        const finals = slice.map((ch) => ch.newNo);
+        await client.query(
+          `UPDATE ${spec.table} AS t
+           SET ${spec.noCol} = v.new_no
+           FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+           WHERE t.id = v.id AND t.branch_id = $3`,
+          [ids, finals, branchId]
+        );
+      }
     }
 
-    // Phase 3: Cascade updated numbers across every referencing table (two-phase staging per table with SAVEPOINT safety)
+    // Phase 3: Cascade updated numbers across every referencing table (batched two-phase staging with SAVEPOINT safety)
+    const cascadePairs = changedRows
+      .map((ch, idx) => ({ oldNo: ch.oldNo, newNo: ch.newNo, stageNo: `__RSQC_${stageToken}_${idx}` }))
+      .filter((p) => Boolean(p.oldNo));
+
     for (let cIdx = 0; cIdx < spec.cascades.length; cIdx++) {
       const cas = spec.cascades[cIdx];
       const sp = `sp_cas_${cIdx}`;
       await client.query(`SAVEPOINT ${sp}`);
       try {
         let tblCount = 0;
-        for (let i = 0; i < changedRows.length; i++) {
-          const ch = changedRows[i];
-          if (!ch.oldNo) continue;
+        for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
+          const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
+          const oldNos = slice.map((p) => p.oldNo);
+          const stageNos = slice.map((p) => p.stageNo);
           const r1 = await client.query(
-            `UPDATE ${cas.table} SET ${cas.col} = $1 WHERE branch_id = $2 AND ${cas.col} = $3`,
-            [`__RSQC_${stageToken}_${i}`, branchId, ch.oldNo]
+            `UPDATE ${cas.table} AS t
+             SET ${cas.col} = v.stage_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, stage_no)
+             WHERE t.branch_id = $3 AND t.${cas.col} = v.old_no`,
+            [oldNos, stageNos, branchId]
           );
           tblCount += Number(r1.rowCount || 0);
         }
         if (tblCount > 0) {
-          for (let i = 0; i < changedRows.length; i++) {
-            const ch = changedRows[i];
-            if (!ch.oldNo) continue;
+          for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
+            const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
+            const stageNos = slice.map((p) => p.stageNo);
+            const newNos = slice.map((p) => p.newNo);
             await client.query(
-              `UPDATE ${cas.table} SET ${cas.col} = $1 WHERE branch_id = $2 AND ${cas.col} = $3`,
-              [ch.newNo, branchId, `__RSQC_${stageToken}_${i}`]
+              `UPDATE ${cas.table} AS t
+               SET ${cas.col} = v.new_no
+               FROM UNNEST($1::text[], $2::text[]) AS v(stage_no, new_no)
+               WHERE t.branch_id = $3 AND t.${cas.col} = v.stage_no`,
+              [stageNos, newNos, branchId]
             );
           }
           cascadedRefsCount += tblCount;

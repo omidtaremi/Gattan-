@@ -578,6 +578,64 @@ async function startServer() {
     }
   });
 
+  // 1-fast. Combined Boot Probe (Status + Branches + Optional Session User in 1 HTTP roundtrip)
+  app.get('/api/boot', async (req: Request, res: Response) => {
+    try {
+      const branchId = extractBranchId(req);
+      const token = extractToken(req);
+      const status = await getPostgresStatus(branchId, { light: true });
+
+      if (status.mode !== 'postgres' || !status.connected) {
+        res.json({
+          ok: true,
+          status,
+          publicBranches: [],
+          publicUsers: [],
+          user: null,
+          branches: [],
+          sessionInvalid: false,
+        });
+        return;
+      }
+
+      const allowPubUsers = !isProductionEnv || String(process.env.ALLOW_PUBLIC_USER_LIST || '').toLowerCase() === 'true';
+      const [publicBranches, publicUsers, user] = await Promise.all([
+        getPublicBranchesFromPg().catch(() => []),
+        allowPubUsers ? getPublicUsersFromPg().catch(() => []) : Promise.resolve([]),
+        token ? getSessionUserFromPg(token).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      const branches = user
+        ? await getBranchesWithStatusFromPg(user, { light: true }).catch(() => [])
+        : [];
+
+      res.json({
+        ok: true,
+        status,
+        publicBranches,
+        publicUsers,
+        user,
+        branches,
+        sessionInvalid: Boolean(token && !user),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        status: {
+          mode: 'local',
+          configured: false,
+          connected: false,
+          error: err?.message || 'Boot error',
+        },
+        publicBranches: [],
+        publicUsers: [],
+        user: null,
+        branches: [],
+        sessionInvalid: false,
+      });
+    }
+  });
+
   // 1a. Public Branches List (for LoginScreen selector)
   app.get('/api/branches/public', async (_req: Request, res: Response) => {
     if (!isPostgresModeActive()) {

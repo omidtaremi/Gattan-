@@ -104,9 +104,8 @@ import {
   downloadEmergencyOutboxJson,
 } from './services/offlineOutbox';
 import {
+  fetchBootBundle,
   fetchPostgresStatus,
-  fetchPublicUsers,
-  fetchPublicBranches,
   fetchBranches,
   fetchCurrentUser,
   getCachedAuthUser,
@@ -1226,7 +1225,19 @@ function ErpApplication({
             latestDbRef.current = merged;
             collectionVersionsRef.current = combinedVersions;
             setDb(merged);
-            await persistBranchDbAndMetaAtomically(targetBranchId, merged, combinedVersions, true);
+            if (changedKeys.length > 0) {
+              // Persist updated local cache in background so dashboard renders immediately
+              void persistBranchDbAndMetaAtomically(targetBranchId, merged, combinedVersions, true);
+            } else {
+              // Zero deltas changed on server: only refresh lightweight sync metadata without rewriting the full DB blob
+              void saveBranchSyncMetaToIDB(targetBranchId, {
+                branchId: targetBranchId,
+                versions: { ...combinedVersions },
+                hydratedFull: true,
+                lastSyncedAt: new Date().toISOString(),
+                cacheVersion: BRANCH_SYNC_META_CACHE_VERSION,
+              }).catch(() => {});
+            }
             setShowLocalMigrationBanner(false);
             setPgSyncState('synced');
             setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
@@ -1350,7 +1361,7 @@ function ErpApplication({
       latestDbRef.current = merged;
       collectionVersionsRef.current = res.versions || {};
       setDb(merged);
-      await persistBranchDbAndMetaAtomically(
+      void persistBranchDbAndMetaAtomically(
         targetBranchId,
         merged,
         res.versions || {},
@@ -1847,8 +1858,14 @@ function ErpApplication({
 
     if (isPg) {
       try {
+        const alreadyConnectedToBranch =
+          serverStatus?.mode === 'postgres' &&
+          serverStatus?.connected &&
+          serverStatus?.branchId === targetBranch;
         const [status, bRes] = await Promise.all([
-          fetchPostgresStatus(targetBranch, { light: true }),
+          alreadyConnectedToBranch
+            ? Promise.resolve(serverStatus!)
+            : fetchPostgresStatus(targetBranch, { light: true }),
           fetchBranches({ light: true }),
         ]);
         setServerStatus(status);
@@ -1885,7 +1902,9 @@ function ErpApplication({
             : prev
         );
 
-        const hydrationRes = await hydrateFromPostgres(user, null, targetBranch, {
+        const warmFallbackDb =
+          targetBranch === activeBranchIdRef.current ? latestDbRef.current : null;
+        const hydrationRes = await hydrateFromPostgres(user, warmFallbackDb, targetBranch, {
           onStage: (stage, detail, progress) => {
             setPostLoginLoading((prev) =>
               prev
@@ -2051,7 +2070,7 @@ function ErpApplication({
     };
   }, [isMobileMenuOpen]);
 
-  // 1. Parallelized Fast Boot (IndexedDB + Outbox + Light Postgres Status + Auth in parallel; Offline Recovery supported)
+  // 1. Ultra-Fast Single-Roundtrip Boot (/api/boot first; never block LoginScreen or auth check on heavy IndexedDB load)
   useEffect(() => {
     let isMounted = true;
 
@@ -2061,37 +2080,32 @@ function ErpApplication({
       setActiveBranchIdState(initialBranch);
       setSyncBranchId(initialBranch);
 
-      // Kick off local IDB load & network probes simultaneously (eliminating boot waterfall)
-      const localLoadPromise = loadDatabaseAsync(initialBranch).catch((err) => {
-        console.warn('Fallback load on boot:', err);
-        return loadDatabase(initialBranch);
+      // Fire single combined server boot probe & lightweight outbox check in parallel;
+      // defer full IndexedDB read so LoginScreen / PostLoginLoading renders in <100ms!
+      const bootBundlePromise = fetchBootBundle(initialBranch);
+      const outboxPromise = loadOfflineOutboxFromIDB(initialBranch).catch(() => null);
+      let localLoadStarted: Promise<AppDatabase> | null = null;
+      const ensureLocalLoad = () => {
+        if (!localLoadStarted) {
+          localLoadStarted = loadDatabaseAsync(initialBranch).catch((err) => {
+            console.warn('Fallback load on boot:', err);
+            return loadDatabase(initialBranch);
+          });
+        }
+        return localLoadStarted;
+      };
+
+      outboxPromise.then((existingOutbox) => {
+        if (isMounted && existingOutbox) {
+          setPendingOutboxCount(countOutboxPendingOperations(existingOutbox));
+        }
       });
-      const outboxPromise = loadOfflineOutboxFromIDB(initialBranch);
-      const statusPromise = fetchPostgresStatus(initialBranch, { light: true });
-      const pubUsersPromise = fetchPublicUsers();
-      const pubBranchesPromise = fetchPublicBranches();
-      const sessionUserPromise = fetchCurrentUser();
-
-      const [loadedLocal, existingOutbox] = await Promise.all([localLoadPromise, outboxPromise]);
-      if (!isMounted) return;
-
-      latestDbRef.current = loadedLocal;
-      lastSyncedDbRef.current = loadedLocal;
-      setDb(loadedLocal);
-      setPendingOutboxCount(countOutboxPendingOperations(existingOutbox));
-
-      if (loadedLocal && loadedLocal.periods && loadedLocal.periods.length > 0) {
-        selectActivePeriod(resolveValidPeriodIdForBranch(loadedLocal, initialBranch), initialBranch);
-      }
 
       try {
-        const [status, pubUsers, pubBranches, activeSessionUser] = await Promise.all([
-          statusPromise,
-          pubUsersPromise,
-          pubBranchesPromise,
-          sessionUserPromise,
-        ]);
+        const bootBundle = await bootBundlePromise;
         if (!isMounted || manualLoginStartedRef.current) return;
+
+        const { status, publicUsers: pubUsers, publicBranches: pubBranches, user: activeSessionUser, branches: authBranches } = bootBundle;
         setServerStatus(status);
 
         if (status.mode === 'postgres' && status.connected) {
@@ -2109,157 +2123,189 @@ function ErpApplication({
               }))
             );
           }
-          if (activeSessionUser) {
-            const bRes = await fetchBranches({ light: true });
-            const availableList =
-              bRes.ok && bRes.branches.length > 0
-                ? bRes.branches
-                : pubBranches.length > 0
-                ? pubBranches.map((b) => ({
-                    id: b.id,
-                    slug: b.slug,
-                    name: b.name,
-                    dbName: b.isDefault ? (status.databaseName || 'gatan_erp') : `gatan_${b.slug.replace(/-/g, '_')}`,
-                    isDefault: b.isDefault,
-                    isActive: b.isActive,
-                    createdAt: '',
-                  }))
-                : DEFAULT_BRANCHES;
-            if (!isMounted || manualLoginStartedRef.current) return;
-            setBranches(availableList);
 
-            const allowedForSession = getAllowedBranches(
-              activeSessionUser,
-              availableList.filter((b) => b.isActive !== false)
-            );
-            const resolvedBranchId = allowedForSession.some((b) => b.id === initialBranch)
-              ? initialBranch
-              : allowedForSession[0]?.id || DEFAULT_BRANCH_ID;
-            if (resolvedBranchId !== initialBranch) {
-              applyActiveBranchSelection(resolvedBranchId);
-              const refreshedStatus = await fetchPostgresStatus(resolvedBranchId, { light: true });
-              if (!isMounted || manualLoginStartedRef.current) return;
-              setServerStatus(refreshedStatus);
-            }
-
-            const sessionUserFullName =
-              activeSessionUser.fullName || activeSessionUser.name || activeSessionUser.username;
-            const resolvedBranchTitle =
-              availableList.find((b) => b.id === resolvedBranchId)?.name || resolvedBranchId;
-
-            setPostLoginLoading({
-              active: true,
-              userFullName: sessionUserFullName,
-              userRole: activeSessionUser.role,
-              branchName: resolvedBranchTitle,
-              serverMode: 'postgres',
-              progress: 40,
-              statusLine: 'بازیابی نشست فعال و بارگذاری پایگاه داده...',
-              steps: advanceLoadingSteps(
-                buildInitialLoginLoadingSteps('postgres', sessionUserFullName).map((s) =>
-                  s.id === 'connect'
-                    ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchTitle}» برقرار شد` }
-                    : s
-                ),
-                'cache_outbox',
-                'بررسی حافظه محلی و صف تغییرات...'
-              ),
-              error: null,
-            });
+          if (!activeSessionUser) {
+            // Show LoginScreen immediately without waiting for heavy IndexedDB deserialization;
+            // warm local cache lazily in the background after login screen paints.
             setIsBootCheckingAuth(false);
+            setTimeout(() => {
+              if (!isMounted || manualLoginStartedRef.current) return;
+              void ensureLocalLoad().then((warmDb) => {
+                if (!isMounted || manualLoginStartedRef.current || latestDbRef.current) return;
+                latestDbRef.current = warmDb;
+                lastSyncedDbRef.current = warmDb;
+                setDb(warmDb);
+              });
+            }, 300);
+            return;
+          }
 
-            const hydrationRes = await hydrateFromPostgres(
-              activeSessionUser,
-              resolvedBranchId === initialBranch ? loadedLocal : null,
-              resolvedBranchId,
-              {
-                onStage: (stage, detail, progress) => {
-                  if (!isMounted || manualLoginStartedRef.current) return;
-                  setPostLoginLoading((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          progress: Math.max(prev.progress, progress ?? prev.progress),
-                          statusLine: detail || prev.statusLine,
-                          steps: advanceLoadingSteps(prev.steps, stage, detail),
-                        }
-                      : prev
-                  );
-                },
-              }
-            );
-            if (!isMounted || manualLoginStartedRef.current) return;
+          const availableList =
+            authBranches.length > 0
+              ? authBranches
+              : pubBranches.length > 0
+              ? pubBranches.map((b) => ({
+                  id: b.id,
+                  slug: b.slug,
+                  name: b.name,
+                  dbName: b.isDefault ? (status.databaseName || 'gatan_erp') : `gatan_${b.slug.replace(/-/g, '_')}`,
+                  isDefault: b.isDefault,
+                  isActive: b.isActive,
+                  createdAt: '',
+                }))
+              : DEFAULT_BRANCHES;
+          setBranches(availableList);
 
-            if (!hydrationRes.ok) {
-              if (hydrationRes.status === 401) {
-                setPostLoginLoading(null);
-                return;
-              }
-              const verifiedMeta = await loadBranchSyncMetaFromIDB(resolvedBranchId).catch(() => null);
-              const canContinueOffline =
-                Boolean(loadedLocal) &&
-                Boolean(verifiedMeta?.hydratedFull) &&
-                verifiedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION;
-              const errMsg =
-                hydrationRes.error ||
-                'بارگذاری داده‌ها از پایگاه داده PostgreSQL با خطا مواجه شد. لطفاً مجدداً تلاش کنید.';
-              setPostLoginLoading((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      error: errMsg,
-                      statusLine: 'بارگذاری پایگاه داده متوقف شد.',
-                      canContinueOffline,
-                      steps: advanceLoadingSteps(prev.steps, 'load_data', errMsg, true),
-                      onRetry: () => {
-                        void handleLoginSuccess(activeSessionUser, resolvedBranchId);
-                      },
-                      onContinueOffline: canContinueOffline
-                        ? () => {
-                            if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
-                              setActiveTab(getFirstAllowedTab(activeSessionUser));
-                            }
-                            setCurrentUser(activeSessionUser);
-                            setPgSyncState('offline');
-                            setPostLoginLoading(null);
-                          }
-                        : undefined,
-                      onCancel: () => setPostLoginLoading(null),
-                    }
-                  : prev
-              );
+          const allowedForSession = getAllowedBranches(
+            activeSessionUser,
+            availableList.filter((b) => b.isActive !== false)
+          );
+          const resolvedBranchId = allowedForSession.some((b) => b.id === initialBranch)
+            ? initialBranch
+            : allowedForSession[0]?.id || DEFAULT_BRANCH_ID;
+          if (resolvedBranchId !== initialBranch) {
+            applyActiveBranchSelection(resolvedBranchId);
+            void fetchPostgresStatus(resolvedBranchId, { light: true })
+              .then((refreshedStatus) => {
+                if (isMounted && !manualLoginStartedRef.current) {
+                  setServerStatus(refreshedStatus);
+                }
+              })
+              .catch(() => {});
+          }
+
+          const sessionUserFullName =
+            activeSessionUser.fullName || activeSessionUser.name || activeSessionUser.username;
+          const resolvedBranchTitle =
+            availableList.find((b) => b.id === resolvedBranchId)?.name || resolvedBranchId;
+
+          // Exit "در حال بررسی وضعیت سرور و نشست کاربری..." IMMEDIATELY and show progress UI
+          setPostLoginLoading({
+            active: true,
+            userFullName: sessionUserFullName,
+            userRole: activeSessionUser.role,
+            branchName: resolvedBranchTitle,
+            serverMode: 'postgres',
+            progress: 40,
+            statusLine: 'بازیابی نشست فعال و همگام‌سازی داده‌ها...',
+            steps: advanceLoadingSteps(
+              buildInitialLoginLoadingSteps('postgres', sessionUserFullName).map((s) =>
+                s.id === 'connect'
+                  ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchTitle}» برقرار شد` }
+                  : s
+              ),
+              'cache_outbox',
+              'بررسی حافظه محلی و صف تغییرات...'
+            ),
+            error: null,
+          });
+          setIsBootCheckingAuth(false);
+
+          const hydrationRes = await hydrateFromPostgres(
+            activeSessionUser,
+            null,
+            resolvedBranchId,
+            {
+              onStage: (stage, detail, progress) => {
+                if (!isMounted || manualLoginStartedRef.current) return;
+                setPostLoginLoading((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        progress: Math.max(prev.progress, progress ?? prev.progress),
+                        statusLine: detail || prev.statusLine,
+                        steps: advanceLoadingSteps(prev.steps, stage, detail),
+                      }
+                    : prev
+                );
+              },
+            }
+          );
+          if (!isMounted || manualLoginStartedRef.current) return;
+
+          if (!hydrationRes.ok) {
+            if (hydrationRes.status === 401) {
+              setPostLoginLoading(null);
               return;
             }
-
+            const verifiedMeta = await loadBranchSyncMetaFromIDB(resolvedBranchId).catch(() => null);
+            const fallbackLocal = latestDbRef.current || (await ensureLocalLoad().catch(() => null));
+            const canContinueOffline =
+              Boolean(fallbackLocal) &&
+              Boolean(verifiedMeta?.hydratedFull) &&
+              verifiedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION;
+            const errMsg =
+              hydrationRes.error ||
+              'بارگذاری داده‌ها از پایگاه داده PostgreSQL با خطا مواجه شد. لطفاً مجدداً تلاش کنید.';
             setPostLoginLoading((prev) =>
               prev
                 ? {
                     ...prev,
-                    progress: 100,
-                    statusLine: 'پایگاه داده آماده شد. در حال ورود به داشبورد...',
-                    steps: prev.steps.map((s) => ({
-                      ...s,
-                      status: 'done',
-                      detail:
-                        s.id === 'workspace' && hydrationRes.statsDetail
-                          ? hydrationRes.statsDetail
-                          : s.detail,
-                    })),
+                    error: errMsg,
+                    statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                    canContinueOffline,
+                    steps: advanceLoadingSteps(prev.steps, 'load_data', errMsg, true),
+                    onRetry: () => {
+                      void handleLoginSuccess(activeSessionUser, resolvedBranchId);
+                    },
+                    onContinueOffline: canContinueOffline
+                      ? () => {
+                          if (fallbackLocal && !latestDbRef.current) {
+                            latestDbRef.current = fallbackLocal;
+                            lastSyncedDbRef.current = fallbackLocal;
+                            setDb(fallbackLocal);
+                          }
+                          if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
+                            setActiveTab(getFirstAllowedTab(activeSessionUser));
+                          }
+                          setCurrentUser(activeSessionUser);
+                          setPgSyncState('offline');
+                          setPostLoginLoading(null);
+                        }
+                      : undefined,
+                    onCancel: () => setPostLoginLoading(null),
                   }
                 : prev
             );
-            if (!isMounted || manualLoginStartedRef.current) return;
-
-            if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
-              setActiveTab(getFirstAllowedTab(activeSessionUser));
-            }
-            setCurrentUser(activeSessionUser);
-            setPostLoginLoading(null);
+            return;
           }
+
+          setPostLoginLoading((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  progress: 100,
+                  statusLine: 'پایگاه داده آماده شد. در حال ورود به داشبورد...',
+                  steps: prev.steps.map((s) => ({
+                    ...s,
+                    status: 'done',
+                    detail:
+                      s.id === 'workspace' && hydrationRes.statsDetail
+                        ? hydrationRes.statsDetail
+                        : s.detail,
+                  })),
+                }
+              : prev
+          );
+          if (!isMounted || manualLoginStartedRef.current) return;
+
+          if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
+            setActiveTab(getFirstAllowedTab(activeSessionUser));
+          }
+          setCurrentUser(activeSessionUser);
+          setPostLoginLoading(null);
         } else {
+          // Local / Offline mode: load local IndexedDB store
+          const loadedLocal = await ensureLocalLoad();
+          if (!isMounted || manualLoginStartedRef.current) return;
+          latestDbRef.current = loadedLocal;
+          lastSyncedDbRef.current = loadedLocal;
+          setDb(loadedLocal);
+          if (loadedLocal && loadedLocal.periods && loadedLocal.periods.length > 0) {
+            selectActivePeriod(resolveValidPeriodIdForBranch(loadedLocal, initialBranch), initialBranch);
+          }
+
           setBranches(getLocalBranches());
-          // Offline-First Continuity: if server is unreachable during boot but user has a cached session,
-          // keep them signed into their local IndexedDB cache so work continues seamlessly!
           const cachedUser = activeSessionUser || getCachedAuthUser();
           if (cachedUser) {
             setCurrentUser(cachedUser);
@@ -2899,14 +2945,15 @@ function ErpApplication({
   };
 
 
-  // Wait for db retrieval and initial server/session probe so login form never flashes or races with active session restore
-  if (!db || isBootCheckingAuth) {
+  // Wait for initial server/session probe (never block LoginScreen on heavy IndexedDB load in Postgres mode)
+  const needsDbBeforeRender = !db && (serverMode !== 'postgres' || (Boolean(currentUser) && !postLoginLoading?.active));
+  if (isBootCheckingAuth || needsDbBeforeRender) {
     return (
       <div className="min-h-screen bg-slate-100 dark:bg-slate-900 flex items-center justify-center font-sans" dir="rtl">
         <div className="text-center space-y-3">
           <RefreshCw className="h-10 w-10 text-rose-500 animate-spin mx-auto" />
           <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
-            {!db ? 'در حال راه‌اندازی و بررسی بارگذار سامانه گاتان...' : 'در حال بررسی وضعیت سرور و نشست کاربری...'}
+            {isBootCheckingAuth ? 'در حال بررسی وضعیت سرور و نشست کاربری...' : 'در حال آماده‌سازی فضای کاری سامانه گاتان...'}
           </p>
         </div>
       </div>
@@ -2917,7 +2964,7 @@ function ErpApplication({
   if (!currentUser || postLoginLoading?.active) {
     return (
       <LoginScreen 
-        users={db.users}
+        users={db?.users || []}
         serverMode={serverMode}
         publicUsers={publicUsers}
         branches={branches}
@@ -2926,6 +2973,10 @@ function ErpApplication({
         loadingState={postLoginLoading}
       />
     );
+  }
+
+  if (!db) {
+    return null;
   }
 
   const activeBranchesList: BranchStatusItem[] = branches.filter((b) => b.isActive !== false);

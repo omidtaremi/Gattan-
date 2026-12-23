@@ -338,12 +338,87 @@ export async function fetchPostgresStatus(
   }
 }
 
+export interface BootBundleResponse {
+  status: ServerDbStatus;
+  publicBranches: Array<{ id: string; slug: string; name: string; isDefault: boolean; isActive: boolean }>;
+  publicUsers: PublicUserSummary[];
+  user: User | null;
+  branches: BranchStatusItem[];
+  offlineFallback?: boolean;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 5_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchBootBundle(branchId?: string): Promise<BootBundleResponse> {
+  const targetBranch = branchId || getSyncBranchId();
+  const requestToken = getAuthToken();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Branch-Id': targetBranch,
+  };
+  if (requestToken) {
+    headers.Authorization = `Bearer ${requestToken}`;
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      '/api/boot',
+      { method: 'GET', headers, cache: 'no-store' },
+      4_500
+    );
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object' || !data.status) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    if (data.sessionInvalid && requestToken && getAuthToken() === requestToken) {
+      clearAuthToken();
+    }
+    if (data.user) {
+      setCachedAuthUser(data.user);
+    }
+    return {
+      status: data.status as ServerDbStatus,
+      publicBranches: Array.isArray(data.publicBranches) ? data.publicBranches : [],
+      publicUsers: Array.isArray(data.publicUsers) ? data.publicUsers : [],
+      user: data.user || null,
+      branches: Array.isArray(data.branches) ? data.branches : [],
+    };
+  } catch (err: any) {
+    return {
+      status: {
+        mode: 'local',
+        configured: false,
+        connected: false,
+        error: err?.name === 'AbortError' ? 'پاسخ‌گویی سرور با تأخیر مواجه شد.' : (err?.message || 'سرور در دسترس نیست.'),
+      },
+      publicBranches: [],
+      publicUsers: [],
+      user: requestToken ? getCachedAuthUser() : null,
+      branches: [],
+      offlineFallback: true,
+    };
+  }
+}
+
 export async function fetchPublicUsers(): Promise<PublicUserSummary[]> {
   try {
-    const res = await fetch('/api/auth/public-users', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const res = await fetchWithTimeout(
+      '/api/auth/public-users',
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      5_000
+    );
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data.users) ? data.users : [];
@@ -356,10 +431,11 @@ export async function fetchPublicBranches(): Promise<
   Array<{ id: string; slug: string; name: string; isDefault: boolean; isActive: boolean }>
 > {
   try {
-    const res = await fetch('/api/branches/public', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const res = await fetchWithTimeout(
+      '/api/branches/public',
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      5_000
+    );
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data.branches) ? data.branches : [];
@@ -375,10 +451,11 @@ export async function fetchBranches(options?: { light?: boolean }): Promise<{
 }> {
   try {
     const qs = options?.light ? '?light=1' : '';
-    const res = await fetch(`/api/branches${qs}`, {
-      method: 'GET',
-      headers: authHeaders(),
-    });
+    const res = await fetchWithTimeout(
+      `/api/branches${qs}`,
+      { method: 'GET', headers: authHeaders() },
+      6_000
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) return { ok: false, branches: [], error: data.error };
     return { ok: true, branches: Array.isArray(data.branches) ? data.branches : [] };
@@ -503,13 +580,17 @@ export async function fetchCurrentUser(): Promise<User | null> {
   const requestToken = getAuthToken();
   if (!requestToken) return null;
   try {
-    const res = await fetch('/api/auth/me', {
-      method: 'GET',
-      headers: {
-        ...authHeaders(),
-        Authorization: `Bearer ${requestToken}`,
+    const res = await fetchWithTimeout(
+      '/api/auth/me',
+      {
+        method: 'GET',
+        headers: {
+          ...authHeaders(),
+          Authorization: `Bearer ${requestToken}`,
+        },
       },
-    });
+      5_000
+    );
     if (!res.ok) {
       // Only clear stored token if it is still the same expired token that triggered 401
       if (res.status === 401 && getAuthToken() === requestToken) {
