@@ -102,6 +102,7 @@ export async function saveDocSequenceConfigApi(
     padLength: number;
     startNumber: number;
     scopeMode: 'branch_period' | 'branch_global';
+    allowReset?: boolean;
   },
   branchId?: string
 ) {
@@ -121,6 +122,7 @@ export async function resequenceDocumentsApi(
     separator?: string;
     padLength?: number;
     startNumber?: number;
+    scopeMode?: 'branch_period' | 'branch_global';
   },
   branchId?: string
 ) {
@@ -142,6 +144,50 @@ export async function syncClientDocSequenceLastValueApi(
   return suiteFetch<{ ok: boolean; config: ErpDocSequenceConfig }>(
     '/api/erp-suite/doc-sequences/sync-last-value',
     { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+export async function rewindDocSequenceOnDeleteApi(
+  periodId: string,
+  payload: { docType: ErpDocumentType; remainingMax: number; deletedSeq?: number },
+  branchId?: string
+) {
+  return suiteFetch<{ ok: boolean; config: ErpDocSequenceConfig }>(
+    '/api/erp-suite/doc-sequences/rewind-on-delete',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+export async function applyClientDocCascadeApi(
+  periodId: string,
+  payload: {
+    docType: ErpDocumentType;
+    changes: Array<{ id: string; oldNo: string; newNo: string }>;
+    dryRun?: boolean;
+  },
+  branchId?: string
+) {
+  return suiteFetch<{
+    ok: boolean;
+    result: {
+      docType: ErpDocumentType;
+      dryRun: boolean;
+      cascadedRefsCount: number;
+      cascadedTargets: string[];
+    };
+  }>(
+    '/api/erp-suite/doc-sequences/client-cascade',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+export async function syncAllServerDocSequencesFromLiveDataApi(periodId: string, branchId?: string) {
+  return suiteFetch<{ ok: boolean; updated: Array<{ docType: ErpDocumentType; lastValue: number }> }>(
+    '/api/erp-suite/doc-sequences/sync-all-from-data',
+    { method: 'POST', body: JSON.stringify({ periodId }) },
     branchId
   );
 }

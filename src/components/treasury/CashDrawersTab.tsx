@@ -18,6 +18,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import { getReceiptCashDrawerInflow, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 import {
@@ -219,6 +220,10 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
           ...db,
           cashDrawers: updated
         });
+        const remainingNos = updated
+          .filter(item => !item.periodId || item.periodId === activePeriodId)
+          .map(item => item.code);
+        void rewindDocSequenceOnDelete('treasury_cash_drawer', activePeriodId, d.code, remainingNos);
       }
     );
   };

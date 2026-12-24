@@ -23,6 +23,7 @@ import {
 import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations.ts';
 import {
   allocateFormattedDocumentNumber,
+  applyClientDocCascadeInPg,
   bulkProcessInventoryMovements,
   bulkProcessPosInvoices,
   bulkProcessPurchaseInvoices,
@@ -56,9 +57,11 @@ import {
   resequenceCoaCodes,
   resequenceServerDocuments,
   reversePurchaseInvoice,
+  rewindDocSequenceOnDelete,
   saveCoaNumberingConfig,
   saveCounterpartyPolicy,
   saveDocSequenceConfig,
+  syncAllServerDocSequencesFromLiveData,
   syncClientDocSequenceLastValue,
   updateProductionOrderStatus,
 } from './erpSuiteRepo.ts';
@@ -216,6 +219,50 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, config });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی شمارنده اسناد' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/rewind-on-delete',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const config = await rewindDocSequenceOnDelete(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در بازتنظیم شمارنده پس از حذف سند' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/client-cascade',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await applyClientDocCascadeInPg(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در اصلاح ارجاعات سروری اسناد پایه' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/sync-all-from-data',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await syncAllServerDocSequencesFromLiveData(branchOf(req), getPeriodId(req), req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی شمارنده‌ها با اسناد واقعی' });
       }
     }
   );

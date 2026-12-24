@@ -75,7 +75,7 @@ export const DEFAULT_DAILY_BACKUP_SETTINGS: DailyBackupSettings = {
   autoBackupEnabled: true,
   autoDownloadFile: true,
   scheduledHour: 0,
-  retentionDays: 30,
+  retentionDays: 7,
   lastBackupDate: '',
   lastBackupTime: '',
 };
@@ -151,7 +151,7 @@ export async function saveDailyBackupSettings(
     ...current,
     ...next,
     scheduledHour: Math.min(23, Math.max(0, Number(next.scheduledHour ?? current.scheduledHour) || 0)),
-    retentionDays: Math.min(90, Math.max(3, Number(next.retentionDays ?? current.retentionDays) || 30)),
+    retentionDays: Math.min(90, Math.max(1, Number(next.retentionDays ?? current.retentionDays) || 7)),
   };
   try {
     const db = await getGatanIDB();
@@ -660,6 +660,7 @@ export interface ServerBackupScheduleConfig {
   enabled30mOnChange: boolean;
   retentionDailyDays: number;
   retention30mDays: number;
+  logRetentionDays?: number;
   allActiveBranches: boolean;
   includeRawSyncTables?: boolean;
 }
@@ -1031,4 +1032,105 @@ export async function pruneExpiredServerBackupsApi(): Promise<{
     return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
 }
+
+export interface DbLighteningCategory {
+  id: string;
+  label: string;
+  description: string;
+  tableName: string;
+  eligibleRows: number;
+  estimatedBytes: number;
+  tableBytes: number;
+  deadTuples: number;
+  isLog: boolean;
+}
+
+export interface DbTableDiskStat {
+  tableName: string;
+  totalBytes: number;
+  rowEstimate: number;
+  deadTuples: number;
+  category: 'preserved_raw' | 'logs' | 'core_erp' | 'bloat_temp' | 'other';
+}
+
+export interface DbLighteningPreview {
+  branchId: string;
+  branchName: string;
+  postgresActive: boolean;
+  logRetentionDays: number;
+  backupRetentionDays: number;
+  totalDatabaseBytes: number;
+  totalEligibleRows: number;
+  totalEstimatedReclaimBytes: number;
+  totalDeadTuples: number;
+  categories: DbLighteningCategory[];
+  topTables: DbTableDiskStat[];
+  preservedRawStats: Array<{ tableName: string; rowEstimate: number; totalBytes: number }>;
+}
+
+export interface DbLighteningExecuteResult {
+  branchId: string;
+  logRetentionDays: number;
+  beforeDatabaseBytes: number;
+  afterDatabaseBytes: number;
+  freedBytes: number;
+  totalDeletedRows: number;
+  prunedBackupsRemoved: number;
+  ranVacuumAnalyze: boolean;
+  vacuumedTables: string[];
+  details: Array<{ id: string; label: string; deletedRows: number }>;
+}
+
+export async function previewDatabaseLighteningApi(
+  logRetentionDays?: number
+): Promise<{
+  ok: boolean;
+  preview?: DbLighteningPreview;
+  scheduler?: ServerBackupSchedulerStatus;
+  error?: string;
+}> {
+  try {
+    const qs = logRetentionDays ? `?logRetentionDays=${encodeURIComponent(String(logRetentionDays))}` : '';
+    const res = await fetch(`/api/server-backups/db-maintenance/preview${qs}`, {
+      headers: buildServerBackupHeaders(false),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: await formatNonJsonServerError(res, 'بررسی وضعیت سبک‌سازی دیتابیس') };
+    }
+    const data = await res.json();
+    return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در بررسی وضعیت دیتابیس' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
+  }
+}
+
+export async function executeDatabaseLighteningApi(options?: {
+  logRetentionDays?: number;
+  selectedRuleIds?: string[];
+  pruneExpiredBackups?: boolean;
+  runVacuumAnalyze?: boolean;
+}): Promise<{
+  ok: boolean;
+  result?: DbLighteningExecuteResult;
+  scheduler?: ServerBackupSchedulerStatus;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/server-backups/db-maintenance/execute', {
+      method: 'POST',
+      headers: buildServerBackupHeaders(true),
+      body: JSON.stringify(options || {}),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: await formatNonJsonServerError(res, 'سبک‌سازی دیتابیس') };
+    }
+    const data = await res.json();
+    return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در اجرای سبک‌سازی دیتابیس' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
+  }
+}
+
 

@@ -32,12 +32,15 @@ import {
   type ErpResequenceSample,
 } from '../../shared/erpSuite';
 import {
+  applyClientDocCascadeApi,
   fetchDocSequenceConfigs,
   resequenceDocumentsApi,
   saveDocSequenceConfigApi,
+  syncAllServerDocSequencesFromLiveDataApi,
   syncClientDocSequenceLastValueApi,
 } from '../../services/erpSuiteService';
 import {
+  computeMaxDocSeqNumber,
   invalidateDocNumberingCache,
   primeDocNumberingCache,
 } from '../../services/documentNumberingClient';
@@ -57,6 +60,135 @@ interface Props {
 
 type FilterMode = 'all' | 'server' | 'client' | ErpDocumentCategory;
 
+interface ClientDocChange {
+  id: string;
+  oldNo: string;
+  newNo: string;
+}
+
+function getClientCollectionMaxSeq(
+  db: AppDatabase,
+  activePeriodId: string,
+  docType: ErpDocumentType,
+  branchId?: string
+): number | null {
+  switch (docType) {
+    case 'item_catalog':
+      return computeMaxDocSeqNumber(docType, activePeriodId, (db.items || []).filter((x) => x.periodId === activePeriodId).map((x) => x.code), branchId);
+    case 'product_catalog':
+      return computeMaxDocSeqNumber(docType, activePeriodId, (db.products || []).filter((x) => x.periodId === activePeriodId).map((x) => x.code), branchId);
+    case 'customer_profile':
+      return computeMaxDocSeqNumber(docType, activePeriodId, (db.customers || []).filter((x) => x.periodId === activePeriodId).map((x) => x.code), branchId);
+    case 'supplier_profile':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.suppliers || []).filter((x) => x.periodId === activePeriodId).map((x) => x.code || x.accountingCode),
+        branchId
+      );
+    case 'customer_order':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.customerProductionOrders || []).filter((x) => x.periodId === activePeriodId).map((x) => x.orderNumber),
+        branchId
+      );
+    case 'procurement_order':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.procurementOrders || []).filter((x) => x.periodId === activePeriodId).map((x) => x.orderNo),
+        branchId
+      );
+    case 'treasury_receipt':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.treasuryReceipts || []).filter((x) => x.periodId === activePeriodId).map((x) => x.receiptNo),
+        branchId
+      );
+    case 'treasury_payment':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.treasuryPayments || []).filter((x) => x.periodId === activePeriodId).map((x) => x.paymentNo),
+        branchId
+      );
+    case 'treasury_barter':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.barterTransactions || []).filter((x) => x.periodId === activePeriodId).map((x) => x.barterNo),
+        branchId
+      );
+    case 'treasury_barter_contract':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.barterTransactions || []).filter((x) => x.periodId === activePeriodId).map((x) => x.contractNo),
+        branchId
+      );
+    case 'treasury_settlement':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.counterpartySettlements || []).filter((x) => x.periodId === activePeriodId).map((x) => x.settlementNo),
+        branchId
+      );
+    case 'treasury_shift_closeout':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.cashierShiftCloseouts || []).filter((x) => x.periodId === activePeriodId).map((x) => x.closeoutNo),
+        branchId
+      );
+    case 'treasury_cash_drawer':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.cashDrawers || []).filter((x) => !x.periodId || x.periodId === activePeriodId).map((x) => x.code),
+        branchId
+      );
+    case 'treasury_cashier':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.cashiers || []).filter((x) => !x.periodId || x.periodId === activePeriodId).map((x) => x.code),
+        branchId
+      );
+    case 'daily_production_order':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.dailyDepartmentOrders || []).filter((x) => x.periodId === activePeriodId).map((x) => x.orderNumber),
+        branchId
+      );
+    case 'personnel_code':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.personnel || []).filter((x) => x.periodId === activePeriodId).map((x) => x.employeeCode),
+        branchId
+      );
+    case 'personnel_settlement':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.personnelSettlements || []).filter((x) => x.periodId === activePeriodId).map((x) => x.settlementNo),
+        branchId
+      );
+    case 'stock_count_audit':
+      return computeMaxDocSeqNumber(
+        docType,
+        activePeriodId,
+        (db.stockCountAudits || []).filter((x) => x.periodId === activePeriodId).map((x) => x.auditNo),
+        branchId
+      );
+    default:
+      return null;
+  }
+}
+
 function buildClientResequencePlan(
   db: AppDatabase,
   activePeriodId: string,
@@ -64,6 +196,7 @@ function buildClientResequencePlan(
   cfg: { prefix: string; separator: string; padLength: number; startNumber: number }
 ): {
   result: ErpResequenceResult;
+  changes: ClientDocChange[];
   applyToDb: () => AppDatabase;
 } {
   const { prefix, separator, padLength, startNumber } = cfg;
@@ -72,6 +205,7 @@ function buildClientResequencePlan(
     formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: startNumber + idx });
 
   const oldToNew = new Map<string, string>();
+  const changes: ClientDocChange[] = [];
   const samples: ErpResequenceSample[] = [];
   const cascadedTargets: string[] = [];
   let affectedCount = 0;
@@ -90,6 +224,7 @@ function buildClientResequencePlan(
       idToNew.set(it.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: it.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: it.id, oldNo, newNo: nextNo });
@@ -113,6 +248,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         items: (db.items || []).map((it) =>
@@ -147,6 +283,7 @@ function buildClientResequencePlan(
       idToNew.set(p.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: p.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
@@ -166,6 +303,22 @@ function buildClientResequencePlan(
       cascadedRefsCount += formulaProdHits;
       cascadedTargets.push(`کد محصول در فرمول‌ها (${formulaProdHits})`);
     }
+    const dailyOrderHits = (db.dailyDepartmentOrders || []).filter(
+      (o) =>
+        o.periodId === activePeriodId &&
+        (o.items || []).some((it) => idToNew.has(it.productId) || (it.productCode && oldToNew.has(it.productCode)))
+    ).length;
+    if (dailyOrderHits > 0) {
+      cascadedRefsCount += dailyOrderHits;
+      cascadedTargets.push(`برنامه‌های تولید روزانه (${dailyOrderHits})`);
+    }
+    const surplusHits = (db.endOfDaySurplusRecords || []).filter(
+      (s) => s.periodId === activePeriodId && (idToNew.has(s.productId) || (s.productCode && oldToNew.has(s.productCode)))
+    ).length;
+    if (surplusHits > 0) {
+      cascadedRefsCount += surplusHits;
+      cascadedTargets.push(`سوابق مازاد پایان روز (${surplusHits})`);
+    }
 
     return {
       result: {
@@ -177,6 +330,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         products: (db.products || []).map((p) =>
@@ -192,6 +346,25 @@ function buildClientResequencePlan(
             ? { ...f, productId: oldToNew.get(String(f.productId))! }
             : f
         ),
+        dailyDepartmentOrders: (db.dailyDepartmentOrders || []).map((o) => {
+          if (o.periodId !== activePeriodId) return o;
+          const anyHit = (o.items || []).some(
+            (it) => idToNew.has(it.productId) || (it.productCode && oldToNew.has(it.productCode))
+          );
+          if (!anyHit) return o;
+          return {
+            ...o,
+            items: (o.items || []).map((it) => {
+              const nw = idToNew.get(it.productId) || (it.productCode ? oldToNew.get(it.productCode) : undefined);
+              return nw && it.productCode !== nw ? { ...it, productCode: nw } : it;
+            }),
+          };
+        }),
+        endOfDaySurplusRecords: (db.endOfDaySurplusRecords || []).map((s) => {
+          if (s.periodId !== activePeriodId) return s;
+          const nw = idToNew.get(s.productId) || (s.productCode ? oldToNew.get(s.productCode) : undefined);
+          return nw && s.productCode !== nw ? { ...s, productCode: nw } : s;
+        }),
       }),
     };
   }
@@ -206,23 +379,42 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(c.code || '');
       idToNew.set(c.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: c.id, oldNo, newNo: nextNo });
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
       if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo });
     });
+
+    const txHits = (db.salesTransactions || []).filter(
+      (t) => t.periodId === activePeriodId && t.customerCode && oldToNew.has(t.customerCode)
+    ).length;
+    if (txHits > 0) {
+      cascadedRefsCount += txHits;
+      cascadedTargets.push(`تراکنش‌های فروش (${txHits})`);
+    }
+
     return {
       result: {
         docType,
         dryRun: true,
         affectedCount,
-        cascadedRefsCount: 0,
+        cascadedRefsCount,
         newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
         previewSamples: samples,
-        cascadedTargets: [],
+        cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         customers: (db.customers || []).map((c) =>
           idToNew.has(c.id) ? { ...c, code: idToNew.get(c.id)! } : c
+        ),
+        salesTransactions: (db.salesTransactions || []).map((t) =>
+          t.periodId === activePeriodId && t.customerCode && oldToNew.has(t.customerCode)
+            ? { ...t, customerCode: oldToNew.get(t.customerCode)! }
+            : t
         ),
       }),
     };
@@ -238,7 +430,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(s.code || s.accountingCode || '');
       idToNew.set(s.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: s.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo });
     });
     return {
@@ -251,6 +446,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         suppliers: (db.suppliers || []).map((s) =>
@@ -272,6 +468,7 @@ function buildClientResequencePlan(
       idToNew.set(o.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: o.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.orderDate });
@@ -295,6 +492,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         customerProductionOrders: (db.customerProductionOrders || []).map((o) =>
@@ -322,7 +520,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(o.orderNo || '');
       idToNew.set(o.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: o.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.orderDate });
     });
     return {
@@ -335,6 +536,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         procurementOrders: (db.procurementOrders || []).map((o) =>
@@ -356,12 +558,16 @@ function buildClientResequencePlan(
       idToNew.set(r.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: r.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: r.id, oldNo, newNo: nextNo, date: r.date });
     });
     const orderHits = (db.customerProductionOrders || []).filter(
-      (o) => o.periodId === activePeriodId && o.treasuryReceiptId && idToNew.has(o.treasuryReceiptId)
+      (o) =>
+        o.periodId === activePeriodId &&
+        ((o.treasuryReceiptId && idToNew.has(o.treasuryReceiptId)) ||
+          (o.treasuryReceiptNo && oldToNew.has(o.treasuryReceiptNo)))
     ).length;
     if (orderHits > 0) {
       cascadedRefsCount += orderHits;
@@ -377,16 +583,19 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         treasuryReceipts: (db.treasuryReceipts || []).map((r) =>
           idToNew.has(r.id) ? { ...r, receiptNo: idToNew.get(r.id)! } : r
         ),
-        customerProductionOrders: (db.customerProductionOrders || []).map((o) =>
-          o.periodId === activePeriodId && o.treasuryReceiptId && idToNew.has(o.treasuryReceiptId)
-            ? { ...o, treasuryReceiptNo: idToNew.get(o.treasuryReceiptId)! }
-            : o
-        ),
+        customerProductionOrders: (db.customerProductionOrders || []).map((o) => {
+          if (o.periodId !== activePeriodId) return o;
+          const nw =
+            (o.treasuryReceiptId ? idToNew.get(o.treasuryReceiptId) : undefined) ||
+            (o.treasuryReceiptNo ? oldToNew.get(o.treasuryReceiptNo) : undefined);
+          return nw && o.treasuryReceiptNo !== nw ? { ...o, treasuryReceiptNo: nw } : o;
+        }),
       }),
     };
   }
@@ -403,12 +612,13 @@ function buildClientResequencePlan(
       idToNew.set(p.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: p.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo, date: p.date });
     });
     const chequeHits = (db.chequeLeaves || []).filter(
-      (l) => l.paymentId && idToNew.has(l.paymentId)
+      (l) => (l.paymentId && idToNew.has(l.paymentId)) || (l.paymentNo && oldToNew.has(l.paymentNo))
     ).length;
     if (chequeHits > 0) {
       cascadedRefsCount += chequeHits;
@@ -424,16 +634,18 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         treasuryPayments: (db.treasuryPayments || []).map((p) =>
           idToNew.has(p.id) ? { ...p, paymentNo: idToNew.get(p.id)! } : p
         ),
-        chequeLeaves: (db.chequeLeaves || []).map((l) =>
-          l.paymentId && idToNew.has(l.paymentId)
-            ? { ...l, paymentNo: idToNew.get(l.paymentId)! }
-            : l
-        ),
+        chequeLeaves: (db.chequeLeaves || []).map((l) => {
+          const nw =
+            (l.paymentId ? idToNew.get(l.paymentId) : undefined) ||
+            (l.paymentNo ? oldToNew.get(l.paymentNo) : undefined);
+          return nw && l.paymentNo !== nw ? { ...l, paymentNo: nw } : l;
+        }),
       }),
     };
   }
@@ -448,7 +660,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(b.barterNo || '');
       idToNew.set(b.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: b.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: b.id, oldNo, newNo: nextNo, date: b.date });
     });
     return {
@@ -461,6 +676,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         barterTransactions: (db.barterTransactions || []).map((b) =>
@@ -480,7 +696,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(b.contractNo || '');
       idToNew.set(b.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: b.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: b.id, oldNo, newNo: nextNo, date: b.date });
     });
     return {
@@ -493,6 +712,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         barterTransactions: (db.barterTransactions || []).map((b) =>
@@ -512,7 +732,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(s.settlementNo || '');
       idToNew.set(s.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: s.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo, date: s.date });
     });
     return {
@@ -525,6 +748,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         counterpartySettlements: (db.counterpartySettlements || []).map((s) =>
@@ -544,7 +768,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(c.closeoutNo || '');
       idToNew.set(c.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: c.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo, date: c.date });
     });
     return {
@@ -557,6 +784,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         cashierShiftCloseouts: (db.cashierShiftCloseouts || []).map((c) =>
@@ -576,7 +804,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(d.code || '');
       idToNew.set(d.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: d.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: d.id, oldNo, newNo: nextNo });
     });
     return {
@@ -589,6 +820,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         cashDrawers: (db.cashDrawers || []).map((d) =>
@@ -608,7 +840,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(c.code || '');
       idToNew.set(c.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: c.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo });
     });
     return {
@@ -621,6 +856,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         cashiers: (db.cashiers || []).map((c) =>
@@ -640,7 +876,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(o.orderNumber || '');
       idToNew.set(o.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: o.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.date });
     });
     return {
@@ -653,6 +892,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         dailyDepartmentOrders: (db.dailyDepartmentOrders || []).map((o) =>
@@ -674,6 +914,7 @@ function buildClientResequencePlan(
       idToNew.set(p.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
+        changes.push({ id: p.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
       if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
@@ -703,6 +944,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets,
       },
+      changes,
       applyToDb: () => ({
         ...db,
         personnel: (db.personnel || []).map((p) =>
@@ -737,7 +979,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(s.settlementNo || '');
       idToNew.set(s.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: s.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo, date: s.settlementDate });
     });
     return {
@@ -750,6 +995,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         personnelSettlements: (db.personnelSettlements || []).map((s) =>
@@ -769,7 +1015,10 @@ function buildClientResequencePlan(
       const nextNo = makeNo(i);
       const oldNo = String(a.auditNo || '');
       idToNew.set(a.id, nextNo);
-      if (oldNo !== nextNo) affectedCount++;
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        changes.push({ id: a.id, oldNo, newNo: nextNo });
+      }
       if (samples.length < 15) samples.push({ id: a.id, oldNo, newNo: nextNo, date: a.date });
     });
     return {
@@ -782,6 +1031,7 @@ function buildClientResequencePlan(
         previewSamples: samples,
         cascadedTargets: [],
       },
+      changes,
       applyToDb: () => ({
         ...db,
         stockCountAudits: (db.stockCountAudits || []).map((a) =>
@@ -801,6 +1051,7 @@ function buildClientResequencePlan(
       previewSamples: [],
       cascadedTargets: [],
     },
+    changes: [],
     applyToDb: () => db,
   };
 }
@@ -828,6 +1079,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
   const [reseqCommitting, setReseqCommitting] = useState(false);
   const [applyToExistingOnSave, setApplyToExistingOnSave] = useState(true);
   const [bulkApplyingAll, setBulkApplyingAll] = useState(false);
+  const [syncingCounters, setSyncingCounters] = useState(false);
 
   const loadConfigs = useCallback(async () => {
     setLoading(true);
@@ -880,59 +1132,98 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
     if (!d) return;
     setSavingKey(docType);
     try {
-      const res = await saveDocSequenceConfigApi(
-        activePeriodId,
-        {
-          docType,
+      const kind = ERP_DOCUMENT_STORAGE_KIND[docType];
+      let existingMsg = '';
+      let nextPreviewText = '';
+
+      if (applyToExistingOnSave && kind === 'server') {
+        const rRes = await resequenceDocumentsApi(
+          activePeriodId,
+          {
+            docType,
+            dryRun: false,
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: 1,
+            startNumber: Number(d.startNumber || 1),
+            scopeMode: d.scopeMode,
+          },
+          activeBranchId
+        );
+        if (rRes.result.affectedCount > 0) {
+          existingMsg = ` و ${toPersianDigits(rRes.result.affectedCount)} سند و ${toPersianDigits(rRes.result.cascadedRefsCount)} ارجاع اصلاح شد`;
+        }
+        nextPreviewText = formatDocumentNumber({
           prefix: d.prefix,
           separator: d.separator,
           padLength: 1,
-          startNumber: Number(d.startNumber || 1),
-          scopeMode: d.scopeMode,
-        },
-        activeBranchId
-      );
-
-      let existingMsg = '';
-      if (applyToExistingOnSave) {
-        const kind = ERP_DOCUMENT_STORAGE_KIND[docType];
-        if (kind === 'server') {
-          const rRes = await resequenceDocumentsApi(
-            activePeriodId,
-            {
-              docType,
-              dryRun: false,
-              prefix: d.prefix,
-              separator: d.separator,
-              padLength: 1,
-              startNumber: Number(d.startNumber || 1),
-            },
-            activeBranchId
-          );
-          if (rRes.result.affectedCount > 0) {
-            existingMsg = ` و ${toPersianDigits(rRes.result.affectedCount)} سند موجود اصلاح شد`;
-          }
-        } else if (db && onUpdateDb) {
+          sequenceNumber: Math.max(rRes.result.newLastValue + 1, Number(d.startNumber || 1)),
+        });
+      } else {
+        if (applyToExistingOnSave && kind === 'client' && db && onUpdateDb) {
           const plan = buildClientResequencePlan(db, activePeriodId, docType, {
             prefix: d.prefix,
             separator: d.separator,
             padLength: 1,
             startNumber: Number(d.startNumber || 1),
           });
+          await syncClientDocSequenceLastValueApi(
+            activePeriodId,
+            { docType, lastValue: plan.result.newLastValue },
+            activeBranchId
+          );
+          const res = await saveDocSequenceConfigApi(
+            activePeriodId,
+            {
+              docType,
+              prefix: d.prefix,
+              separator: d.separator,
+              padLength: 1,
+              startNumber: Number(d.startNumber || 1),
+              scopeMode: d.scopeMode,
+              allowReset: true,
+            },
+            activeBranchId
+          );
+          let totalPgCascade = 0;
           if (plan.result.affectedCount > 0) {
             onUpdateDb(plan.applyToDb());
-            await syncClientDocSequenceLastValueApi(
-              activePeriodId,
-              { docType, lastValue: plan.result.newLastValue },
-              activeBranchId
-            ).catch(() => undefined);
-            existingMsg = ` و ${toPersianDigits(plan.result.affectedCount)} رکورد موجود اصلاح شد`;
           }
+          if (plan.changes.length > 0) {
+            try {
+              const pgCas = await applyClientDocCascadeApi(
+                activePeriodId,
+                { docType, changes: plan.changes, dryRun: false },
+                activeBranchId
+              );
+              totalPgCascade = pgCas.result?.cascadedRefsCount || 0;
+            } catch {
+              // ignore non-PG mode
+            }
+          }
+          if (plan.result.affectedCount > 0) {
+            existingMsg = ` و ${toPersianDigits(plan.result.affectedCount)} رکورد و ${toPersianDigits(plan.result.cascadedRefsCount + totalPgCascade)} ارجاع اصلاح شد`;
+          }
+          nextPreviewText = res.config.nextPreview;
+        } else {
+          const res = await saveDocSequenceConfigApi(
+            activePeriodId,
+            {
+              docType,
+              prefix: d.prefix,
+              separator: d.separator,
+              padLength: 1,
+              startNumber: Number(d.startNumber || 1),
+              scopeMode: d.scopeMode,
+            },
+            activeBranchId
+          );
+          nextPreviewText = res.config.nextPreview;
         }
       }
 
       feedback.success(
-        `سری شماره‌گذاری «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» ذخیره شد${existingMsg} (شماره بعدی: ${res.config.nextPreview}).`
+        `سری شماره‌گذاری «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» ذخیره شد${existingMsg} (شماره بعدی: ${nextPreviewText}).`
       );
       invalidateDocNumberingCache(activePeriodId, activeBranchId);
       await loadConfigs();
@@ -966,6 +1257,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                 separator: d.separator,
                 padLength: 1,
                 startNumber: Number(d.startNumber || 1),
+                scopeMode: d.scopeMode,
               },
               activeBranchId
             );
@@ -987,6 +1279,23 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             totalAffected += plan.result.affectedCount;
             totalCascaded += plan.result.cascadedRefsCount;
           }
+          if (plan.changes.length > 0) {
+            try {
+              const pgCas = await applyClientDocCascadeApi(
+                activePeriodId,
+                { docType: cfg.docType, changes: plan.changes, dryRun: false },
+                activeBranchId
+              );
+              totalCascaded += pgCas.result?.cascadedRefsCount || 0;
+            } catch {
+              // ignore offline/non-PG
+            }
+          }
+          await syncClientDocSequenceLastValueApi(
+            activePeriodId,
+            { docType: cfg.docType, lastValue: plan.result.newLastValue },
+            activeBranchId
+          ).catch(() => undefined);
           await saveDocSequenceConfigApi(
             activePeriodId,
             {
@@ -996,16 +1305,10 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
               padLength: 1,
               startNumber: Number(d.startNumber || 1),
               scopeMode: d.scopeMode,
+              allowReset: true,
             },
             activeBranchId
           ).catch(() => undefined);
-          if (plan.result.newLastValue > 0) {
-            await syncClientDocSequenceLastValueApi(
-              activePeriodId,
-              { docType: cfg.docType, lastValue: plan.result.newLastValue },
-              activeBranchId
-            ).catch(() => undefined);
-          }
         }
       }
 
@@ -1017,13 +1320,52 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
       await loadConfigs();
       feedback.success(
         totalAffected > 0
-          ? `الگوی بدون طول ثابت روی تمامی اسناد موجود اعمال شد (${toPersianDigits(totalAffected)} سند/رکورد و ${toPersianDigits(totalCascaded)} ارجاع بروزرسانی شد).`
-          : 'شماره تمامی اسناد موجود از قبل مطابق الگوی جدید و بدون طول ثابت است.'
+          ? `الگوی شماره‌گذاری روی تمامی اسناد موجود اعمال شد (${toPersianDigits(totalAffected)} سند/رکورد و ${toPersianDigits(totalCascaded)} ارجاع بروزرسانی شد).`
+          : 'شماره تمامی اسناد موجود از قبل مطابق الگو بود و شمارنده‌ها همگام‌سازی شدند.'
       );
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در بروزرسانی یکجای اسناد موجود');
     } finally {
       setBulkApplyingAll(false);
+    }
+  };
+
+  const handleSyncAllCounters = async () => {
+    if (!canApprove) return;
+    setSyncingCounters(true);
+    try {
+      let updatedCount = 0;
+      const srvRes = await syncAllServerDocSequencesFromLiveDataApi(activePeriodId, activeBranchId);
+      const prevByType = new Map(configs.map((c) => [c.docType, c.lastValue]));
+      updatedCount += (srvRes.updated || []).filter((u) => u.lastValue !== (prevByType.get(u.docType) ?? -1)).length;
+
+      if (db) {
+        for (const cfg of configs) {
+          if (ERP_DOCUMENT_STORAGE_KIND[cfg.docType] !== 'client') continue;
+          const actualMax = getClientCollectionMaxSeq(db, activePeriodId, cfg.docType, activeBranchId);
+          if (actualMax === null) continue;
+          if (actualMax !== cfg.lastValue) {
+            await syncClientDocSequenceLastValueApi(
+              activePeriodId,
+              { docType: cfg.docType, lastValue: actualMax },
+              activeBranchId
+            );
+            updatedCount++;
+          }
+        }
+      }
+
+      invalidateDocNumberingCache(activePeriodId, activeBranchId);
+      await loadConfigs();
+      feedback.success(
+        updatedCount > 0
+          ? `شمارنده ${toPersianDigits(updatedCount)} بخش با آخرین سند واقعی موجود در سیستم همگام‌سازی شد.`
+          : 'تمامی شمارنده‌ها از قبل با آخرین اسناد واقعی موجود همگام هستند.'
+      );
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در همگام‌سازی شمارنده‌ها با اسناد واقعی');
+    } finally {
+      setSyncingCounters(false);
     }
   };
 
@@ -1043,6 +1385,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             separator: d.separator,
             padLength: 1,
             startNumber: Number(d.startNumber || 1),
+            scopeMode: d.scopeMode,
           },
           activeBranchId
         );
@@ -1058,6 +1401,21 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
           padLength: 1,
           startNumber: Number(d.startNumber || 1),
         });
+        if (plan.changes.length > 0) {
+          try {
+            const pgCas = await applyClientDocCascadeApi(
+              activePeriodId,
+              { docType, changes: plan.changes, dryRun: true },
+              activeBranchId
+            );
+            plan.result.cascadedRefsCount += pgCas.result?.cascadedRefsCount || 0;
+            if (Array.isArray(pgCas.result?.cascadedTargets) && pgCas.result.cascadedTargets.length > 0) {
+              plan.result.cascadedTargets.push(...pgCas.result.cascadedTargets);
+            }
+          } catch {
+            // ignore offline/non-PG
+          }
+        }
         setReseqPreview(plan.result);
       }
     } catch (err: any) {
@@ -1086,10 +1444,12 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             separator: d.separator,
             padLength: 1,
             startNumber: Number(d.startNumber || 1),
+            scopeMode: d.scopeMode,
           },
           activeBranchId
         );
         const r = res.result;
+        invalidateDocNumberingCache(activePeriodId, activeBranchId);
         feedback.success(
           `مرتب‌سازی «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» با موفقیت انجام شد (${toPersianDigits(r.affectedCount)} سند و ${toPersianDigits(r.cascadedRefsCount)} ارجاع مرتبط اصلاح شدند).`
         );
@@ -1108,7 +1468,26 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
         const updatedDb = plan.applyToDb();
         onUpdateDb(updatedDb);
 
-        // Save config & sync counter on server
+        let totalPgCascade = 0;
+        if (plan.changes.length > 0) {
+          try {
+            const pgCas = await applyClientDocCascadeApi(
+              activePeriodId,
+              { docType, changes: plan.changes, dryRun: false },
+              activeBranchId
+            );
+            totalPgCascade = pgCas.result?.cascadedRefsCount || 0;
+          } catch {
+            // ignore offline
+          }
+        }
+
+        // Sync counter FIRST, then save config
+        await syncClientDocSequenceLastValueApi(
+          activePeriodId,
+          { docType, lastValue: plan.result.newLastValue },
+          activeBranchId
+        ).catch(() => undefined);
         await saveDocSequenceConfigApi(
           activePeriodId,
           {
@@ -1118,17 +1497,14 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             padLength: 1,
             startNumber: Number(d.startNumber || 1),
             scopeMode: d.scopeMode,
+            allowReset: true,
           },
           activeBranchId
         ).catch(() => undefined);
-        await syncClientDocSequenceLastValueApi(
-          activePeriodId,
-          { docType, lastValue: plan.result.newLastValue },
-          activeBranchId
-        ).catch(() => undefined);
 
+        invalidateDocNumberingCache(activePeriodId, activeBranchId);
         feedback.success(
-          `مرتب‌سازی «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» انجام شد (${toPersianDigits(plan.result.affectedCount)} رکورد و ${toPersianDigits(plan.result.cascadedRefsCount)} ارجاع مرتبط بروزرسانی شدند).`
+          `مرتب‌سازی «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» انجام شد (${toPersianDigits(plan.result.affectedCount)} رکورد و ${toPersianDigits(plan.result.cascadedRefsCount + totalPgCascade)} ارجاع مرتبط بروزرسانی شدند).`
         );
         setReseqPreview(null);
         await loadConfigs();
@@ -1190,7 +1566,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
               شماره‌گذاری یکپارچه، اتمیک و مرتب‌سازی هوشمند اسناد تمامی بخش‌های ERP
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              شماره‌گذاری برای تمامی بخش‌های سیستم (اسناد عملیاتی سرور و شناسه‌های پایه) قابل تنظیم است. با ابزار «مرتب‌سازی شماره‌ها» می‌توانید شماره‌های هر بخش را به ترتیب تاریخ و ثبت مجدداً منظم کنید؛ تمامی ارجاعات آن شماره در سایر بخش‌ها (اسناد حسابداری، رسیدها، مالیات خرید، لایه‌های FIFO و...) به صورت خودکار و یکپارچه اصلاح می‌شوند. از <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> برای درج سال شمسی استفاده کنید.
+              شماره‌گذاری برای تمامی بخش‌های سیستم (از جمله اسناد واردشده از سپیدار/سامان با حفظ کد ارتباطی مبدا) یکپارچه است. با ابزار «مرتب‌سازی شماره‌ها» تمامی ارجاعات در سایر بخش‌ها نیز همزمان اصلاح و شمارنده‌ها با آخرین سند واقعی همگام می‌شوند. از <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> برای درج سال شمسی استفاده کنید.
             </p>
           </div>
         </div>
@@ -1208,16 +1584,28 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
           )}
           {canApprove && (
             <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() => void handleSyncAllCounters()}
+              disabled={syncingCounters || bulkApplyingAll || loading}
+              title="همگام‌سازی عدد شمارنده با آخرین شماره واقعی موجود (اصلاح شمارنده پس از حذف اسناد)"
+            >
+              <CheckCircle2 className={`w-4 h-4 ${syncingCounters ? 'animate-spin' : ''}`} />
+              {syncingCounters ? 'در حال همگام‌سازی شمارنده‌ها...' : 'همگام‌سازی شمارنده‌ها با آخرین سند'}
+            </ErpButton>
+          )}
+          {canApprove && (
+            <ErpButton
               variant="primary"
               size="sm"
               onClick={() => void handleApplyAllExisting()}
-              disabled={bulkApplyingAll || loading}
+              disabled={bulkApplyingAll || syncingCounters || loading}
             >
               <ArrowUpDown className={`w-4 h-4 ${bulkApplyingAll ? 'animate-spin' : ''}`} />
               {bulkApplyingAll ? 'در حال بروزرسانی همه اسناد...' : 'اعمال روی همه اسناد موجود'}
             </ErpButton>
           )}
-          <ErpButton variant="secondary" size="sm" onClick={() => void loadConfigs()} disabled={loading || bulkApplyingAll}>
+          <ErpButton variant="secondary" size="sm" onClick={() => void loadConfigs()} disabled={loading || bulkApplyingAll || syncingCounters}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             بروزرسانی
           </ErpButton>
@@ -1522,7 +1910,12 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
               </ErpButton>
               <ErpButton
                 variant="primary"
-                disabled={reseqCommitting || reseqPreview.affectedCount === 0}
+                disabled={
+                  reseqCommitting ||
+                  (reseqPreview.affectedCount === 0 &&
+                    (configs.find((c) => c.docType === reseqPreview.docType)?.lastValue ?? 0) ===
+                      reseqPreview.newLastValue)
+                }
                 onClick={() => void handleCommitResequence()}
               >
                 <CheckCircle2 className="w-4 h-4" />

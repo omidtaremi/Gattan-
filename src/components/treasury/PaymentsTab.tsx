@@ -21,6 +21,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import {
   KpiStrip,
@@ -554,6 +555,10 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
           treasuryPayments: updatedPayments,
           chequeLeaves: updatedLeaves
         });
+        const remainingPeriodNos = updatedPayments
+          .filter(item => item.periodId === activePeriodId)
+          .map(item => item.paymentNo);
+        void rewindDocSequenceOnDelete('treasury_payment', activePeriodId, p.paymentNo, remainingPeriodNos);
       }
     );
   };

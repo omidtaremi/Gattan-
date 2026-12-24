@@ -52,6 +52,9 @@ import {
   deleteServerBackup,
   updateServerBackupSchedule,
   pruneExpiredServerBackupsApi,
+  previewDatabaseLighteningApi,
+  executeDatabaseLighteningApi,
+  type DbLighteningPreview,
   type ServerBackupItem,
   type ServerBackupJobStatus,
   type ServerBackupKind,
@@ -148,7 +151,7 @@ export default function DatabaseBackupModal({
   const isAdmin = isAdminUser(currentUser);
   const fsSupported = isFileSystemAccessSupported();
 
-  const [activeTab, setActiveTab] = useState<'server' | 'local' | 'excel'>(
+  const [activeTab, setActiveTab] = useState<'server' | 'maintenance' | 'local' | 'excel'>(
     serverMode === 'postgres' ? 'server' : 'local'
   );
   const [settings, setSettings] = useState<DailyBackupSettings>(DEFAULT_DAILY_BACKUP_SETTINGS);
@@ -164,6 +167,31 @@ export default function DatabaseBackupModal({
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
+  // Live-VPS PostgreSQL Database Lightening state
+  const [dbPreview, setDbPreview] = useState<DbLighteningPreview | null>(null);
+  const [dbLogRetentionDays, setDbLogRetentionDays] = useState<number>(14);
+  const [selectedRuleIds, setSelectedRuleIds] = useState<string[]>([]);
+  const [pruneBackupsDuringClean, setPruneBackupsDuringClean] = useState<boolean>(true);
+  const [runVacuumDuringClean, setRunVacuumDuringClean] = useState<boolean>(true);
+  const [dbMaintLoading, setDbMaintLoading] = useState<boolean>(false);
+
+  const loadDbMaintenancePreview = async (daysOverride?: number) => {
+    if (!isAdmin || serverMode !== 'postgres') return;
+    setDbMaintLoading(true);
+    try {
+      const res = await previewDatabaseLighteningApi(daysOverride ?? dbLogRetentionDays);
+      if (res.ok && res.preview) {
+        setDbPreview(res.preview);
+        setSelectedRuleIds(res.preview.categories.filter((c) => c.eligibleRows > 0).map((c) => c.id));
+        if (res.scheduler) setScheduler(res.scheduler);
+      } else if (res.error) {
+        setStatusBanner({ type: 'error', text: res.error });
+      }
+    } finally {
+      setDbMaintLoading(false);
+    }
+  };
+
   const loadBackupState = async (scopeOverride?: 'branch' | 'all') => {
     if (!isAdmin) return;
     setIsBusy(true);
@@ -178,7 +206,12 @@ export default function DatabaseBackupModal({
       setHistory(h);
       if (srv.ok) {
         setServerBackups(srv.backups);
-        if (srv.scheduler) setScheduler(srv.scheduler);
+        if (srv.scheduler) {
+          setScheduler(srv.scheduler);
+          if (srv.scheduler.config.logRetentionDays) {
+            setDbLogRetentionDays(srv.scheduler.config.logRetentionDays);
+          }
+        }
       } else if (srv.error && serverMode === 'postgres') {
         setStatusBanner({ type: 'error', text: srv.error });
       }
@@ -190,6 +223,9 @@ export default function DatabaseBackupModal({
   useEffect(() => {
     if (isOpen && isAdmin) {
       void loadBackupState();
+      if (serverMode === 'postgres') {
+        void loadDbMaintenancePreview();
+      }
     }
   }, [isOpen, isAdmin, backupRevision]);
 
@@ -406,6 +442,40 @@ export default function DatabaseBackupModal({
     } finally {
       setIsBusy(false);
     }
+  };
+
+  const handleExecuteDbLightening = () => {
+    if (!isAdmin || serverMode !== 'postgres') return;
+    askConfirm(
+      'پاکسازی و سبک‌سازی ایمن دیتابیس VPS',
+      `داده‌های منقضی (لاگ‌های قدیمی‌تر از ${toPersianDigits(dbLogRetentionDays)} روز، تکه‌های منسوخ قدیمی، نشست‌های منقضی و سنگ‌قبرهای قدیمی) بدون قفل‌شدن دیتابیس حذف می‌شوند. تمامی داده‌های خام سپیدار و سامان، حقوق و دستمزد و اسناد حسابداری دست‌نخورده باقی می‌مانند. ادامه می‌دهید؟`,
+      async () => {
+        setDbMaintLoading(true);
+        setStatusBanner(null);
+        try {
+          // Persist configured logRetentionDays to scheduler config too
+          await updateServerBackupSchedule({ logRetentionDays: dbLogRetentionDays }).catch(() => undefined);
+          const res = await executeDatabaseLighteningApi({
+            logRetentionDays: dbLogRetentionDays,
+            selectedRuleIds,
+            pruneExpiredBackups: pruneBackupsDuringClean,
+            runVacuumAnalyze: runVacuumDuringClean,
+          });
+          if (!res.ok || !res.result) {
+            setStatusBanner({ type: 'error', text: res.error || 'خطا در اجرای سبک‌سازی دیتابیس' });
+            return;
+          }
+          const r = res.result;
+          await Promise.all([loadBackupState(), loadDbMaintenancePreview(dbLogRetentionDays)]);
+          setStatusBanner({
+            type: 'success',
+            text: `سبک‌سازی با موفقیت انجام شد: ${toPersianDigits(r.totalDeletedRows)} رکورد منقضی${r.prunedBackupsRemoved > 0 ? ` و ${toPersianDigits(r.prunedBackupsRemoved)} بکاپ قدیمی` : ''} حذف و فضای دیتابیس به ${formatBytes(r.afterDatabaseBytes)} بهینه‌سازی شد (داده‌های خام سپیدار/سامان حفظ شدند).`,
+          });
+        } finally {
+          setDbMaintLoading(false);
+        }
+      }
+    );
   };
 
   const handlePickFolder = async () => {
@@ -629,6 +699,28 @@ export default function DatabaseBackupModal({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setActiveTab('maintenance');
+                if (serverMode === 'postgres' && !dbPreview) {
+                  void loadDbMaintenancePreview();
+                }
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'maintenance'
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>سبک‌سازی دیتابیس و لاگ‌ها</span>
+              {dbPreview && dbPreview.totalEligibleRows > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-black/15 text-[10px] font-mono">
+                  {toPersianDigits(dbPreview.totalEligibleRows)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('local')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
                 activeTab === 'local'
@@ -764,6 +856,37 @@ export default function DatabaseBackupModal({
                     <span>زمان‌بندی پشتیبان‌گیری خودکار روی سرور (به وقت تهران)</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      <span>نگهداری بکاپ روزانه (روز):</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        disabled={savingSchedule}
+                        value={schedCfg.retentionDailyDays}
+                        onChange={(e) => {
+                          const v = Math.max(1, Math.min(365, Math.round(Number(e.target.value || 7))));
+                          void handleUpdateSchedule({ retentionDailyDays: v });
+                        }}
+                        className="w-14 h-7 px-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      <span>نگهداری لاگ (روز):</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        disabled={savingSchedule}
+                        value={schedCfg.logRetentionDays ?? 14}
+                        onChange={(e) => {
+                          const v = Math.max(1, Math.min(365, Math.round(Number(e.target.value || 14))));
+                          setDbLogRetentionDays(v);
+                          void handleUpdateSchedule({ logRetentionDays: v });
+                        }}
+                        className="w-14 h-7 px-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                      />
+                    </label>
                     <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1002,7 +1125,217 @@ export default function DatabaseBackupModal({
           </div>
         )}
 
-        {/* TAB 2: LOCAL & BROWSER */}
+        {/* TAB 2 (MAINTENANCE): SAFE LIVE-VPS POSTGRESQL LIGHTENING & LOG RETENTION */}
+        {activeTab === 'maintenance' && (
+          <div className="space-y-4 text-xs">
+            <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-black text-emerald-900 dark:text-emerald-200">
+                    سیاست ایمن سرور زنده VPS: داده‌های خام سپیدار و سامان، حقوق و دستمزد و اسناد مالی دست‌نخورده حفظ می‌شوند
+                  </div>
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-300 leading-relaxed">
+                    بکاپ‌های سرور به‌طور خودکار <strong>{toPersianDigits(schedCfg?.retentionDailyDays ?? 7)} روز</strong> و لاگ‌های عملیاتی/همگام‌سازی <strong>{toPersianDigits(dbLogRetentionDays)} روز</strong> نگهداری می‌شوند. پاکسازی بدون قفل انحصاری جدول (Non-blocking <code className="font-mono">VACUUM (ANALYZE)</code>) انجام می‌شود تا ERP در حال اجرا دچار وقفه نشود.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700">
+                  <span>نگهداری لاگ (روز):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={dbLogRetentionDays}
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(365, Math.round(Number(e.target.value || 14))));
+                      setDbLogRetentionDays(v);
+                    }}
+                    className="w-14 h-6 px-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-center"
+                  />
+                </label>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={dbMaintLoading || serverMode !== 'postgres'}
+                  onClick={() => void loadDbMaintenancePreview(dbLogRetentionDays)}
+                  icon={<RefreshCw className={`w-3.5 h-3.5 ${dbMaintLoading ? 'animate-spin' : ''}`} />}
+                >
+                  تحلیل مجدد
+                </ErpButton>
+              </div>
+            </div>
+
+            {serverMode !== 'postgres' ? (
+              <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 text-slate-500">
+                ابزار سبک‌سازی پایگاه داده فقط در حالت اتصال به PostgreSQL در دسترس است.
+              </div>
+            ) : !dbPreview ? (
+              <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-500">
+                در حال اسکن حجم جداول و شمارش رکوردهای قابل پاکسازی...
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">حجم فعلی کل دیتابیس</div>
+                    <div className="text-sm font-black font-mono text-slate-800 dark:text-slate-100 mt-1">
+                      {formatBytes(dbPreview.totalDatabaseBytes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50">
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300">رکورد قابل پاکسازی</div>
+                    <div className="text-sm font-black font-mono text-amber-800 dark:text-amber-200 mt-1">
+                      {toPersianDigits(dbPreview.totalEligibleRows)} ردیف
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/50">
+                    <div className="text-[11px] text-sky-700 dark:text-sky-300">برآورد فضای آزادشدنی</div>
+                    <div className="text-sm font-black font-mono text-sky-800 dark:text-sky-200 mt-1">
+                      {formatBytes(dbPreview.totalEstimatedReclaimBytes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">ردیف‌های مرده (Dead Tuples)</div>
+                    <div className="text-sm font-black font-mono text-slate-800 dark:text-slate-100 mt-1">
+                      {toPersianDigits(dbPreview.totalDeadTuples)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cleanable Categories List */}
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black text-slate-800 dark:text-slate-100">
+                      موارد ایمن قابل پاکسازی و سبک‌سازی
+                    </span>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-bold text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={pruneBackupsDuringClean}
+                          onChange={(e) => setPruneBackupsDuringClean(e.target.checked)}
+                        />
+                        <span>پاکسازی بکاپ‌های منقضی ({toPersianDigits(schedCfg?.retentionDailyDays ?? 7)} روزه)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-bold text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={runVacuumDuringClean}
+                          onChange={(e) => setRunVacuumDuringClean(e.target.checked)}
+                        />
+                        <span>اجرای غیرمسدودکننده VACUUM (ANALYZE)</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
+                    {dbPreview.categories.map((cat) => {
+                      const checked = selectedRuleIds.includes(cat.id);
+                      return (
+                        <label
+                          key={cat.id}
+                          className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 cursor-pointer"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setSelectedRuleIds((prev) =>
+                                  e.target.checked ? [...prev, cat.id] : prev.filter((id) => id !== cat.id)
+                                );
+                              }}
+                              className="mt-1 rounded accent-amber-600"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                <span>{cat.label}</span>
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                                  {cat.tableName}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">{cat.description}</div>
+                            </div>
+                          </div>
+                          <div className="text-left shrink-0 font-mono">
+                            <div
+                              className={`font-bold ${
+                                cat.eligibleRows > 0
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              {toPersianDigits(cat.eligibleRows)} ردیف
+                            </div>
+                            <div className="text-[10.5px] text-slate-500">
+                              کل جدول: {formatBytes(cat.tableBytes)}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Action Footer + Preserved Raw Summary */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    جداول خام سپیدار و سامان ({toPersianDigits(dbPreview.preservedRawStats.length)} جدول فعال، مجموع{' '}
+                    <strong className="font-mono text-slate-700 dark:text-slate-200">
+                      {formatBytes(dbPreview.preservedRawStats.reduce((s, r) => s + r.totalBytes, 0))}
+                    </strong>
+                    ) کاملاً حفظ می‌شوند.
+                  </div>
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      dbMaintLoading ||
+                      (selectedRuleIds.length === 0 && !pruneBackupsDuringClean && !runVacuumDuringClean)
+                    }
+                    onClick={handleExecuteDbLightening}
+                    icon={<Sparkles className="w-4 h-4" />}
+                  >
+                    {dbMaintLoading ? 'در حال سبک‌سازی...' : 'اجرای پاکسازی و سبک‌سازی ایمن دیتابیس'}
+                  </ErpButton>
+                </div>
+
+                {/* Top Database Tables by Disk Size */}
+                {dbPreview.topTables.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                    <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 font-bold text-slate-700 dark:text-slate-200">
+                      حجیم‌ترین جداول پایگاه داده فعلی
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-3 bg-white dark:bg-slate-950">
+                      {dbPreview.topTables.slice(0, 9).map((tbl) => (
+                        <div
+                          key={tbl.tableName}
+                          className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-[11px] font-bold text-slate-800 dark:text-slate-100 truncate">
+                              {tbl.tableName}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              ~{toPersianDigits(tbl.rowEstimate)} ردیف
+                              {tbl.category === 'preserved_raw' ? ' · خام حفظ‌شده' : ''}
+                            </div>
+                          </div>
+                          <span className="font-mono text-[11px] font-bold text-slate-700 dark:text-slate-200 shrink-0">
+                            {formatBytes(tbl.totalBytes)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: LOCAL & BROWSER */}
         {activeTab === 'local' && (
           <div className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

@@ -20,6 +20,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import {
   KpiStrip,
@@ -268,6 +269,10 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
           ...db,
           barterTransactions: updated
         });
+        const remainingPeriodNos = updated
+          .filter(item => item.periodId === activePeriodId)
+          .map(item => item.barterNo);
+        void rewindDocSequenceOnDelete('treasury_barter', activePeriodId, b.barterNo, remainingPeriodNos);
       }
     );
   };

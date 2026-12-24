@@ -18,6 +18,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import {
   KpiStrip,
@@ -240,6 +241,10 @@ export default function CashiersTab({ db, onUpdateDb, activePeriodId, askConfirm
           ...db,
           cashiers: updated
         });
+        const remainingNos = updated
+          .filter(item => !item.periodId || item.periodId === activePeriodId)
+          .map(item => item.code);
+        void rewindDocSequenceOnDelete('treasury_cashier', activePeriodId, c.code, remainingNos);
       }
     );
   };

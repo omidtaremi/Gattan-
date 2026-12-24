@@ -21,6 +21,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import { getReceiptPaymentLines } from '../../shared/treasuryReceipt';
 import {
@@ -392,6 +393,10 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
           ...db,
           cashierShiftCloseouts: updated
         });
+        const remainingPeriodNos = updated
+          .filter(item => item.periodId === activePeriodId)
+          .map(item => item.closeoutNo);
+        void rewindDocSequenceOnDelete('treasury_shift_closeout', activePeriodId, c.closeoutNo, remainingPeriodNos);
       }
     );
   };

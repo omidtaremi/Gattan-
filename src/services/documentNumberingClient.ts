@@ -17,6 +17,7 @@ import {
 import {
   allocateNextDocumentNumberApi,
   fetchDocSequenceConfigs,
+  rewindDocSequenceOnDeleteApi,
 } from './erpSuiteService';
 
 interface CachedConfigEntry {
@@ -242,4 +243,61 @@ export async function allocateNextDocNumber(
   }
 
   return buildNextDocNumberSync(docType, periodId, existingCodes, branchId);
+}
+
+/**
+ * Computes the highest trailing sequence number across an array of formatted doc codes.
+ */
+export function computeMaxDocSeqNumber(
+  docType: ErpDocumentType,
+  periodId: string,
+  codes: Array<string | null | undefined> = [],
+  branchId?: string
+): number {
+  const cfg = getEffectiveConfig(docType, periodId, branchId);
+  let maxSeq = 0;
+  for (const raw of codes) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const seq = extractTrailingSequenceNumber(s, cfg.prefix, cfg.separator);
+    if (seq > maxSeq) maxSeq = seq;
+  }
+  return maxSeq;
+}
+
+/**
+ * Rewinds `erp_doc_sequences.last_value` on the server (and client cache) whenever the deleted
+ * document held the highest sequence number in its scope. Never shrinks if a higher doc still exists.
+ */
+export async function rewindDocSequenceOnDelete(
+  docType: ErpDocumentType,
+  periodId: string,
+  deletedCode: string | null | undefined,
+  remainingCodes: Array<string | null | undefined> = [],
+  branchId?: string
+): Promise<void> {
+  const cfg = getEffectiveConfig(docType, periodId, branchId);
+  const deletedSeq = extractTrailingSequenceNumber(String(deletedCode || ''), cfg.prefix, cfg.separator);
+  const remainingMax = computeMaxDocSeqNumber(docType, periodId, remainingCodes, branchId);
+
+  if (deletedSeq <= remainingMax && remainingMax > 0) {
+    return;
+  }
+
+  // Update cached lastValue optimistically
+  const key = cacheKey(periodId, branchId);
+  const cachedCfg = configCache.get(key)?.configsByType.get(docType);
+  if (cachedCfg) {
+    cachedCfg.lastValue = remainingMax;
+  }
+
+  try {
+    await rewindDocSequenceOnDeleteApi(
+      periodId || 'default',
+      { docType, remainingMax, deletedSeq },
+      branchId
+    );
+  } catch {
+    // non-fatal when offline
+  }
 }

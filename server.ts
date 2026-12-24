@@ -90,6 +90,12 @@ import {
   type ServerBackupKind,
 } from './src/server/serverBackupManager.ts';
 import {
+  DEFAULT_BACKUP_RETENTION_DAYS,
+  DEFAULT_LOG_RETENTION_DAYS,
+  executeDatabaseLightening,
+  previewDatabaseLightening,
+} from './src/server/dbMaintenanceRepo.ts';
+import {
   verifyPrintAgentKey,
   getPrintStationStatus,
   rotatePrintAgentKey,
@@ -1758,6 +1764,53 @@ async function startServer() {
       res.download(filePath, path.basename(filePath));
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در دانلود فایل' });
+    }
+  });
+
+  app.get('/api/server-backups/db-maintenance/preview', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const scheduler = getServerBackupSchedulerStatus();
+      const logDaysRaw = req.query.logRetentionDays;
+      const logRetentionDays =
+        logDaysRaw !== undefined && logDaysRaw !== ''
+          ? Math.min(365, Math.max(1, Math.round(Number(logDaysRaw))))
+          : scheduler.config.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS;
+      const preview = await previewDatabaseLightening({
+        branchId: req.branchId || DEFAULT_BRANCH_ID,
+        logRetentionDays: Number.isFinite(logRetentionDays) ? logRetentionDays : DEFAULT_LOG_RETENTION_DAYS,
+        backupRetentionDays: scheduler.config.retentionDailyDays ?? DEFAULT_BACKUP_RETENTION_DAYS,
+      });
+      res.json({ ok: true, preview, scheduler });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در بررسی وضعیت سبک‌سازی دیتابیس' });
+    }
+  });
+
+  app.post('/api/server-backups/db-maintenance/execute', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const scheduler = getServerBackupSchedulerStatus();
+      const logRetentionDays =
+        body.logRetentionDays !== undefined
+          ? Math.min(365, Math.max(1, Math.round(Number(body.logRetentionDays))))
+          : scheduler.config.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS;
+      const result = await executeDatabaseLightening({
+        branchId: req.branchId || DEFAULT_BRANCH_ID,
+        logRetentionDays: Number.isFinite(logRetentionDays) ? logRetentionDays : DEFAULT_LOG_RETENTION_DAYS,
+        selectedRuleIds: Array.isArray(body.selectedRuleIds)
+          ? body.selectedRuleIds.map((x: unknown) => String(x)).filter(Boolean)
+          : undefined,
+        runVacuumAnalyze: body.runVacuumAnalyze !== false,
+      });
+      const prunedBackupsRemoved =
+        body.pruneExpiredBackups !== false ? pruneExpiredServerBackups() : 0;
+      res.json({
+        ok: true,
+        result: { ...result, prunedBackupsRemoved },
+        scheduler: getServerBackupSchedulerStatus(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در اجرای سبک‌سازی دیتابیس' });
     }
   });
 

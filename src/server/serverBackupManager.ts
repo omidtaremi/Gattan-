@@ -29,6 +29,11 @@ import {
   streamSplitBackupFile,
   type StreamedTableFile,
 } from './streamingBackupParser.ts';
+import {
+  DEFAULT_BACKUP_RETENTION_DAYS,
+  DEFAULT_LOG_RETENTION_DAYS,
+  runAutomatedDailyMaintenanceCleanup,
+} from './dbMaintenanceRepo.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
@@ -46,6 +51,7 @@ export interface ServerBackupScheduleConfig {
   enabled30mOnChange: boolean;
   retentionDailyDays: number;
   retention30mDays: number;
+  logRetentionDays?: number;
   allActiveBranches: boolean;
   includeRawSyncTables?: boolean;
 }
@@ -109,6 +115,8 @@ export interface ServerBackupSchedulerStatus {
 
 interface StoredSchedulerState {
   config: ServerBackupScheduleConfig;
+  retentionConfiguredByUser?: boolean;
+  logRetentionConfiguredByUser?: boolean;
   lastDate0600?: string;
   lastDate2359?: string;
   lastSlot30m?: string;
@@ -165,8 +173,9 @@ const DEFAULT_SCHEDULE_CONFIG: ServerBackupScheduleConfig = {
   enabled0600: true,
   enabled2359: true,
   enabled30mOnChange: true,
-  retentionDailyDays: 30,
+  retentionDailyDays: DEFAULT_BACKUP_RETENTION_DAYS,
   retention30mDays: 3,
+  logRetentionDays: DEFAULT_LOG_RETENTION_DAYS,
   allActiveBranches: true,
   includeRawSyncTables: false,
 };
@@ -382,11 +391,30 @@ function readSchedulerState(): StoredSchedulerState {
   try {
     if (fs.existsSync(SCHEDULER_STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(SCHEDULER_STATE_FILE, 'utf-8'));
+      const rawCfg = parsed?.config || {};
+      const retentionConfiguredByUser = Boolean(parsed?.retentionConfiguredByUser);
+      const logRetentionConfiguredByUser = Boolean(parsed?.logRetentionConfiguredByUser);
+
+      // Migrate legacy 30-day default to new 7-day policy unless explicitly overridden by user
+      const migratedRetentionDailyDays =
+        !retentionConfiguredByUser && Number(rawCfg.retentionDailyDays) === 30
+          ? DEFAULT_BACKUP_RETENTION_DAYS
+          : Number(rawCfg.retentionDailyDays ?? DEFAULT_BACKUP_RETENTION_DAYS);
+
+      const migratedLogRetentionDays =
+        !logRetentionConfiguredByUser && rawCfg.logRetentionDays === undefined
+          ? DEFAULT_LOG_RETENTION_DAYS
+          : Number(rawCfg.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS);
+
       return {
         config: {
           ...DEFAULT_SCHEDULE_CONFIG,
-          ...(parsed?.config || {}),
+          ...rawCfg,
+          retentionDailyDays: Math.min(365, Math.max(1, Math.round(migratedRetentionDailyDays || DEFAULT_BACKUP_RETENTION_DAYS))),
+          logRetentionDays: Math.min(365, Math.max(1, Math.round(migratedLogRetentionDays || DEFAULT_LOG_RETENTION_DAYS))),
         },
+        retentionConfiguredByUser,
+        logRetentionConfiguredByUser,
         lastDate0600: parsed?.lastDate0600,
         lastDate2359: parsed?.lastDate2359,
         lastSlot30m: parsed?.lastSlot30m,
@@ -1580,14 +1608,14 @@ export function pruneExpiredServerBackups(configOverride?: ServerBackupScheduleC
   const nowMs = Date.now();
   const maxAge30mMs = Math.max(1, cfg.retention30mDays) * 24 * 60 * 60 * 1000;
   const maxAgeDailyMs = Math.max(1, cfg.retentionDailyDays) * 24 * 60 * 60 * 1000;
-  const maxAgePreRestoreMs = 14 * 24 * 60 * 60 * 1000;
+  const maxAgePreRestoreMs = Math.max(1, cfg.retentionDailyDays) * 24 * 60 * 60 * 1000;
 
   const all = listServerBackupsOnDisk('all');
   let removed = 0;
 
-  // Keep at least 5 pre_restore files regardless of age
+  // Keep up to 3 latest pre_restore files as emergency rollback insurance
   const preRestoreFiles = all.filter((b) => b.kind === 'pre_restore');
-  const keepPreRestore = new Set(preRestoreFiles.slice(0, 5).map((b) => b.filename));
+  const keepPreRestore = new Set(preRestoreFiles.slice(0, 3).map((b) => b.filename));
 
   for (const item of all) {
     const ageMs = nowMs - new Date(item.createdAt).getTime();
@@ -1638,6 +1666,10 @@ export function updateServerBackupScheduleConfig(
       patch.retention30mDays !== undefined
         ? Math.min(30, Math.max(1, Math.round(Number(patch.retention30mDays))))
         : state.config.retention30mDays,
+    logRetentionDays:
+      patch.logRetentionDays !== undefined
+        ? Math.min(365, Math.max(1, Math.round(Number(patch.logRetentionDays))))
+        : (state.config.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS),
     allActiveBranches:
       typeof patch.allActiveBranches === 'boolean' ? patch.allActiveBranches : state.config.allActiveBranches,
     includeRawSyncTables:
@@ -1645,6 +1677,8 @@ export function updateServerBackupScheduleConfig(
         ? patch.includeRawSyncTables
         : Boolean(state.config.includeRawSyncTables),
   };
+  if (patch.retentionDailyDays !== undefined) state.retentionConfiguredByUser = true;
+  if (patch.logRetentionDays !== undefined) state.logRetentionConfiguredByUser = true;
   state.config = next;
   writeSchedulerState(state);
   return next;
@@ -1701,6 +1735,13 @@ async function runScheduledBatch(kind: 'scheduled_0600' | 'scheduled_2359' | 'in
     }
 
     const pruned = pruneExpiredServerBackups(state.config);
+    // Once nightly at 23:59, also prune expired operational logs/sessions/tombstones (14-day default)
+    if (kind === 'scheduled_2359') {
+      const logDays = state.config.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS;
+      for (const branchId of branchIds) {
+        await runAutomatedDailyMaintenanceCleanup(branchId, logDays);
+      }
+    }
     const refreshed = readSchedulerState();
     const nowIso = new Date().toISOString();
     if (kind === 'scheduled_0600') refreshed.lastRun0600 = nowIso;

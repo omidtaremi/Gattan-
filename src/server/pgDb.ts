@@ -386,7 +386,7 @@ export async function resolveBranchRecord(branchIdOrSlug?: string): Promise<Bran
   throw new Error('شعبه مورد نظر یافت نشد.');
 }
 
-async function getBranchContext(
+export async function getBranchContext(
   branchIdOrSlug?: string
 ): Promise<{ targetPool: Pool; branch: BranchDefinition }> {
   if (!pool) {
@@ -2039,10 +2039,10 @@ async function applyRecordPatchInTx(
     [collectionKey, username, nextVersion]
   );
 
-  // Periodically prune tombstones older than 30 days so the tombstone table stays tiny
+  // Periodically prune tombstones older than 14 days so the tombstone table stays tiny
   if (nextVersion % 25 === 0) {
     await client.query(
-      `DELETE FROM app_collection_tombstones WHERE collection_key = $1 AND deleted_at < NOW() - INTERVAL '30 days'`,
+      `DELETE FROM app_collection_tombstones WHERE collection_key = $1 AND deleted_at < NOW() - INTERVAL '14 days'`,
       [collectionKey]
     );
   }

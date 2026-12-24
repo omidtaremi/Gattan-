@@ -20,6 +20,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import {
   KpiStrip,
@@ -238,6 +239,10 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
           ...db,
           counterpartySettlements: updated
         });
+        const remainingPeriodNos = updated
+          .filter(item => item.periodId === activePeriodId)
+          .map(item => item.settlementNo);
+        void rewindDocSequenceOnDelete('treasury_settlement', activePeriodId, s.settlementNo, remainingPeriodNos);
       }
     );
   };

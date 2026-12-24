@@ -272,6 +272,7 @@ export async function saveDocSequenceConfig(
     padLength: number;
     startNumber: number;
     scopeMode: 'branch_period' | 'branch_global';
+    allowReset?: boolean;
   },
   actor: AuthUserLike
 ): Promise<ErpDocSequenceConfig> {
@@ -290,7 +291,7 @@ export async function saveDocSequenceConfig(
 
   const prevList = await listDocSequenceConfigs(branchId, periodId);
   const prev = prevList.find((x) => x.docType === payload.docType);
-  if (prev && prev.lastValue > 0 && startNumber <= prev.lastValue && startNumber !== prev.startNumber) {
+  if (!payload.allowReset && prev && prev.lastValue > 0 && startNumber <= prev.lastValue && startNumber !== prev.startNumber) {
     throw new Error(
       `شماره شروع جدید (${startNumber}) نمی‌تواند کوچکتر یا مساوی آخرین شماره صادرشده (${prev.lastValue}) باشد؛ بازیافت شماره سند مجاز نیست.`
     );
@@ -4285,6 +4286,671 @@ export async function syncClientDocSequenceLastValue(
   return refreshed.find((c) => c.docType === payload.docType)!;
 }
 
+export async function rewindDocSequenceOnDelete(
+  branchId: string,
+  periodId: string,
+  payload: { docType: ErpDocumentType; remainingMax: number; deletedSeq?: number },
+  actor: AuthUserLike
+): Promise<ErpDocSequenceConfig> {
+  if (!ALL_DOC_TYPES.includes(payload.docType)) {
+    throw new Error('نوع سند معتبر نیست.');
+  }
+  const safeRemainingMax = Math.max(0, Math.floor(Number(payload.remainingMax || 0)));
+  const configs = await listDocSequenceConfigs(branchId, periodId);
+  const cfg = configs.find((c) => c.docType === payload.docType)!;
+  const effectivePeriodKey = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+  const seqKey = `doc_${payload.docType}`;
+  const { pg, pool } = await getOpsPool(branchId);
+
+  // Security & integrity invariant: deletion rewind can ONLY lower `last_value` down to
+  // `safeRemainingMax` (never arbitrarily inflate a sequence without admin rights).
+  const nextVal = Math.min(cfg.lastValue || 0, safeRemainingMax);
+  const targetVal =
+    typeof payload.deletedSeq === 'number' && payload.deletedSeq > safeRemainingMax
+      ? safeRemainingMax
+      : nextVal;
+
+  if (!pg || !pool) {
+    localOps.seq.set(`${seqKey}:${branchId}:${effectivePeriodKey}`, targetVal);
+  } else {
+    await pool.query(
+      `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
+         last_value = EXCLUDED.last_value,
+         updated_at = NOW()`,
+      [branchId, effectivePeriodKey, seqKey, targetVal]
+    );
+  }
+
+  const refreshed = await listDocSequenceConfigs(branchId, periodId);
+  return refreshed.find((c) => c.docType === payload.docType)!;
+}
+
+export interface ClientDocCascadeChange {
+  id: string;
+  oldNo: string;
+  newNo: string;
+}
+
+export interface ClientDocCascadeResult {
+  docType: ErpDocumentType;
+  dryRun: boolean;
+  cascadedRefsCount: number;
+  cascadedTargets: string[];
+}
+
+export async function applyClientDocCascadeInPg(
+  branchId: string,
+  periodId: string,
+  payload: {
+    docType: ErpDocumentType;
+    changes: ClientDocCascadeChange[];
+    dryRun?: boolean;
+  },
+  actor: AuthUserLike
+): Promise<ClientDocCascadeResult> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('بروزرسانی ارجاعات اسناد فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+  const docType = payload.docType;
+  const dryRun = Boolean(payload.dryRun);
+  const cleanChanges = (Array.isArray(payload.changes) ? payload.changes : [])
+    .map((c) => ({
+      id: String(c?.id || '').trim(),
+      oldNo: String(c?.oldNo || '').trim(),
+      newNo: String(c?.newNo || '').trim(),
+    }))
+    .filter((c) => c.id && c.newNo);
+
+  if (cleanChanges.length === 0) {
+    return { docType, dryRun, cascadedRefsCount: 0, cascadedTargets: [] };
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return { docType, dryRun, cascadedRefsCount: 0, cascadedTargets: [] };
+  }
+
+  const client = await pool.connect();
+  let cascadedRefsCount = 0;
+  const cascadedTargets: string[] = [];
+  const CHUNK_SIZE = 500;
+
+  try {
+    if (!dryRun) await client.query('BEGIN');
+
+    const runStep = async (
+      label: string,
+      countFn: (ids: string[], oldNos: string[]) => Promise<number>,
+      updateFn?: (ids: string[], oldNos: string[], newNos: string[]) => Promise<number>
+    ) => {
+      const sp = `sp_cl_${label.length}_${cascadedTargets.length}`;
+      if (!dryRun) await client.query(`SAVEPOINT ${sp}`);
+      try {
+        let totalHits = 0;
+        for (let offset = 0; offset < cleanChanges.length; offset += CHUNK_SIZE) {
+          const slice = cleanChanges.slice(offset, offset + CHUNK_SIZE);
+          const ids = slice.map((c) => c.id);
+          const oldNos = slice.map((c) => c.oldNo);
+          const newNos = slice.map((c) => c.newNo);
+          if (dryRun || !updateFn) {
+            totalHits += await countFn(ids, oldNos);
+          } else {
+            totalHits += await updateFn(ids, oldNos, newNos);
+          }
+        }
+        if (totalHits > 0) {
+          cascadedRefsCount += totalHits;
+          cascadedTargets.push(`${label} (${totalHits})`);
+        }
+        if (!dryRun) await client.query(`RELEASE SAVEPOINT ${sp}`);
+      } catch (err: any) {
+        if (!dryRun) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+          await client.query(`RELEASE SAVEPOINT ${sp}`);
+        }
+        if (err?.code !== '42P01' && err?.code !== '42703') {
+          throw err;
+        }
+      }
+    };
+
+    if (docType === 'treasury_receipt') {
+      await runStep(
+        'فاکتورهای فروش متصل (POS / سپیدار)',
+        async (ids, oldNos) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM pos_invoices
+             WHERE branch_id = $1 AND period_id = $2
+               AND (linked_treasury_receipt_id = ANY($3::text[])
+                 OR (COALESCE(linked_treasury_receipt_no, '') <> '' AND linked_treasury_receipt_no = ANY($4::text[])))`,
+            [branchId, periodId, ids, oldNos.filter(Boolean)]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE pos_invoices AS p
+             SET linked_treasury_receipt_no = v.new_no,
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, old_no, new_no)
+             WHERE p.branch_id = $4 AND p.period_id = $5
+               AND (p.linked_treasury_receipt_id = v.id
+                 OR (v.old_no <> '' AND p.linked_treasury_receipt_no = v.old_no))
+               AND COALESCE(p.linked_treasury_receipt_no, '') <> v.new_no`,
+            [ids, oldNos, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (
+      [
+        'treasury_receipt',
+        'treasury_payment',
+        'treasury_settlement',
+        'treasury_barter',
+        'treasury_barter_contract',
+        'treasury_shift_closeout',
+        'personnel_settlement',
+      ].includes(docType)
+    ) {
+      await runStep(
+        'ارجاع اسناد حسابداری',
+        async (_ids, oldNos) => {
+          const validOlds = oldNos.filter(Boolean);
+          if (validOlds.length === 0) return 0;
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_journal_vouchers
+             WHERE branch_id = $1 AND period_id = $2 AND reference_no = ANY($3::text[])`,
+            [branchId, periodId, validOlds]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (_ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_journal_vouchers AS j
+             SET reference_no = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, new_no)
+             WHERE j.branch_id = $3 AND j.period_id = $4
+               AND v.old_no <> '' AND j.reference_no = v.old_no AND j.reference_no <> v.new_no`,
+            [oldNos, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (docType === 'customer_profile') {
+      await runStep(
+        'کد مشتری در فاکتورهای فروش (POS / سپیدار)',
+        async (ids, oldNos) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM pos_invoices
+             WHERE branch_id = $1 AND period_id = $2
+               AND (customer_id = ANY($3::text[]) OR (COALESCE(customer_code, '') <> '' AND customer_code = ANY($4::text[])))`,
+            [branchId, periodId, ids, oldNos.filter(Boolean)]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE pos_invoices AS p
+             SET customer_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, old_no, new_no)
+             WHERE p.branch_id = $4 AND p.period_id = $5
+               AND (p.customer_id = v.id OR (v.old_no <> '' AND p.customer_code = v.old_no))
+               AND COALESCE(p.customer_code, '') <> v.new_no`,
+            [ids, oldNos, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد مشتری در تراکنش‌های فروش دوره',
+        async (ids, oldNos) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM app_collection_records
+             WHERE collection_key = 'salesTransactions'
+               AND data->>'periodId' = $1
+               AND (data->>'customerId' = ANY($2::text[])
+                 OR (COALESCE(data->>'customerCode', '') <> '' AND data->>'customerCode' = ANY($3::text[])))`,
+            [periodId, ids, oldNos.filter(Boolean)]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, '{customerCode}', to_jsonb(v.new_no), true),
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, old_no, new_no)
+             WHERE r.collection_key = 'salesTransactions'
+               AND r.data->>'periodId' = $4
+               AND (r.data->>'customerId' = v.id OR (v.old_no <> '' AND r.data->>'customerCode' = v.old_no))
+               AND COALESCE(r.data->>'customerCode', '') <> v.new_no`,
+            [ids, oldNos, newNos, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (docType === 'product_catalog') {
+      await runStep(
+        'کد محصول در سفارش‌های تولید',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM erp_production_orders
+             WHERE branch_id = $1 AND period_id = $2 AND product_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE erp_production_orders AS o
+             SET product_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE o.branch_id = $3 AND o.period_id = $4 AND o.product_id = v.id
+               AND COALESCE(o.product_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در گردش‌های انبار',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_inventory_movements
+             WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'product' AND item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_inventory_movements AS m
+             SET item_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE m.branch_id = $3 AND m.period_id = $4 AND m.item_kind = 'product' AND m.item_id = v.id
+               AND COALESCE(m.item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در دفتر ضایعات و مازاد',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger
+             WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'product' AND item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_waste_surplus_ledger AS w
+             SET item_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE w.branch_id = $3 AND w.period_id = $4 AND w.item_kind = 'product' AND w.item_id = v.id
+               AND COALESCE(w.item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در قوانین مالیاتی (VAT)',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_vat_item_rules
+             WHERE branch_id = $1 AND period_id = $2 AND target_type = 'product' AND target_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_vat_item_rules AS vr
+             SET target_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE vr.branch_id = $3 AND vr.period_id = $4 AND vr.target_type = 'product' AND vr.target_id = v.id
+               AND COALESCE(vr.target_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در سفارش‌های آنلاین',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM online_order_items WHERE product_id = ANY($1::text[])`,
+            [ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE online_order_items AS oi
+             SET product_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE oi.product_id = v.id AND COALESCE(oi.product_code, '') <> v.new_no`,
+            [ids, newNos]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در سطرهای فاکتورهای فروش (POS / سپیدار)',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt
+             FROM pos_invoices p
+             WHERE p.branch_id = $1 AND p.period_id = $2
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(p.lines_json) AS elem
+                 WHERE elem->>'productId' = ANY($3::text[])
+               )`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE pos_invoices AS p
+             SET lines_json = (
+               SELECT COALESCE(
+                 jsonb_agg(
+                   CASE
+                     WHEN m.new_no IS NOT NULL
+                       THEN jsonb_set(elem, '{productCode}', to_jsonb(m.new_no), true)
+                     ELSE elem
+                   END
+                 ),
+                 '[]'::jsonb
+               )
+               FROM jsonb_array_elements(p.lines_json) AS elem
+               LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no)
+                 ON (elem->>'productId') = m.id
+             ),
+             updated_at = NOW()
+             WHERE p.branch_id = $3 AND p.period_id = $4
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(p.lines_json) AS elem
+                 WHERE elem->>'productId' = ANY($1::text[])
+               )`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در تراکنش‌های فروش دوره (SQL)',
+        async (ids, oldNos) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM app_collection_records
+             WHERE collection_key = 'salesTransactions'
+               AND data->>'periodId' = $1
+               AND (data->>'productId' = ANY($2::text[])
+                 OR (COALESCE(data->>'productCode', '') <> '' AND data->>'productCode' = ANY($3::text[])))`,
+            [periodId, ids, oldNos.filter(Boolean)]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, '{productCode}', to_jsonb(v.new_no), true),
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, old_no, new_no)
+             WHERE r.collection_key = 'salesTransactions'
+               AND r.data->>'periodId' = $4
+               AND (r.data->>'productId' = v.id OR (v.old_no <> '' AND r.data->>'productCode' = v.old_no))
+               AND COALESCE(r.data->>'productCode', '') <> v.new_no`,
+            [ids, oldNos, newNos, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (docType === 'item_catalog') {
+      await runStep(
+        'کد کالا در گردش‌های انبار',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_inventory_movements
+             WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'item' AND item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_inventory_movements AS m
+             SET item_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE m.branch_id = $3 AND m.period_id = $4 AND m.item_kind = 'item' AND m.item_id = v.id
+               AND COALESCE(m.item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد کالا در دفتر ضایعات و مازاد',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger
+             WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'item' AND item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_waste_surplus_ledger AS w
+             SET item_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE w.branch_id = $3 AND w.period_id = $4 AND w.item_kind = 'item' AND w.item_id = v.id
+               AND COALESCE(w.item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد کالا در قوانین مالیاتی (VAT)',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_vat_item_rules
+             WHERE branch_id = $1 AND period_id = $2 AND target_type = 'item' AND target_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_vat_item_rules AS vr
+             SET target_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE vr.branch_id = $3 AND vr.period_id = $4 AND vr.target_type = 'item' AND vr.target_id = v.id
+               AND COALESCE(vr.target_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    // Always update Sepidar staging display label (`suggested_erp_label`) while keeping
+    // Sepidar original `doc_number` & `source_id` untouched.
+    if (
+      [
+        'treasury_receipt',
+        'treasury_payment',
+        'treasury_settlement',
+        'customer_profile',
+        'supplier_profile',
+        'product_catalog',
+        'item_catalog',
+      ].includes(docType)
+    ) {
+      await runStep(
+        'برچسب نمایشی در تطبیق سپیدار (با حفظ کد مبدأ سپیدار)',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM sepidar_staging_records
+             WHERE branch_id = $1 AND erp_record_id = ANY($2::text[])`,
+            [branchId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE sepidar_staging_records AS s
+             SET suggested_erp_label = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE s.branch_id = $3 AND s.erp_record_id = v.id
+               AND COALESCE(s.suggested_erp_label, '') <> v.new_no`,
+            [ids, newNos, branchId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (!dryRun) await client.query('COMMIT');
+    return { docType, dryRun, cascadedRefsCount, cascadedTargets };
+  } catch (err) {
+    if (!dryRun) await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function extractMaxSeqFromStrings(values: string[], prefix: string, separator: string): number {
+  let maxSeq = 0;
+  const fullPrefix = `${prefix}${separator}`;
+  const resolvedFullPrefix = fullPrefix.replace(/\{YEAR\}/gi, '\\d{4}');
+  const prefixRegex = resolvedFullPrefix ? new RegExp(`^${resolvedFullPrefix}(\\d+)$`) : null;
+  for (const raw of values) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    if (prefixRegex) {
+      const m = s.match(prefixRegex);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        continue;
+      }
+    }
+    const tail = s.match(/(\d+)$/);
+    if (tail) {
+      const n = Number(tail[1]);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  return maxSeq;
+}
+
+export async function syncAllServerDocSequencesFromLiveData(
+  branchId: string,
+  periodId: string,
+  actor: AuthUserLike
+): Promise<{ updated: Array<{ docType: ErpDocumentType; lastValue: number }> }> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('همگام‌سازی شمارنده‌های سرور فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+
+  const SERVER_TABLE_SPEC: Partial<
+    Record<ErpDocumentType, { table: string; noCol: string; extraWhere?: string; noPeriodCol?: boolean }>
+  > = {
+    sale_invoice: { table: 'pos_invoices', noCol: 'invoice_no' },
+    purchase_invoice: { table: 'erp_purchase_invoices', noCol: 'doc_no' },
+    purchase_receipt: { table: 'erp_purchase_receipts', noCol: 'receipt_no' },
+    inventory_issue: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      extraWhere: `AND movement_type IN ('sale_issue','production_issue','waste_issue','manual_issue','purchase_return')`,
+    },
+    warehouse_transfer: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      extraWhere: `AND movement_type IN ('transfer_in','transfer_out')`,
+    },
+    production_receipt: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      extraWhere: `AND movement_type = 'production_receipt'`,
+    },
+    stock_count: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      extraWhere: `AND movement_type = 'stock_count_adjustment'`,
+    },
+    journal_voucher: { table: 'acc_journal_vouchers', noCol: 'voucher_no' },
+    production_order: { table: 'erp_production_orders', noCol: 'order_no' },
+    waste_surplus: { table: 'acc_waste_surplus_ledger', noCol: 'doc_no' },
+    waste_sale_invoice: { table: 'acc_waste_sale_invoices', noCol: 'invoice_no' },
+    expense_voucher: { table: 'acc_expense_vouchers', noCol: 'expense_no' },
+    online_order: { table: 'online_orders', noCol: 'public_order_code', noPeriodCol: true },
+  };
+
+  const configs = await listDocSequenceConfigs(branchId, periodId);
+  const { pg, pool } = await getOpsPool(branchId);
+  const updated: Array<{ docType: ErpDocumentType; lastValue: number }> = [];
+  if (!pg || !pool) return { updated };
+
+  for (const cfg of configs) {
+    const spec = SERVER_TABLE_SPEC[cfg.docType];
+    if (!spec) continue;
+    const isGlobal = spec.noPeriodCol || cfg.scopeMode === 'branch_global';
+    const effectivePeriodKey = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+    try {
+      const sql = isGlobal
+        ? `SELECT ${spec.noCol}::text AS doc_no FROM ${spec.table} WHERE branch_id = $1 ${spec.extraWhere || ''}`
+        : `SELECT ${spec.noCol}::text AS doc_no FROM ${spec.table} WHERE branch_id = $1 AND period_id = $2 ${spec.extraWhere || ''}`;
+      const res = await pool.query<{ doc_no: string }>(sql, isGlobal ? [branchId] : [branchId, periodId]);
+      const trueMax = extractMaxSeqFromStrings(
+        res.rows.map((r) => String(r.doc_no || '')),
+        cfg.prefix,
+        cfg.separator
+      );
+      await pool.query(
+        `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
+           last_value = EXCLUDED.last_value,
+           updated_at = NOW()`,
+        [branchId, effectivePeriodKey, `doc_${cfg.docType}`, trueMax]
+      );
+      updated.push({ docType: cfg.docType, lastValue: trueMax });
+    } catch {
+      // ignore absent optional table
+    }
+  }
+
+  return { updated };
+}
+
 export async function resequenceServerDocuments(
   branchId: string,
   periodId: string,
@@ -4295,6 +4961,7 @@ export async function resequenceServerDocuments(
     separator?: string;
     padLength?: number;
     startNumber?: number;
+    scopeMode?: 'branch_period' | 'branch_global';
   },
   actor: AuthUserLike
 ): Promise<ErpResequenceResult> {
@@ -4307,6 +4974,12 @@ export async function resequenceServerDocuments(
 
   const configs = await listDocSequenceConfigs(branchId, periodId);
   const currentCfg = configs.find((c) => c.docType === payload.docType)!;
+  const effectiveScopeMode: 'branch_period' | 'branch_global' =
+    payload.scopeMode === 'branch_global'
+      ? 'branch_global'
+      : payload.scopeMode === 'branch_period'
+      ? 'branch_period'
+      : currentCfg.scopeMode;
   const prefix = clampStr(payload.prefix ?? currentCfg.prefix, 24).replace(/[^A-Za-z0-9\u0600-\u06FF_{}-]/g, '') || currentCfg.prefix;
   const separator = clampStr(payload.separator ?? currentCfg.separator, 3);
   const padLength = 1;
@@ -4321,7 +4994,7 @@ export async function resequenceServerDocuments(
     extraWhere?: string;
     noPeriodCol?: boolean;
     integerNo?: boolean;
-    cascades: Array<{ label: string; table: string; col: string }>;
+    cascades: Array<{ label: string; table: string; col: string; isInteger?: boolean; noPeriodCol?: boolean }>;
   }
 
   const SPEC_MAP: Partial<Record<ErpDocumentType, PrimarySpec>> = {
@@ -4407,15 +5080,21 @@ export async function resequenceServerDocuments(
         { label: 'فاکتورهای فروش POS (بهای تمام‌شده)', table: 'pos_invoices', col: 'cogs_voucher_no' },
         { label: 'فاکتورهای فروش POS (دریافت)', table: 'pos_invoices', col: 'receipt_voucher_no' },
         { label: 'گردش‌های انبار', table: 'acc_inventory_movements', col: 'journal_voucher_no' },
-        { label: 'دفتر ضایعات و مازاد', table: 'acc_waste_surplus_ledger', col: 'journal_voucher_no' },
+        { label: 'دفتر ضایعات و مازاد (سند اصلی)', table: 'acc_waste_surplus_ledger', col: 'journal_voucher_no' },
+        { label: 'دفتر ضایعات و مازاد (سند برگشتی)', table: 'acc_waste_surplus_ledger', col: 'reversal_journal_voucher_no' },
+        { label: 'فاکتورهای فروش ضایعات (سند اصلی)', table: 'acc_waste_sale_invoices', col: 'journal_voucher_no' },
+        { label: 'فاکتورهای فروش ضایعات (سند برگشتی)', table: 'acc_waste_sale_invoices', col: 'reversal_voucher_no' },
         { label: 'سفارش‌های تولید (مصرف)', table: 'erp_production_orders', col: 'consumption_voucher_no' },
         { label: 'سفارش‌های تولید (تکمیل)', table: 'erp_production_orders', col: 'completion_voucher_no' },
         { label: 'اسناد تجمیعی تولید', table: 'erp_production_gl_batches', col: 'journal_voucher_no' },
         { label: 'اسناد برگشتی تولید', table: 'erp_production_gl_batches', col: 'reversal_voucher_no' },
         { label: 'دفتر مالیات خرید (VAT)', table: 'acc_purchase_vat_ledger', col: 'journal_voucher_no' },
-        { label: 'اسناد حقوق و دستمزد', table: 'acc_payroll_gl_vouchers', col: 'journal_voucher_no' },
+        { label: 'اسناد حقوق و دستمزد (اصلی)', table: 'acc_payroll_gl_vouchers', col: 'journal_voucher_no' },
+        { label: 'اسناد حقوق و دستمزد (برگشتی)', table: 'acc_payroll_gl_vouchers', col: 'reversal_voucher_no' },
         { label: 'تسویه‌های حقوق', table: 'acc_payroll_settlement_links', col: 'journal_voucher_no' },
-        { label: 'اسناد هزینه', table: 'acc_expense_vouchers', col: 'journal_voucher_no' },
+        { label: 'اسناد هزینه', table: 'acc_expense_vouchers', col: 'linked_journal_voucher_no', isInteger: true },
+        { label: 'لینک اسناد سیستم‌های بیرونی (سپیدار/سامان)', table: 'acc_external_post_links', col: 'journal_voucher_no' },
+        { label: 'اسناد استهلاک دارایی ثابت', table: 'acc_depreciation_runs', col: 'journal_voucher_no' },
       ],
     },
     production_order: {
@@ -4457,7 +5136,7 @@ export async function resequenceServerDocuments(
       dateCol: 'created_at',
       noPeriodCol: true,
       cascades: [
-        { label: 'فاکتورهای فروش یکپارچه', table: 'pos_invoices', col: 'external_source_code' },
+        { label: 'فاکتورهای فروش آنلاین', table: 'pos_invoices', col: 'external_source_code', noPeriodCol: true },
       ],
     },
   };
@@ -4630,22 +5309,43 @@ export async function resequenceServerDocuments(
 
     const changedRows = plan.filter((p) => p.oldNo !== p.newNo);
     const newLastValue = plan.length > 0 ? startNumber + plan.length - 1 : 0;
+    const scopeCascadesToPeriod = !spec.noPeriodCol && currentCfg.scopeMode !== 'branch_global';
 
-    if (dryRun || changedRows.length === 0) {
+    if (dryRun) {
       let estimatedCascade = 0;
       const previewTargets: string[] = [];
       const oldNos = changedRows.map((c) => c.oldNo).filter(Boolean);
       if (oldNos.length > 0) {
         for (const cas of spec.cascades) {
           try {
-            const cntRes = await client.query(
-              `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND ${cas.col} = ANY($2::text[])`,
-              [branchId, oldNos]
-            );
-            const cnt = Number(cntRes.rows[0]?.cnt || 0);
-            if (cnt > 0) {
-              estimatedCascade += cnt;
-              previewTargets.push(`${cas.label} (${cnt})`);
+            if (cas.isInteger) {
+              const oldInts = oldNos.map((n) => Number(n)).filter((n) => Number.isInteger(n));
+              if (oldInts.length === 0) continue;
+              const usePeriod = scopeCascadesToPeriod && !cas.noPeriodCol;
+              const cntRes = await client.query(
+                usePeriod
+                  ? `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND period_id = $2 AND ${cas.col} = ANY($3::int[])`
+                  : `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND ${cas.col} = ANY($2::int[])`,
+                usePeriod ? [branchId, periodId, oldInts] : [branchId, oldInts]
+              );
+              const cnt = Number(cntRes.rows[0]?.cnt || 0);
+              if (cnt > 0) {
+                estimatedCascade += cnt;
+                previewTargets.push(`${cas.label} (${cnt})`);
+              }
+            } else {
+              const usePeriod = scopeCascadesToPeriod && !cas.noPeriodCol;
+              const cntRes = await client.query(
+                usePeriod
+                  ? `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND period_id = $2 AND ${cas.col} = ANY($3::text[])`
+                  : `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND ${cas.col} = ANY($2::text[])`,
+                usePeriod ? [branchId, periodId, oldNos] : [branchId, oldNos]
+              );
+              const cnt = Number(cntRes.rows[0]?.cnt || 0);
+              if (cnt > 0) {
+                estimatedCascade += cnt;
+                previewTargets.push(`${cas.label} (${cnt})`);
+              }
             }
           } catch {
             // table or column absent on this deployment
@@ -4657,7 +5357,7 @@ export async function resequenceServerDocuments(
         dryRun,
         affectedCount: changedRows.length,
         cascadedRefsCount: estimatedCascade,
-        newLastValue: plan.length > 0 ? newLastValue : currentCfg.lastValue,
+        newLastValue,
         previewSamples: plan.slice(0, 15).map((p) => ({ id: p.id, oldNo: p.oldNo, newNo: p.newNo, date: p.date })),
         cascadedTargets: previewTargets,
       };
@@ -4670,108 +5370,193 @@ export async function resequenceServerDocuments(
 
     const CHUNK_SIZE = 1000;
 
-    // Phase 1: Stage primary document numbers to temporary unique values in batched UNNEST chunks
-    for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
-      const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
-      const ids = slice.map((ch) => ch.id);
-      if (spec.integerNo) {
-        const temps = slice.map((_, idx) => -(1_000_000 + offset + idx));
-        await client.query(
-          `UPDATE ${spec.table} AS t
-           SET ${spec.noCol} = v.tmp_no
-           FROM UNNEST($1::text[], $2::int[]) AS v(id, tmp_no)
-           WHERE t.id = v.id AND t.branch_id = $3`,
-          [ids, temps, branchId]
-        );
-      } else {
-        const temps = slice.map((_, idx) => `__RSQ_${stageToken}_${offset + idx}`);
-        await client.query(
-          `UPDATE ${spec.table} AS t
-           SET ${spec.noCol} = v.tmp_no
-           FROM UNNEST($1::text[], $2::text[]) AS v(id, tmp_no)
-           WHERE t.id = v.id AND t.branch_id = $3`,
-          [ids, temps, branchId]
-        );
-      }
-    }
-
-    // Phase 2: Assign final formatted numbers on primary table in batched UNNEST chunks
-    for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
-      const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
-      const ids = slice.map((ch) => ch.id);
-      if (spec.integerNo) {
-        const finals = slice.map((ch) => ch.seqNum);
-        await client.query(
-          `UPDATE ${spec.table} AS t
-           SET ${spec.noCol} = v.new_no
-           FROM UNNEST($1::text[], $2::int[]) AS v(id, new_no)
-           WHERE t.id = v.id AND t.branch_id = $3`,
-          [ids, finals, branchId]
-        );
-      } else {
-        const finals = slice.map((ch) => ch.newNo);
-        await client.query(
-          `UPDATE ${spec.table} AS t
-           SET ${spec.noCol} = v.new_no
-           FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
-           WHERE t.id = v.id AND t.branch_id = $3`,
-          [ids, finals, branchId]
-        );
-      }
-    }
-
-    // Phase 3: Cascade updated numbers across every referencing table (batched two-phase staging with SAVEPOINT safety)
-    const cascadePairs = changedRows
-      .map((ch, idx) => ({ oldNo: ch.oldNo, newNo: ch.newNo, stageNo: `__RSQC_${stageToken}_${idx}` }))
-      .filter((p) => Boolean(p.oldNo));
-
-    for (let cIdx = 0; cIdx < spec.cascades.length; cIdx++) {
-      const cas = spec.cascades[cIdx];
-      const sp = `sp_cas_${cIdx}`;
-      await client.query(`SAVEPOINT ${sp}`);
-      try {
-        let tblCount = 0;
-        for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
-          const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
-          const oldNos = slice.map((p) => p.oldNo);
-          const stageNos = slice.map((p) => p.stageNo);
-          const r1 = await client.query(
-            `UPDATE ${cas.table} AS t
-             SET ${cas.col} = v.stage_no
-             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, stage_no)
-             WHERE t.branch_id = $3 AND t.${cas.col} = v.old_no`,
-            [oldNos, stageNos, branchId]
+    if (changedRows.length > 0) {
+      // Phase 1: Stage primary document numbers to temporary unique values in batched UNNEST chunks
+      for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
+        const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
+        const ids = slice.map((ch) => ch.id);
+        if (spec.integerNo) {
+          const temps = slice.map((_, idx) => -(1_000_000 + offset + idx));
+          await client.query(
+            `UPDATE ${spec.table} AS t
+             SET ${spec.noCol} = v.tmp_no
+             FROM UNNEST($1::text[], $2::int[]) AS v(id, tmp_no)
+             WHERE t.id = v.id AND t.branch_id = $3`,
+            [ids, temps, branchId]
           );
-          tblCount += Number(r1.rowCount || 0);
+        } else {
+          const temps = slice.map((_, idx) => `__RSQ_${stageToken}_${offset + idx}`);
+          await client.query(
+            `UPDATE ${spec.table} AS t
+             SET ${spec.noCol} = v.tmp_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, tmp_no)
+             WHERE t.id = v.id AND t.branch_id = $3`,
+            [ids, temps, branchId]
+          );
         }
-        if (tblCount > 0) {
-          for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
-            const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
-            const stageNos = slice.map((p) => p.stageNo);
-            const newNos = slice.map((p) => p.newNo);
+      }
+
+      // Phase 2: Assign final formatted numbers on primary table in batched UNNEST chunks
+      // NOTE: External source columns (e.g. external_source_code / sepidar doc_number) are preserved untouched.
+      for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
+        const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
+        const ids = slice.map((ch) => ch.id);
+        if (spec.integerNo) {
+          const finals = slice.map((ch) => ch.seqNum);
+          await client.query(
+            `UPDATE ${spec.table} AS t
+             SET ${spec.noCol} = v.new_no
+             FROM UNNEST($1::text[], $2::int[]) AS v(id, new_no)
+             WHERE t.id = v.id AND t.branch_id = $3`,
+            [ids, finals, branchId]
+          );
+        } else {
+          const finals = slice.map((ch) => ch.newNo);
+          await client.query(
+            `UPDATE ${spec.table} AS t
+             SET ${spec.noCol} = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE t.id = v.id AND t.branch_id = $3`,
+            [ids, finals, branchId]
+          );
+        }
+      }
+
+      // Phase 3: Cascade updated numbers across every referencing table (batched two-phase staging with SAVEPOINT safety)
+      const cascadePairs = changedRows
+        .map((ch, idx) => ({ oldNo: ch.oldNo, newNo: ch.newNo, stageNo: `__RSQC_${stageToken}_${idx}` }))
+        .filter((p) => Boolean(p.oldNo));
+
+      for (let cIdx = 0; cIdx < spec.cascades.length; cIdx++) {
+        const cas = spec.cascades[cIdx];
+        const usePeriod = scopeCascadesToPeriod && !cas.noPeriodCol;
+        const sp = `sp_cas_${cIdx}`;
+        await client.query(`SAVEPOINT ${sp}`);
+        try {
+          let tblCount = 0;
+          if (cas.isInteger) {
+            const intPairs = cascadePairs
+              .map((p, idx) => ({
+                oldInt: Number(p.oldNo),
+                newInt: Number(p.newNo),
+                stageInt: -(1_000_000 + idx),
+              }))
+              .filter((p) => Number.isInteger(p.oldInt) && Number.isInteger(p.newInt));
+            for (let offset = 0; offset < intPairs.length; offset += CHUNK_SIZE) {
+              const slice = intPairs.slice(offset, offset + CHUNK_SIZE);
+              const oldInts = slice.map((p) => p.oldInt);
+              const stageInts = slice.map((p) => p.stageInt);
+              const r1 = await client.query(
+                usePeriod
+                  ? `UPDATE ${cas.table} AS t SET ${cas.col} = v.stage_no
+                     FROM UNNEST($1::int[], $2::int[]) AS v(old_no, stage_no)
+                     WHERE t.branch_id = $3 AND t.period_id = $4 AND t.${cas.col} = v.old_no`
+                  : `UPDATE ${cas.table} AS t SET ${cas.col} = v.stage_no
+                     FROM UNNEST($1::int[], $2::int[]) AS v(old_no, stage_no)
+                     WHERE t.branch_id = $3 AND t.${cas.col} = v.old_no`,
+                usePeriod ? [oldInts, stageInts, branchId, periodId] : [oldInts, stageInts, branchId]
+              );
+              tblCount += Number(r1.rowCount || 0);
+            }
+            if (tblCount > 0) {
+              for (let offset = 0; offset < intPairs.length; offset += CHUNK_SIZE) {
+                const slice = intPairs.slice(offset, offset + CHUNK_SIZE);
+                const stageInts = slice.map((p) => p.stageInt);
+                const newInts = slice.map((p) => p.newInt);
+                await client.query(
+                  usePeriod
+                    ? `UPDATE ${cas.table} AS t SET ${cas.col} = v.new_no
+                       FROM UNNEST($1::int[], $2::int[]) AS v(stage_no, new_no)
+                       WHERE t.branch_id = $3 AND t.period_id = $4 AND t.${cas.col} = v.stage_no`
+                    : `UPDATE ${cas.table} AS t SET ${cas.col} = v.new_no
+                       FROM UNNEST($1::int[], $2::int[]) AS v(stage_no, new_no)
+                       WHERE t.branch_id = $3 AND t.${cas.col} = v.stage_no`,
+                  usePeriod ? [stageInts, newInts, branchId, periodId] : [stageInts, newInts, branchId]
+                );
+              }
+              cascadedRefsCount += tblCount;
+              cascadedTargets.push(`${cas.label} (${tblCount})`);
+            }
+          } else {
+            for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
+              const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
+              const oldNos = slice.map((p) => p.oldNo);
+              const stageNos = slice.map((p) => p.stageNo);
+              const r1 = await client.query(
+                usePeriod
+                  ? `UPDATE ${cas.table} AS t
+                     SET ${cas.col} = v.stage_no
+                     FROM UNNEST($1::text[], $2::text[]) AS v(old_no, stage_no)
+                     WHERE t.branch_id = $3 AND t.period_id = $4 AND t.${cas.col} = v.old_no`
+                  : `UPDATE ${cas.table} AS t
+                     SET ${cas.col} = v.stage_no
+                     FROM UNNEST($1::text[], $2::text[]) AS v(old_no, stage_no)
+                     WHERE t.branch_id = $3 AND t.${cas.col} = v.old_no`,
+                usePeriod ? [oldNos, stageNos, branchId, periodId] : [oldNos, stageNos, branchId]
+              );
+              tblCount += Number(r1.rowCount || 0);
+            }
+            if (tblCount > 0) {
+              for (let offset = 0; offset < cascadePairs.length; offset += CHUNK_SIZE) {
+                const slice = cascadePairs.slice(offset, offset + CHUNK_SIZE);
+                const stageNos = slice.map((p) => p.stageNo);
+                const newNos = slice.map((p) => p.newNo);
+                await client.query(
+                  usePeriod
+                    ? `UPDATE ${cas.table} AS t
+                       SET ${cas.col} = v.new_no
+                       FROM UNNEST($1::text[], $2::text[]) AS v(stage_no, new_no)
+                       WHERE t.branch_id = $3 AND t.period_id = $4 AND t.${cas.col} = v.stage_no`
+                    : `UPDATE ${cas.table} AS t
+                       SET ${cas.col} = v.new_no
+                       FROM UNNEST($1::text[], $2::text[]) AS v(stage_no, new_no)
+                       WHERE t.branch_id = $3 AND t.${cas.col} = v.stage_no`,
+                  usePeriod ? [stageNos, newNos, branchId, periodId] : [stageNos, newNos, branchId]
+                );
+              }
+              cascadedRefsCount += tblCount;
+              cascadedTargets.push(`${cas.label} (${tblCount})`);
+            }
+          }
+          await client.query(`RELEASE SAVEPOINT ${sp}`);
+        } catch (err: any) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+          await client.query(`RELEASE SAVEPOINT ${sp}`);
+          if (err?.code !== '42P01' && err?.code !== '42703') {
+            throw err;
+          }
+        }
+      }
+
+      // Sync Sepidar staging display label (`suggested_erp_label`) without touching Sepidar `doc_number`
+      if (docType === 'sale_invoice' || docType === 'purchase_invoice') {
+        const spSep = 'sp_cas_sep_lbl';
+        await client.query(`SAVEPOINT ${spSep}`);
+        try {
+          for (let offset = 0; offset < changedRows.length; offset += CHUNK_SIZE) {
+            const slice = changedRows.slice(offset, offset + CHUNK_SIZE);
             await client.query(
-              `UPDATE ${cas.table} AS t
-               SET ${cas.col} = v.new_no
-               FROM UNNEST($1::text[], $2::text[]) AS v(stage_no, new_no)
-               WHERE t.branch_id = $3 AND t.${cas.col} = v.stage_no`,
-              [stageNos, newNos, branchId]
+              `UPDATE sepidar_staging_records AS s
+               SET suggested_erp_label = v.new_no
+               FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+               WHERE s.branch_id = $3 AND s.erp_record_id = v.id
+                 AND COALESCE(s.suggested_erp_label, '') <> v.new_no`,
+              [slice.map((c) => c.id), slice.map((c) => c.newNo), branchId]
             );
           }
-          cascadedRefsCount += tblCount;
-          cascadedTargets.push(`${cas.label} (${tblCount})`);
-        }
-        await client.query(`RELEASE SAVEPOINT ${sp}`);
-      } catch (err: any) {
-        await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
-        await client.query(`RELEASE SAVEPOINT ${sp}`);
-        if (err?.code !== '42P01' && err?.code !== '42703') {
-          throw err;
+          await client.query(`RELEASE SAVEPOINT ${spSep}`);
+        } catch (err: any) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${spSep}`);
+          await client.query(`RELEASE SAVEPOINT ${spSep}`);
+          if (err?.code !== '42P01' && err?.code !== '42703') {
+            throw err;
+          }
         }
       }
     }
 
-    // Phase 4: Sync sequence counter & config
-    const effectivePeriodKey = currentCfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+    // Phase 4: ALWAYS sync sequence counter & config (even when changedRows.length === 0 or rows.length === 0)
+    const effectivePeriodKey = effectiveScopeMode === 'branch_global' ? '__global__' : periodId;
     await client.query(
       `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
        VALUES ($1, $2, $3, $4, NOW())
@@ -4791,9 +5576,10 @@ export async function resequenceServerDocuments(
          separator = EXCLUDED.separator,
          pad_length = EXCLUDED.pad_length,
          start_number = EXCLUDED.start_number,
+         scope_mode = EXCLUDED.scope_mode,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()`,
-      [branchId, periodId, docType, prefix, separator, padLength, startNumber, currentCfg.scopeMode, actorStr]
+      [branchId, periodId, docType, prefix, separator, padLength, startNumber, effectiveScopeMode, actorStr]
     );
 
     await client.query('COMMIT');

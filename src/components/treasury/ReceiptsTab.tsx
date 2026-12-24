@@ -20,6 +20,7 @@ import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
   previewNextDocNumber,
+  rewindDocSequenceOnDelete,
 } from '../../services/documentNumberingClient';
 import {
   buildUnifiedReceiptFieldsFromLines,
@@ -321,6 +322,10 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
           ...db,
           treasuryReceipts: updated
         });
+        const remainingPeriodNos = updated
+          .filter(item => item.periodId === activePeriodId)
+          .map(item => item.receiptNo);
+        void rewindDocSequenceOnDelete('treasury_receipt', activePeriodId, r.receiptNo, remainingPeriodNos);
       }
     );
   };
