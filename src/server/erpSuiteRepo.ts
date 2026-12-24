@@ -4321,6 +4321,19 @@ export async function rewindDocSequenceOnDelete(
          updated_at = NOW()`,
       [branchId, effectivePeriodKey, seqKey, targetVal]
     );
+    if (payload.docType === 'journal_voucher' || payload.docType === 'expense_voucher') {
+      const accSeqKey = payload.docType === 'journal_voucher' ? 'journal' : 'expense';
+      await pool
+        .query(
+          `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number, updated_at)
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (branch_id, period_id, seq_key) DO UPDATE SET
+             last_number = EXCLUDED.last_number,
+             updated_at = NOW()`,
+          [branchId, periodId, accSeqKey, targetVal]
+        )
+        .catch(() => undefined);
+    }
   }
 
   const refreshed = await listDocSequenceConfigs(branchId, periodId);
@@ -4442,6 +4455,132 @@ export async function applyClientDocCascadeInPg(
             [ids, oldNos, newNos, branchId, periodId]
           );
           return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (docType === 'treasury_payment') {
+      await runStep(
+        'لینک پرداختی‌های حقوق و دستمزد',
+        async (ids, oldNos) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_payroll_settlement_links
+             WHERE branch_id = $1 AND period_id = $2
+               AND (treasury_payment_id = ANY($3::text[])
+                 OR (COALESCE(treasury_payment_no, '') <> '' AND treasury_payment_no = ANY($4::text[])))`,
+            [branchId, periodId, ids, oldNos.filter(Boolean)]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_payroll_settlement_links AS l
+             SET treasury_payment_no = v.new_no
+             FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, old_no, new_no)
+             WHERE l.branch_id = $4 AND l.period_id = $5
+               AND (l.treasury_payment_id = v.id OR (v.old_no <> '' AND l.treasury_payment_no = v.old_no))
+               AND COALESCE(l.treasury_payment_no, '') <> v.new_no`,
+            [ids, oldNos, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+    }
+
+    if (docType === 'personnel_code') {
+      await runStep(
+        'کد پرسنل در لینک تسویه‌های حقوق',
+        async (_ids, oldNos) => {
+          const validOlds = oldNos.filter(Boolean);
+          if (validOlds.length === 0) return 0;
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_payroll_settlement_links
+             WHERE branch_id = $1 AND period_id = $2 AND employee_code = ANY($3::text[])`,
+            [branchId, periodId, validOlds]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (_ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_payroll_settlement_links AS l
+             SET employee_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, new_no)
+             WHERE l.branch_id = $3 AND l.period_id = $4
+               AND v.old_no <> '' AND l.employee_code = v.old_no AND l.employee_code <> v.new_no`,
+            [oldNos, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد پرسنل در قراردادها، لیست حقوق و اسناد تسویه (SQL)',
+        async (_ids, oldNos) => {
+          const validOlds = oldNos.filter(Boolean);
+          if (validOlds.length === 0) return 0;
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM app_collection_records
+             WHERE collection_key IN ('payrollItems','personnelContracts','personnelAllocations','personnelSettlements')
+               AND data->>'periodId' = $1
+               AND data->>'employeeCode' = ANY($2::text[])`,
+            [periodId, validOlds]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (_ids, oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, '{employeeCode}', to_jsonb(v.new_no), true),
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, new_no)
+             WHERE r.collection_key IN ('payrollItems','personnelContracts','personnelAllocations','personnelSettlements')
+               AND r.data->>'periodId' = $3
+               AND v.old_no <> '' AND r.data->>'employeeCode' = v.old_no
+               AND COALESCE(r.data->>'employeeCode', '') <> v.new_no`,
+            [oldNos, newNos, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد پرسنل در انتساب شیفت‌ها (SQL)',
+        async (_ids, oldNos) => {
+          const validOlds = oldNos.filter(Boolean);
+          if (validOlds.length === 0) return 0;
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM app_collection_records
+             WHERE collection_key = 'shiftAssignments'
+               AND data->>'periodId' = $1
+               AND (data->>'employeeCode' = ANY($2::text[]) OR data->>'substitutedEmployeeCode' = ANY($2::text[]))`,
+            [periodId, validOlds]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (_ids, oldNos, newNos) => {
+          const r1 = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, '{employeeCode}', to_jsonb(v.new_no), true),
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, new_no)
+             WHERE r.collection_key = 'shiftAssignments'
+               AND r.data->>'periodId' = $3
+               AND v.old_no <> '' AND r.data->>'employeeCode' = v.old_no
+               AND COALESCE(r.data->>'employeeCode', '') <> v.new_no`,
+            [oldNos, newNos, periodId]
+          );
+          const r2 = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, '{substitutedEmployeeCode}', to_jsonb(v.new_no), true),
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[]) AS v(old_no, new_no)
+             WHERE r.collection_key = 'shiftAssignments'
+               AND r.data->>'periodId' = $3
+               AND v.old_no <> '' AND r.data->>'substitutedEmployeeCode' = v.old_no
+               AND COALESCE(r.data->>'substitutedEmployeeCode', '') <> v.new_no`,
+            [oldNos, newNos, periodId]
+          );
+          return Number(r1.rowCount || 0) + Number(r2.rowCount || 0);
         }
       );
     }
@@ -4699,6 +4838,179 @@ export async function applyClientDocCascadeInPg(
       );
 
       await runStep(
+        'کد محصول در لایه‌های FIFO انبار',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_inventory_fifo_layers
+             WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'product' AND item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_inventory_fifo_layers AS fl
+             SET item_code = v.new_no, updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE fl.branch_id = $3 AND fl.period_id = $4 AND fl.item_kind = 'product' AND fl.item_id = v.id
+               AND COALESCE(fl.item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول مقصد تبدیل در دفتر ضایعات و مازاد',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger
+             WHERE branch_id = $1 AND period_id = $2 AND target_item_kind = 'product' AND target_item_id = ANY($3::text[])`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE acc_waste_surplus_ledger AS w
+             SET target_item_code = v.new_no
+             FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+             WHERE w.branch_id = $3 AND w.period_id = $4 AND w.target_item_kind = 'product' AND w.target_item_id = v.id
+               AND COALESCE(w.target_item_code, '') <> v.new_no`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول (WIP) در مواد مصرفی و BOM سفارش‌های تولید',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM erp_production_orders o
+             WHERE o.branch_id = $1 AND o.period_id = $2
+               AND (
+                 EXISTS (SELECT 1 FROM jsonb_array_elements(o.bom_snapshot_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($3::text[]))
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.actual_consumptions_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($3::text[]))
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.returned_materials_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($3::text[]))
+               )`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const r = await client.query(
+            `UPDATE erp_production_orders AS o
+             SET bom_snapshot_json = (
+                   SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                   FROM jsonb_array_elements(o.bom_snapshot_json) AS elem
+                   LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'componentKind') IN ('product','wip') AND (elem->>'componentId') = m.id
+                 ),
+                 actual_consumptions_json = (
+                   SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                   FROM jsonb_array_elements(o.actual_consumptions_json) AS elem
+                   LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'componentKind') IN ('product','wip') AND (elem->>'componentId') = m.id
+                 ),
+                 returned_materials_json = (
+                   SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                   FROM jsonb_array_elements(o.returned_materials_json) AS elem
+                   LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'componentKind') IN ('product','wip') AND (elem->>'componentId') = m.id
+                 )
+             WHERE o.branch_id = $3 AND o.period_id = $4
+               AND (
+                 EXISTS (SELECT 1 FROM jsonb_array_elements(o.bom_snapshot_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($1::text[]))
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.actual_consumptions_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($1::text[]))
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.returned_materials_json) e WHERE e->>'componentKind' IN ('product','wip') AND e->>'componentId' = ANY($1::text[]))
+               )`,
+            [ids, newNos, branchId, periodId]
+          );
+          return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد محصول در پیشنهادهای تولید و فاکتورهای خرید/ضایعات',
+        async (ids) => {
+          const [r1, r2, r3, r4] = await Promise.all([
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_production_suggestions s
+               WHERE s.branch_id = $1 AND s.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.lines_json) e WHERE e->>'productId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_purchase_invoices p
+               WHERE p.branch_id = $1 AND p.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_purchase_receipts r
+               WHERE r.branch_id = $1 AND r.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM acc_waste_sale_invoices w
+               WHERE w.branch_id = $1 AND w.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+          ]);
+          return Number(r1.rows[0]?.cnt || 0) + Number(r2.rows[0]?.cnt || 0) + Number(r3.rows[0]?.cnt || 0) + Number(r4.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const [u1, u2, u3, u4] = await Promise.all([
+            client.query(
+              `UPDATE erp_production_suggestions AS s
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{productCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(s.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'productId') = m.id
+               )
+               WHERE s.branch_id = $3 AND s.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.lines_json) e WHERE e->>'productId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE erp_purchase_invoices AS p
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(p.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'itemKind') = 'product' AND (elem->>'itemId') = m.id
+               )
+               WHERE p.branch_id = $3 AND p.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE erp_purchase_receipts AS r
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(r.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'itemKind') = 'product' AND (elem->>'itemId') = m.id
+               )
+               WHERE r.branch_id = $3 AND r.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE acc_waste_sale_invoices AS w
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(w.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON (elem->>'itemKind') = 'product' AND (elem->>'itemId') = m.id
+               )
+               WHERE w.branch_id = $3 AND w.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.lines_json) e WHERE e->>'itemKind' = 'product' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+          ]);
+          return Number(u1.rowCount || 0) + Number(u2.rowCount || 0) + Number(u3.rowCount || 0) + Number(u4.rowCount || 0);
+        }
+      );
+
+      await runStep(
         'کد محصول در تراکنش‌های فروش دوره (SQL)',
         async (ids, oldNos) => {
           const r = await client.query<{ cnt: number }>(
@@ -4753,10 +5065,10 @@ export async function applyClientDocCascadeInPg(
       );
 
       await runStep(
-        'کد کالا در دفتر ضایعات و مازاد',
+        'کد کالا در لایه‌های FIFO انبار',
         async (ids) => {
           const r = await client.query<{ cnt: number }>(
-            `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger
+            `SELECT COUNT(*)::int AS cnt FROM acc_inventory_fifo_layers
              WHERE branch_id = $1 AND period_id = $2 AND item_kind = 'item' AND item_id = ANY($3::text[])`,
             [branchId, periodId, ids]
           );
@@ -4764,14 +5076,149 @@ export async function applyClientDocCascadeInPg(
         },
         async (ids, _oldNos, newNos) => {
           const r = await client.query(
-            `UPDATE acc_waste_surplus_ledger AS w
-             SET item_code = v.new_no
+            `UPDATE acc_inventory_fifo_layers AS fl
+             SET item_code = v.new_no, updated_at = NOW()
              FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
-             WHERE w.branch_id = $3 AND w.period_id = $4 AND w.item_kind = 'item' AND w.item_id = v.id
-               AND COALESCE(w.item_code, '') <> v.new_no`,
+             WHERE fl.branch_id = $3 AND fl.period_id = $4 AND fl.item_kind = 'item' AND fl.item_id = v.id
+               AND COALESCE(fl.item_code, '') <> v.new_no`,
             [ids, newNos, branchId, periodId]
           );
           return Number(r.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد کالا در دفتر ضایعات و مازاد',
+        async (ids) => {
+          const r = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger
+             WHERE branch_id = $1 AND period_id = $2
+               AND ((item_kind = 'item' AND item_id = ANY($3::text[]))
+                 OR (target_item_kind = 'item' AND target_item_id = ANY($3::text[])))`,
+            [branchId, periodId, ids]
+          );
+          return Number(r.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const [r1, r2] = await Promise.all([
+            client.query(
+              `UPDATE acc_waste_surplus_ledger AS w
+               SET item_code = v.new_no
+               FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+               WHERE w.branch_id = $3 AND w.period_id = $4 AND w.item_kind = 'item' AND w.item_id = v.id
+                 AND COALESCE(w.item_code, '') <> v.new_no`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE acc_waste_surplus_ledger AS w
+               SET target_item_code = v.new_no
+               FROM UNNEST($1::text[], $2::text[]) AS v(id, new_no)
+               WHERE w.branch_id = $3 AND w.period_id = $4 AND w.target_item_kind = 'item' AND w.target_item_id = v.id
+                 AND COALESCE(w.target_item_code, '') <> v.new_no`,
+              [ids, newNos, branchId, periodId]
+            ),
+          ]);
+          return Number(r1.rowCount || 0) + Number(r2.rowCount || 0);
+        }
+      );
+
+      await runStep(
+        'کد کالا در فاکتورها و رسیدهای خرید، تولید و فروش ضایعات',
+        async (ids) => {
+          const [r1, r2, r3, r4] = await Promise.all([
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_purchase_invoices p
+               WHERE p.branch_id = $1 AND p.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_purchase_receipts r
+               WHERE r.branch_id = $1 AND r.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM acc_waste_sale_invoices w
+               WHERE w.branch_id = $1 AND w.period_id = $2
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($3::text[]))`,
+              [branchId, periodId, ids]
+            ),
+            client.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt FROM erp_production_orders o
+               WHERE o.branch_id = $1 AND o.period_id = $2
+                 AND (
+                   EXISTS (SELECT 1 FROM jsonb_array_elements(o.bom_snapshot_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($3::text[]))
+                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.actual_consumptions_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($3::text[]))
+                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.returned_materials_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($3::text[]))
+                 )`,
+              [branchId, periodId, ids]
+            ),
+          ]);
+          return Number(r1.rows[0]?.cnt || 0) + Number(r2.rows[0]?.cnt || 0) + Number(r3.rows[0]?.cnt || 0) + Number(r4.rows[0]?.cnt || 0);
+        },
+        async (ids, _oldNos, newNos) => {
+          const [u1, u2, u3, u4] = await Promise.all([
+            client.query(
+              `UPDATE erp_purchase_invoices AS p
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(p.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'itemKind', 'item') = 'item' AND (elem->>'itemId') = m.id
+               )
+               WHERE p.branch_id = $3 AND p.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE erp_purchase_receipts AS r
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(r.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'itemKind', 'item') = 'item' AND (elem->>'itemId') = m.id
+               )
+               WHERE r.branch_id = $3 AND r.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE acc_waste_sale_invoices AS w
+               SET lines_json = (
+                 SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{itemCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                 FROM jsonb_array_elements(w.lines_json) AS elem
+                 LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'itemKind', 'item') = 'item' AND (elem->>'itemId') = m.id
+               )
+               WHERE w.branch_id = $3 AND w.period_id = $4
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.lines_json) e WHERE COALESCE(e->>'itemKind', 'item') = 'item' AND e->>'itemId' = ANY($1::text[]))`,
+              [ids, newNos, branchId, periodId]
+            ),
+            client.query(
+              `UPDATE erp_production_orders AS o
+               SET bom_snapshot_json = (
+                     SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                     FROM jsonb_array_elements(o.bom_snapshot_json) AS elem
+                     LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'componentKind', 'item') = 'item' AND (elem->>'componentId') = m.id
+                   ),
+                   actual_consumptions_json = (
+                     SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                     FROM jsonb_array_elements(o.actual_consumptions_json) AS elem
+                     LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'componentKind', 'item') = 'item' AND (elem->>'componentId') = m.id
+                   ),
+                   returned_materials_json = (
+                     SELECT COALESCE(jsonb_agg(CASE WHEN m.new_no IS NOT NULL THEN jsonb_set(elem, '{componentCode}', to_jsonb(m.new_no), true) ELSE elem END), '[]'::jsonb)
+                     FROM jsonb_array_elements(o.returned_materials_json) AS elem
+                     LEFT JOIN UNNEST($1::text[], $2::text[]) AS m(id, new_no) ON COALESCE(elem->>'componentKind', 'item') = 'item' AND (elem->>'componentId') = m.id
+                   )
+               WHERE o.branch_id = $3 AND o.period_id = $4
+                 AND (
+                   EXISTS (SELECT 1 FROM jsonb_array_elements(o.bom_snapshot_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($1::text[]))
+                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.actual_consumptions_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($1::text[]))
+                   OR EXISTS (SELECT 1 FROM jsonb_array_elements(o.returned_materials_json) e WHERE COALESCE(e->>'componentKind', 'item') = 'item' AND e->>'componentId' = ANY($1::text[]))
+                 )`,
+              [ids, newNos, branchId, periodId]
+            ),
+          ]);
+          return Number(u1.rowCount || 0) + Number(u2.rowCount || 0) + Number(u3.rowCount || 0) + Number(u4.rowCount || 0);
         }
       );
 
@@ -4942,6 +5389,19 @@ export async function syncAllServerDocSequencesFromLiveData(
            updated_at = NOW()`,
         [branchId, effectivePeriodKey, `doc_${cfg.docType}`, trueMax]
       );
+      if (cfg.docType === 'journal_voucher' || cfg.docType === 'expense_voucher') {
+        const accSeqKey = cfg.docType === 'journal_voucher' ? 'journal' : 'expense';
+        await pool
+          .query(
+            `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (branch_id, period_id, seq_key) DO UPDATE SET
+               last_number = EXCLUDED.last_number,
+               updated_at = NOW()`,
+            [branchId, periodId, accSeqKey, trueMax]
+          )
+          .catch(() => undefined);
+      }
       updated.push({ docType: cfg.docType, lastValue: trueMax });
     } catch {
       // ignore absent optional table
@@ -5005,6 +5465,7 @@ export async function resequenceServerDocuments(
       cascades: [
         { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
         { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+        { label: 'رزروهای کیف پول صندوق', table: 'customer_wallet_reservations', col: 'pos_invoice_number', noPeriodCol: true },
       ],
     },
     purchase_invoice: {
@@ -5095,6 +5556,10 @@ export async function resequenceServerDocuments(
         { label: 'اسناد هزینه', table: 'acc_expense_vouchers', col: 'linked_journal_voucher_no', isInteger: true },
         { label: 'لینک اسناد سیستم‌های بیرونی (سپیدار/سامان)', table: 'acc_external_post_links', col: 'journal_voucher_no' },
         { label: 'اسناد استهلاک دارایی ثابت', table: 'acc_depreciation_runs', col: 'journal_voucher_no' },
+        { label: 'بهای تمام‌شده روزانه (سند روزانه)', table: 'acc_daily_cogs_ledger', col: 'legacy_daily_voucher_no' },
+        { label: 'بهای تمام‌شده روزانه (بستن ماهانه)', table: 'acc_daily_cogs_ledger', col: 'monthly_close_voucher_no' },
+        { label: 'بستن بهای تمام‌شده ماهانه (سند تجمیعی)', table: 'acc_monthly_cogs_closeouts', col: 'consolidated_voucher_no' },
+        { label: 'بستن بهای تمام‌شده ماهانه (سند برگشتی)', table: 'acc_monthly_cogs_closeouts', col: 'reversal_voucher_no' },
       ],
     },
     production_order: {
@@ -5137,6 +5602,9 @@ export async function resequenceServerDocuments(
       noPeriodCol: true,
       cascades: [
         { label: 'فاکتورهای فروش آنلاین', table: 'pos_invoices', col: 'external_source_code', noPeriodCol: true },
+        { label: 'پاداش‌های کش‌بک سفارش آنلاین', table: 'customer_wallet_grants', col: 'source_order_code', noPeriodCol: true },
+        { label: 'رزروهای کیف پول سفارش آنلاین', table: 'customer_wallet_reservations', col: 'order_code', noPeriodCol: true },
+        { label: 'دفترکل کیف پول سفارش آنلاین', table: 'customer_wallet_ledger', col: 'order_code', noPeriodCol: true },
       ],
     },
   };
@@ -5566,6 +6034,27 @@ export async function resequenceServerDocuments(
       [branchId, effectivePeriodKey, `doc_${docType}`, newLastValue]
     );
 
+    if (docType === 'journal_voucher' || docType === 'expense_voucher') {
+      const accSeqKey = docType === 'journal_voucher' ? 'journal' : 'expense';
+      const spAccSeq = 'sp_rsq_acc_vseq';
+      await client.query(`SAVEPOINT ${spAccSeq}`);
+      try {
+        await client.query(
+          `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number, updated_at)
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (branch_id, period_id, seq_key) DO UPDATE SET
+             last_number = EXCLUDED.last_number,
+             updated_at = NOW()`,
+          [branchId, periodId, accSeqKey, newLastValue]
+        );
+        await client.query(`RELEASE SAVEPOINT ${spAccSeq}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${spAccSeq}`);
+        await client.query(`RELEASE SAVEPOINT ${spAccSeq}`);
+        if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+      }
+    }
+
     const actorStr = actorName(actor);
     await client.query(
       `INSERT INTO erp_doc_sequence_configs (
@@ -5785,6 +6274,8 @@ export async function resequenceCoaCodes(
   const subledgerChanges: Array<{
     id: string;
     subledgerType: string;
+    erpEntityType: string | null;
+    erpEntityId: string | null;
     title: string;
     oldCode: string;
     newCode: string;
@@ -5890,6 +6381,8 @@ export async function resequenceCoaCodes(
           subledgerChanges.push({
             id: s.id,
             subledgerType: s.subledgerType,
+            erpEntityType: s.erpEntityType || null,
+            erpEntityId: s.erpEntityId || null,
             title: s.title,
             oldCode: s.code,
             newCode: nextCode,
@@ -5926,20 +6419,96 @@ export async function resequenceCoaCodes(
   if (dryRun || totalAffected === 0) {
     let estimatedCascade = 0;
     const cascadeTargets: string[] = [];
-    if (pg && pool && accountChanges.length > 0) {
-      const accIds = accountChanges.map((c) => c.id);
-      try {
-        const polRes = await pool.query(
-          `SELECT COUNT(*)::int AS cnt FROM erp_counterparty_account_policies WHERE branch_id = $1 AND control_account_id = ANY($2::text[])`,
-          [branchId, accIds]
-        );
-        const cnt = Number(polRes.rows[0]?.cnt || 0);
-        if (cnt > 0) {
-          estimatedCascade += cnt;
-          cascadeTargets.push(`سیاست حساب‌های کنترلی طرف‌حساب (${cnt})`);
+    if (pg && pool) {
+      if (accountChanges.length > 0) {
+        const accIds = accountChanges.map((c) => c.id);
+        try {
+          const polRes = await pool.query(
+            `SELECT COUNT(*)::int AS cnt FROM erp_counterparty_account_policies WHERE branch_id = $1 AND control_account_id = ANY($2::text[])`,
+            [branchId, accIds]
+          );
+          const cnt = Number(polRes.rows[0]?.cnt || 0);
+          if (cnt > 0) {
+            estimatedCascade += cnt;
+            cascadeTargets.push(`سیاست حساب‌های کنترلی طرف‌حساب (${cnt})`);
+          }
+        } catch {
+          // optional table
         }
-      } catch {
-        // optional table
+        try {
+          const samAccRes = await pool.query(
+            `SELECT COUNT(*)::int AS cnt FROM saman_entity_mappings WHERE branch_id = $1 AND erp_target_id = ANY($2::text[])`,
+            [branchId, accIds]
+          );
+          const cnt = Number(samAccRes.rows[0]?.cnt || 0);
+          if (cnt > 0) {
+            estimatedCascade += cnt;
+            cascadeTargets.push(`نگاشت حساب‌های سامان (${cnt})`);
+          }
+        } catch {
+          // optional table
+        }
+      }
+
+      if (subledgerChanges.length > 0) {
+        const subTargetIds = Array.from(
+          new Set(subledgerChanges.flatMap((c) => [c.id, c.erpEntityId].filter((x): x is string => Boolean(x))))
+        );
+        if (subTargetIds.length > 0) {
+          try {
+            const samSubRes = await pool.query(
+              `SELECT COUNT(*)::int AS cnt FROM saman_entity_mappings WHERE branch_id = $1 AND erp_target_id = ANY($2::text[])`,
+              [branchId, subTargetIds]
+            );
+            const cnt = Number(samSubRes.rows[0]?.cnt || 0);
+            if (cnt > 0) {
+              estimatedCascade += cnt;
+              cascadeTargets.push(`کد حساب تفصیلی در نگاشت سامان (${cnt})`);
+            }
+          } catch {
+            // optional table
+          }
+        }
+
+        const custSubs = subledgerChanges.filter((c) => c.erpEntityType === 'customer' || c.subledgerType === 'customer');
+        const supSubs = subledgerChanges.filter((c) => c.erpEntityType === 'supplier' || c.subledgerType === 'supplier');
+        const empSubs = subledgerChanges.filter(
+          (c) =>
+            c.erpEntityType === 'employee' ||
+            c.erpEntityType === 'personnel' ||
+            c.subledgerType === 'employee'
+        );
+
+        const estimateClientCollection = async (
+          label: string,
+          colKey: string,
+          jsonField: string,
+          items: typeof subledgerChanges
+        ) => {
+          if (items.length === 0) return;
+          try {
+            const entIds = items.map((x) => x.erpEntityId).filter((x): x is string => Boolean(x));
+            const oldCodes = items.map((x) => x.oldCode).filter(Boolean);
+            const r = await pool.query<{ cnt: number }>(
+              `SELECT COUNT(*)::int AS cnt
+               FROM app_collection_records
+               WHERE collection_key = $1
+                 AND (record_id = ANY($2::text[]) OR COALESCE(data->>'${jsonField}', '') = ANY($3::text[]))`,
+              [colKey, entIds, oldCodes]
+            );
+            const cnt = Number(r.rows[0]?.cnt || 0);
+            if (cnt > 0) {
+              estimatedCascade += cnt;
+              cascadeTargets.push(`${label} (${cnt})`);
+            }
+          } catch {
+            // optional
+          }
+        };
+
+        await estimateClientCollection('کد حسابداری مشتریان', 'customers', 'accountingCode', custSubs);
+        await estimateClientCollection('کد حسابداری تأمین‌کنندگان', 'suppliers', 'accountingCode', supSubs);
+        await estimateClientCollection('کد حسابداری پرسنل', 'personnel', 'accountCode', empSubs);
       }
     }
     return {
@@ -6041,23 +6610,24 @@ export async function resequenceCoaCodes(
       );
     }
 
-    // Phase 3: cascade denormalized account codes
+    // Phase 3: cascade denormalized account & subledger codes across ERP & client collections
     let cascadedRefsCount = 0;
     const cascadedTargets: string[] = [];
     if (accountChanges.length > 0) {
       const spPol = 'sp_coa_reseq_pol';
       await client.query(`SAVEPOINT ${spPol}`);
       try {
-        let polCount = 0;
-        for (const ch of accountChanges) {
-          const upd = await client.query(
-            `UPDATE erp_counterparty_account_policies
-             SET control_account_code = $1, updated_at = NOW()
-             WHERE branch_id = $2 AND control_account_id = $3 AND control_account_code IS DISTINCT FROM $1`,
-            [ch.newCode, branchId, ch.id]
-          );
-          polCount += Number(upd.rowCount || 0);
-        }
+        const accIds = accountChanges.map((c) => c.id);
+        const newCodes = accountChanges.map((c) => c.newCode);
+        const upd = await client.query(
+          `UPDATE erp_counterparty_account_policies AS p
+           SET control_account_code = v.new_code, updated_at = NOW()
+           FROM UNNEST($1::text[], $2::text[]) AS v(id, new_code)
+           WHERE p.branch_id = $3 AND p.control_account_id = v.id
+             AND p.control_account_code IS DISTINCT FROM v.new_code`,
+          [accIds, newCodes, branchId]
+        );
+        const polCount = Number(upd.rowCount || 0);
         if (polCount > 0) {
           cascadedRefsCount += polCount;
           cascadedTargets.push(`سیاست حساب‌های کنترلی طرف‌حساب (${polCount})`);
@@ -6068,6 +6638,159 @@ export async function resequenceCoaCodes(
         await client.query(`RELEASE SAVEPOINT ${spPol}`);
         if (err?.code !== '42P01' && err?.code !== '42703') throw err;
       }
+
+      const spSamAcc = 'sp_coa_reseq_sam_acc';
+      await client.query(`SAVEPOINT ${spSamAcc}`);
+      try {
+        const accIds = accountChanges.map((c) => c.id);
+        const newCodes = accountChanges.map((c) => c.newCode);
+        const upd = await client.query(
+          `UPDATE saman_entity_mappings AS m
+           SET erp_account_code = v.new_code
+           FROM UNNEST($1::text[], $2::text[]) AS v(id, new_code)
+           WHERE m.branch_id = $3 AND m.erp_target_id = v.id
+             AND m.erp_account_code IS DISTINCT FROM v.new_code`,
+          [accIds, newCodes, branchId]
+        );
+        const samCnt = Number(upd.rowCount || 0);
+        if (samCnt > 0) {
+          cascadedRefsCount += samCnt;
+          cascadedTargets.push(`نگاشت حساب‌های سامان (${samCnt})`);
+        }
+        await client.query(`RELEASE SAVEPOINT ${spSamAcc}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${spSamAcc}`);
+        await client.query(`RELEASE SAVEPOINT ${spSamAcc}`);
+        if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+      }
+    }
+
+    if (subledgerChanges.length > 0) {
+      const spSamSub = 'sp_coa_reseq_sam_sub';
+      await client.query(`SAVEPOINT ${spSamSub}`);
+      try {
+        const targetIds: string[] = [];
+        const targetCodes: string[] = [];
+        for (const ch of subledgerChanges) {
+          targetIds.push(ch.id);
+          targetCodes.push(ch.newCode);
+          if (ch.erpEntityId) {
+            targetIds.push(ch.erpEntityId);
+            targetCodes.push(ch.newCode);
+          }
+        }
+        const upd = await client.query(
+          `UPDATE saman_entity_mappings AS m
+           SET erp_account_code = v.new_code
+           FROM UNNEST($1::text[], $2::text[]) AS v(target_id, new_code)
+           WHERE m.branch_id = $3 AND m.erp_target_id = v.target_id
+             AND m.erp_account_code IS DISTINCT FROM v.new_code`,
+          [targetIds, targetCodes, branchId]
+        );
+        const samCnt = Number(upd.rowCount || 0);
+        if (samCnt > 0) {
+          cascadedRefsCount += samCnt;
+          cascadedTargets.push(`کد حساب تفصیلی در نگاشت سامان (${samCnt})`);
+        }
+        await client.query(`RELEASE SAVEPOINT ${spSamSub}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${spSamSub}`);
+        await client.query(`RELEASE SAVEPOINT ${spSamSub}`);
+        if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+      }
+
+      const cascadeSubCollection = async (
+        label: string,
+        colKey: string,
+        jsonField: string,
+        items: typeof subledgerChanges
+      ) => {
+        if (items.length === 0) return;
+        const spCol = `sp_coa_col_${colKey}`;
+        await client.query(`SAVEPOINT ${spCol}`);
+        try {
+          const entIds = items.map((x) => x.erpEntityId || '');
+          const oldCodes = items.map((x) => x.oldCode);
+          const newCodes = items.map((x) => x.newCode);
+
+          const verRes = await client.query<{ version: string }>(
+            `UPDATE app_collections
+             SET version = version + 1, updated_at = NOW()
+             WHERE collection_key = $1
+             RETURNING version`,
+            [colKey]
+          );
+          const nextVer = Number(verRes.rows[0]?.version || 1);
+
+          const recUpd = await client.query(
+            `UPDATE app_collection_records AS r
+             SET data = jsonb_set(r.data, $1::text[], to_jsonb(v.new_code), true),
+                 record_version = $2,
+                 updated_at = NOW()
+             FROM UNNEST($3::text[], $4::text[], $5::text[]) AS v(ent_id, old_code, new_code)
+             WHERE r.collection_key = $6
+               AND (
+                 (v.ent_id <> '' AND r.record_id = v.ent_id)
+                 OR (v.old_code <> '' AND COALESCE(r.data->>$7, '') = v.old_code)
+               )
+               AND COALESCE(r.data->>$7, '') IS DISTINCT FROM v.new_code`,
+            [[jsonField], nextVer, entIds, oldCodes, newCodes, colKey, jsonField]
+          );
+
+          // Also update inline array storage when is_chunked = FALSE
+          await client.query(
+            `UPDATE app_collections AS c
+             SET data = (
+               SELECT COALESCE(
+                 jsonb_agg(
+                   CASE
+                     WHEN m.new_code IS NOT NULL
+                       THEN jsonb_set(elem, $1::text[], to_jsonb(m.new_code), true)
+                     ELSE elem
+                   END
+                 ),
+                 '[]'::jsonb
+               )
+               FROM jsonb_array_elements(c.data) AS elem
+               LEFT JOIN LATERAL (
+                 SELECT v.new_code
+                 FROM UNNEST($2::text[], $3::text[], $4::text[]) AS v(ent_id, old_code, new_code)
+                 WHERE (v.ent_id <> '' AND (elem->>'id') = v.ent_id)
+                    OR (v.old_code <> '' AND COALESCE(elem->>$5, '') = v.old_code)
+                 LIMIT 1
+               ) AS m ON TRUE
+             )
+             WHERE c.collection_key = $6
+               AND c.is_chunked = FALSE
+               AND jsonb_typeof(c.data) = 'array'`,
+            [[jsonField], entIds, oldCodes, newCodes, jsonField, colKey]
+          );
+
+          const cnt = Number(recUpd.rowCount || 0);
+          if (cnt > 0) {
+            cascadedRefsCount += cnt;
+            cascadedTargets.push(`${label} (${cnt})`);
+          }
+          await client.query(`RELEASE SAVEPOINT ${spCol}`);
+        } catch (err: any) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${spCol}`);
+          await client.query(`RELEASE SAVEPOINT ${spCol}`);
+          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+        }
+      };
+
+      const custSubs = subledgerChanges.filter((c) => c.erpEntityType === 'customer' || c.subledgerType === 'customer');
+      const supSubs = subledgerChanges.filter((c) => c.erpEntityType === 'supplier' || c.subledgerType === 'supplier');
+      const empSubs = subledgerChanges.filter(
+        (c) =>
+          c.erpEntityType === 'employee' ||
+          c.erpEntityType === 'personnel' ||
+          c.subledgerType === 'employee'
+      );
+
+      await cascadeSubCollection('کد حسابداری مشتریان', 'customers', 'accountingCode', custSubs);
+      await cascadeSubCollection('کد حسابداری تأمین‌کنندگان', 'suppliers', 'accountingCode', supSubs);
+      await cascadeSubCollection('کد حسابداری پرسنل', 'personnel', 'accountCode', empSubs);
     }
 
     // Phase 4: persist config atomically

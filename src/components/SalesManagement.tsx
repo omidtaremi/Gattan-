@@ -2527,10 +2527,36 @@ export default function SalesManagement({
         const newKey = getProductFormulaKey(target);
         if (newKey && oldKey !== newKey && Array.isArray(db.productFormulas)) {
           updatedFormulas = db.productFormulas.map(f => {
-            if (f.periodId === activePeriodId && doesFormulaMatchProduct(f.productId, prevProd)) {
-              return { ...f, productId: newKey };
+            if (f.periodId !== activePeriodId) return f;
+            let changed = false;
+            let nextProductId = f.productId;
+            if (doesFormulaMatchProduct(f.productId, prevProd)) {
+              nextProductId = newKey;
+              changed = true;
             }
-            return f;
+            const nextIngredients = (f.ingredients || []).map(ing => {
+              if (doesIngredientMatchMaterial(ing.rawMaterialId, prevProd)) {
+                changed = true;
+                return { ...ing, rawMaterialId: newKey };
+              }
+              return ing;
+            });
+            let nextBatchSpec = f.batchSpec;
+            if (f.batchSpec && Array.isArray(f.batchSpec.ingredients)) {
+              let batchChanged = false;
+              const nextBatchIngs = f.batchSpec.ingredients.map(ing => {
+                if (doesIngredientMatchMaterial(ing.rawMaterialId, prevProd)) {
+                  batchChanged = true;
+                  return { ...ing, rawMaterialId: newKey };
+                }
+                return ing;
+              });
+              if (batchChanged) {
+                changed = true;
+                nextBatchSpec = { ...f.batchSpec, ingredients: nextBatchIngs };
+              }
+            }
+            return changed ? { ...f, productId: nextProductId, ingredients: nextIngredients, batchSpec: nextBatchSpec } : f;
           });
         }
       }

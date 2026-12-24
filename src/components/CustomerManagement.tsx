@@ -4,7 +4,8 @@
  */
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { AppDatabase, Customer, CustomerAddress, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
+import { AppDatabase, Customer, CustomerAddress, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product, User } from '../types';
+import type { AuthUserLike } from '../shared/rbac';
 import { 
   ArrowRight, Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
@@ -46,9 +47,10 @@ interface CustomerManagementProps {
   activePeriodId: string;
   activeBranchId?: string;
   currentUserName?: string;
+  currentUser?: User | AuthUserLike | null;
 }
 
-export default function CustomerManagement({ db, onUpdateDb, activePeriodId, activeBranchId, currentUserName = '' }: CustomerManagementProps) {
+export default function CustomerManagement({ db, onUpdateDb, activePeriodId, activeBranchId, currentUserName = '', currentUser }: CustomerManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation Sub-tab — defaults directly to Customer Production Orders ('orders')
   const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'phone_directory' | 'cashback' | 'sms'>('orders');
@@ -1248,7 +1250,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
       {/* 0c. CASHBACK CAMPAIGNS, WALLET & POS DESK VIEW                            */}
       {/* ========================================================================= */}
       {activeSubTab === 'cashback' && (
-        <CashbackCampaignAdminPanel db={db} activePeriodId={activePeriodId} />
+        <CashbackCampaignAdminPanel db={db} activePeriodId={activePeriodId} currentUser={currentUser} />
       )}
 
       {/* ========================================================================= */}

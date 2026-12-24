@@ -35,6 +35,7 @@ import {
   selectBestCashbackCampaignForOrder,
   toIntRial,
   validateCashbackCampaignInput,
+  type AdminCashbackGrantDirectoryItem,
   type AdminWalletDirectoryItem,
   type CashbackAdminOverview,
   type CashbackCampaignRecord,
@@ -52,6 +53,8 @@ import {
   type WalletGrantSourceChannel,
   type WalletLedgerEntryType,
   type WalletReservationAllocation,
+  type WalletSaleDetails,
+  type WalletSaleLineItem,
 } from '../shared/cashbackWallet.ts';
 import { isValidIranianMobile, normalizeIranianMobile } from '../shared/onlineStore.ts';
 
@@ -1102,7 +1105,7 @@ export async function getCustomerWalletSummary(
   }
 
   const nowIso = now.toISOString();
-  const [walletRes, grantsRes, resvRes, ledgerRes] = await Promise.all([
+  const [walletRes, grantsRes, allGrantsRes, resvRes, ledgerRes] = await Promise.all([
     pool.query(
       `SELECT * FROM customer_wallets WHERE branch_id = $1 AND customer_mobile = $2 LIMIT 1`,
       [safeBranch, mobile]
@@ -1115,6 +1118,13 @@ export async function getCustomerWalletSummary(
       [safeBranch, mobile, nowIso]
     ),
     pool.query(
+      `SELECT * FROM customer_wallet_grants
+       WHERE branch_id = $1 AND customer_mobile = $2
+       ORDER BY granted_at DESC
+       LIMIT 100`,
+      [safeBranch, mobile]
+    ),
+    pool.query(
       `SELECT * FROM customer_wallet_reservations
        WHERE branch_id = $1 AND customer_mobile = $2 AND status = 'reserved'
        ORDER BY created_at DESC`,
@@ -1124,25 +1134,67 @@ export async function getCustomerWalletSummary(
       `SELECT * FROM customer_wallet_ledger
        WHERE branch_id = $1 AND customer_mobile = $2
        ORDER BY created_at DESC
-       LIMIT 50`,
+       LIMIT 80`,
       [safeBranch, mobile]
     ),
   ]);
 
   const wr = walletRes.rows[0];
-  const activeGrants = grantsRes.rows.map(mapGrantRow);
+  const rawActiveGrants = grantsRes.rows.map(mapGrantRow);
+  const rawAllGrants = allGrantsRes.rows.map(mapGrantRow);
   const activeReservations = resvRes.rows.map(mapReservationRow);
-  const recentLedger = ledgerRes.rows.map(mapLedgerRow);
+  const rawRecentLedger = ledgerRes.rows.map(mapLedgerRow);
+
+  const saleRefs: SaleLookupRef[] = [
+    ...rawAllGrants.map((g) => ({
+      orderId: g.sourceOrderId,
+      orderCode: g.sourceOrderCode,
+      channel: g.sourceChannel,
+    })),
+    ...rawRecentLedger.map((l) => ({
+      orderId: l.orderId,
+      orderCode: l.orderCode,
+      channel: l.channel,
+      reservationId: l.reservationId,
+    })),
+  ];
+  const saleMap = await resolveSaleDetailsMapPg(pool, safeBranch, saleRefs);
+
+  const attachGrantSale = (g: CustomerWalletGrantRecord): CustomerWalletGrantRecord => ({
+    ...g,
+    saleDetails:
+      saleMap.get(`order:${g.sourceOrderId}`) ||
+      (g.sourceOrderCode ? saleMap.get(`code:${g.sourceOrderCode}`) : undefined) ||
+      null,
+  });
+
+  const activeGrants = rawActiveGrants.map(attachGrantSale);
+  const allGrants = rawAllGrants.map(attachGrantSale);
+  const recentLedger = rawRecentLedger.map((l) => ({
+    ...l,
+    saleDetails:
+      (l.orderId ? saleMap.get(`order:${l.orderId}`) : undefined) ||
+      (l.reservationId ? saleMap.get(`resv:${l.reservationId}`) : undefined) ||
+      (l.orderCode ? saleMap.get(`code:${l.orderCode}`) : undefined) ||
+      null,
+  }));
+
+  const resolvedCustomerName =
+    allGrants.find((g) => g.saleDetails?.customerName)?.saleDetails?.customerName ||
+    recentLedger.find((l) => l.saleDetails?.customerName)?.saleDetails?.customerName ||
+    undefined;
 
   return {
     branchId: safeBranch,
     customerMobile: mobile,
+    ...(resolvedCustomerName ? { customerName: resolvedCustomerName } : {}),
     availableRial: wr ? toIntRial(wr.available_rial) : 0,
     reservedRial: wr ? toIntRial(wr.reserved_rial) : 0,
     totalEarnedRial: wr ? toIntRial(wr.total_earned_rial) : 0,
     totalSpentRial: wr ? toIntRial(wr.total_spent_rial) : 0,
     totalExpiredRial: wr ? toIntRial(wr.total_expired_rial) : 0,
     activeGrants,
+    allGrants,
     activeReservations,
     recentLedger,
     nextExpiringGrant: activeGrants[0] || null,
@@ -2762,3 +2814,744 @@ export async function listAdminWalletDirectory(
     updatedAt: new Date(r.updated_at).toISOString(),
   }));
 }
+
+// ---------------------------------------------------------------------------
+// 12. Sale Details Enrichment & Cashback Grants Directory + ACID Deletion
+// ---------------------------------------------------------------------------
+
+interface SaleLookupRef {
+  orderId?: string | null;
+  orderCode?: string | null;
+  channel?: string | null;
+  reservationId?: string | null;
+}
+
+async function resolveSaleDetailsMapPg(
+  pool: Pool,
+  branchId: string,
+  refs: SaleLookupRef[]
+): Promise<Map<string, WalletSaleDetails>> {
+  const result = new Map<string, WalletSaleDetails>();
+  if (refs.length === 0) return result;
+
+  const onlineOrderIds = new Set<string>();
+  const sepidarSourceIds = new Set<string>();
+  const resvIds = new Set<string>();
+  const candidateInvoiceNos = new Set<string>();
+
+  for (const r of refs) {
+    const oid = String(r.orderId || '').trim();
+    const ocode = String(r.orderCode || '').trim();
+    if (oid.startsWith('sepidar:')) {
+      const sid = oid.slice('sepidar:'.length).trim();
+      if (sid) sepidarSourceIds.add(sid);
+    } else if (oid && !oid.startsWith('posdesk-') && !oid.startsWith('pos_')) {
+      onlineOrderIds.add(oid);
+    }
+    if (r.reservationId) {
+      resvIds.add(String(r.reservationId).trim());
+    }
+    if (ocode && ocode.startsWith('POS-')) {
+      const bareNo = ocode.slice('POS-'.length).trim();
+      if (bareNo) candidateInvoiceNos.add(bareNo);
+    }
+  }
+
+  // A. Fetch online_orders + online_order_items
+  if (onlineOrderIds.size > 0) {
+    const idsArr = Array.from(onlineOrderIds);
+    const [ordersRes, itemsRes] = await Promise.all([
+      pool
+        .query(
+          `SELECT id, public_order_code, order_status, payment_method, payment_status,
+                  customer_name, customer_mobile, subtotal_rial, delivery_fee_rial,
+                  packaging_fee_rial, discount_rial, total_rial, gross_total_rial,
+                  wallet_credit_used_rial, created_at
+           FROM online_orders
+           WHERE branch_id = $1 AND id = ANY($2::text[])`,
+          [branchId, idsArr]
+        )
+        .catch(() => ({ rows: [] as any[] })),
+      pool
+        .query(
+          `SELECT order_id, product_id, product_code, product_name, quantity, unit, line_total_rial
+           FROM online_order_items
+           WHERE order_id = ANY($1::text[])
+           ORDER BY id ASC`,
+          [idsArr]
+        )
+        .catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    const itemsByOrder = new Map<string, WalletSaleLineItem[]>();
+    for (const it of itemsRes.rows) {
+      const oid = String(it.order_id);
+      const list = itemsByOrder.get(oid) || [];
+      list.push({
+        productId: it.product_id ? String(it.product_id) : null,
+        productCode: it.product_code ? String(it.product_code) : null,
+        productName: String(it.product_name || 'محصول'),
+        quantity: Number(it.quantity || 0),
+        unit: it.unit ? String(it.unit) : null,
+        lineTotalRial: toIntRial(it.line_total_rial),
+      });
+      itemsByOrder.set(oid, list);
+    }
+
+    for (const o of ordersRes.rows) {
+      const oid = String(o.id);
+      const items = itemsByOrder.get(oid) || [];
+      const createdIso = o.created_at ? new Date(o.created_at).toISOString() : null;
+      const details: WalletSaleDetails = {
+        sourceChannel: 'online',
+        sourceOrderId: oid,
+        sourceOrderCode: String(o.public_order_code || oid),
+        invoiceNumber: String(o.public_order_code || ''),
+        saleDate: createdIso,
+        saleJalaliDate: createdIso ? formatIranJalaliDateOnly(createdIso) : null,
+        customerName: o.customer_name ? String(o.customer_name) : null,
+        customerMobile: o.customer_mobile ? String(o.customer_mobile) : null,
+        grossTotalRial: toIntRial(o.gross_total_rial || o.subtotal_rial),
+        discountRial: toIntRial(o.discount_rial),
+        netTotalRial: toIntRial(o.total_rial),
+        paidTotalRial: toIntRial(o.total_rial),
+        walletUsedRial: toIntRial(o.wallet_credit_used_rial),
+        paymentMethod: o.payment_method ? String(o.payment_method) : null,
+        orderStatus: o.order_status ? String(o.order_status) : null,
+        itemsCount: items.length,
+        items,
+      };
+      result.set(`order:${oid}`, details);
+      if (details.sourceOrderCode) {
+        result.set(`code:${details.sourceOrderCode}`, details);
+      }
+    }
+  }
+
+  // B. Fetch Sepidar sales invoices from sepidar_staging_records
+  if (sepidarSourceIds.size > 0) {
+    const sIdsArr = Array.from(sepidarSourceIds);
+    const sepRes = await pool
+      .query(
+        `SELECT source_id, doc_number, doc_date, jalali_date, payload_json
+         FROM sepidar_staging_records
+         WHERE branch_id = $1 AND entity_type = 'sale_invoice' AND source_id = ANY($2::text[])`,
+        [branchId, sIdsArr]
+      )
+      .catch(() => ({ rows: [] as any[] }));
+
+    const unresolvedItemRefs = new Set<string>();
+    for (const row of sepRes.rows) {
+      const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+      const rawItems = Array.isArray(p.Items) ? p.Items : [];
+      for (const it of rawItems) {
+        if (!it || it.IsReturn) continue;
+        const title = String(it.ItemTitle || it.ItemName || it.Title || '').trim();
+        const itemRef = it.ItemRef !== undefined && it.ItemRef !== null ? String(it.ItemRef).trim() : '';
+        if (!title && itemRef) unresolvedItemRefs.add(itemRef);
+      }
+    }
+
+    const sepItemTitleMap = new Map<string, { title: string; code: string; erpId: string | null }>();
+    if (unresolvedItemRefs.size > 0) {
+      const itemRes = await pool
+        .query(
+          `SELECT source_id, erp_record_id, payload_json
+           FROM sepidar_staging_records
+           WHERE branch_id = $1 AND entity_type = 'item' AND source_id = ANY($2::text[])`,
+          [branchId, Array.from(unresolvedItemRefs)]
+        )
+        .catch(() => ({ rows: [] as any[] }));
+      for (const ir of itemRes.rows) {
+        const ip = ir.payload_json && typeof ir.payload_json === 'object' ? ir.payload_json : {};
+        sepItemTitleMap.set(String(ir.source_id), {
+          title: String(ip.Title || ip.Name || `کالا ${ir.source_id}`).trim(),
+          code: String(ip.Code || '').trim(),
+          erpId: ir.erp_record_id ? String(ir.erp_record_id) : null,
+        });
+      }
+    }
+
+    for (const row of sepRes.rows) {
+      const sid = String(row.source_id);
+      const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+      const docNo = String(row.doc_number || p.Number || sid).trim();
+      const docIso = row.doc_date ? new Date(row.doc_date).toISOString() : null;
+      const rawItems = Array.isArray(p.Items) ? p.Items : [];
+      const items: WalletSaleLineItem[] = rawItems
+        .filter((it: any) => it && !it.IsReturn)
+        .map((it: any) => {
+          const itemRef = it.ItemRef !== undefined && it.ItemRef !== null ? String(it.ItemRef).trim() : '';
+          const meta = itemRef ? sepItemTitleMap.get(itemRef) : undefined;
+          const grossLine = toIntRial(it.Price);
+          const lineDisc = toIntRial(it.Discount) + toIntRial(it.LoyaltyDiscount);
+          const netLine = grossLine > 0 ? Math.max(0, grossLine - lineDisc) : toIntRial(it.NetPrice);
+          return {
+            productId: meta?.erpId || null,
+            productCode: String(it.ItemCode || meta?.code || '').trim() || null,
+            productName: String(it.ItemTitle || it.ItemName || it.Title || meta?.title || `کالای سپیدار #${itemRef || '?'}`).trim(),
+            quantity: Number(it.Quantity || 0),
+            unit: it.UnitTitle ? String(it.UnitTitle) : null,
+            lineTotalRial: netLine,
+          };
+        });
+
+      const itemsNetSum = items.reduce((s, it) => s + it.lineTotalRial, 0);
+      const netTotalRial = toIntRial(p.NetPrice) || itemsNetSum;
+      const grossTotalRial = toIntRial(p.Price || p.TotalPrice) || netTotalRial;
+      const discountRial = toIntRial(p.Discount) + toIntRial(p.LoyaltyDiscount);
+      const orderCode = docNo ? `سپیدار-${docNo}` : `سپیدار-${sid}`;
+
+      const details: WalletSaleDetails = {
+        sourceChannel: 'pos_sepidar',
+        sourceOrderId: `sepidar:${sid}`,
+        sourceOrderCode: orderCode,
+        invoiceNumber: docNo,
+        saleDate: docIso,
+        saleJalaliDate: row.jalali_date ? String(row.jalali_date) : docIso ? formatIranJalaliDateOnly(docIso) : null,
+        customerName: p.PartyRealName ? String(p.PartyRealName) : null,
+        customerMobile: p.PartyPhone ? String(p.PartyPhone) : null,
+        grossTotalRial,
+        discountRial,
+        netTotalRial,
+        paidTotalRial: Math.max(0, netTotalRial - toIntRial(p.RemainingPrice)),
+        paymentMethod: 'صندوق سپیدار',
+        orderStatus: p.IsSettled || toIntRial(p.RemainingPrice) <= 0 ? 'تسویه‌شده' : 'دارای مانده',
+        itemsCount: items.length,
+        items,
+      };
+      result.set(`order:sepidar:${sid}`, details);
+      result.set(`code:${orderCode}`, details);
+    }
+  }
+
+  // C. Fetch POS Desk reservations & linked Fast POS invoices (`pos_invoices`)
+  if (resvIds.size > 0 || candidateInvoiceNos.size > 0) {
+    const resvToInvNo = new Map<string, { orderId: string; orderCode: string; invoiceNo: string }>();
+    if (resvIds.size > 0) {
+      const rRes = await pool
+        .query(
+          `SELECT id, order_id, order_code, pos_invoice_number
+           FROM customer_wallet_reservations
+           WHERE branch_id = $1 AND id = ANY($2::text[])`,
+          [branchId, Array.from(resvIds)]
+        )
+        .catch(() => ({ rows: [] as any[] }));
+      for (const rr of rRes.rows) {
+        const invNo = String(rr.pos_invoice_number || '').trim();
+        if (invNo) {
+          candidateInvoiceNos.add(invNo);
+          resvToInvNo.set(String(rr.id), {
+            orderId: String(rr.order_id || ''),
+            orderCode: String(rr.order_code || ''),
+            invoiceNo: invNo,
+          });
+        }
+      }
+    }
+
+    if (candidateInvoiceNos.size > 0) {
+      const posRes = await pool
+        .query(
+          `SELECT id, invoice_no, status, sale_date, customer_name, lines_json,
+                  gross_total, discount_total, net_total, paid_total
+           FROM pos_invoices
+           WHERE branch_id = $1 AND invoice_no = ANY($2::text[])`,
+          [branchId, Array.from(candidateInvoiceNos)]
+        )
+        .catch(() => ({ rows: [] as any[] }));
+
+      const byInvNo = new Map<string, WalletSaleDetails>();
+      for (const pr of posRes.rows) {
+        const rawLines = Array.isArray(pr.lines_json) ? pr.lines_json : [];
+        const items: WalletSaleLineItem[] = rawLines.map((ln: any) => ({
+          productId: ln.productId ? String(ln.productId) : null,
+          productCode: ln.productCode ? String(ln.productCode) : null,
+          productName: String(ln.productName || ln.name || 'محصول'),
+          quantity: Number(ln.quantity || ln.qty || 0),
+          unit: ln.unit ? String(ln.unit) : null,
+          lineTotalRial: toIntRial(ln.netTotal ?? ln.lineTotal ?? ln.total),
+        }));
+        const invNo = String(pr.invoice_no);
+        const det: WalletSaleDetails = {
+          sourceChannel: 'pos_erp',
+          sourceOrderId: String(pr.id),
+          sourceOrderCode: invNo,
+          invoiceNumber: invNo,
+          saleDate: null,
+          saleJalaliDate: pr.sale_date ? String(pr.sale_date) : null,
+          customerName: pr.customer_name ? String(pr.customer_name) : null,
+          customerMobile: null,
+          grossTotalRial: toIntRial(pr.gross_total),
+          discountRial: toIntRial(pr.discount_total),
+          netTotalRial: toIntRial(pr.net_total),
+          paidTotalRial: toIntRial(pr.paid_total),
+          paymentMethod: 'صندوق فروش سریع',
+          orderStatus: String(pr.status || ''),
+          itemsCount: items.length,
+          items,
+        };
+        byInvNo.set(invNo, det);
+        result.set(`code:POS-${invNo}`, det);
+        result.set(`code:${invNo}`, det);
+      }
+
+      for (const [resvId, meta] of resvToInvNo.entries()) {
+        const det = byInvNo.get(meta.invoiceNo);
+        if (det) {
+          result.set(`resv:${resvId}`, det);
+          if (meta.orderId) result.set(`order:${meta.orderId}`, det);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+export async function listAdminCashbackGrantsDirectory(
+  branchId: string,
+  filter?: { search?: string; status?: string; channel?: string }
+): Promise<AdminCashbackGrantDirectoryItem[]> {
+  const { pool, branchId: safeBranch } = await getReadyCashbackPool(branchId);
+  await releaseExpiredPosDeskReservations(safeBranch).catch(() => {});
+  await expireOverdueWalletGrants(safeBranch).catch(() => {});
+
+  const search = String(filter?.search || '').trim().toLowerCase();
+  const statusFilter = String(filter?.status || 'all').trim();
+  const channelFilter = String(filter?.channel || 'all').trim();
+
+  if (!pool) {
+    const store = getLocalCashbackStore(safeBranch);
+    const grants = Array.from(store.grants.values())
+      .filter((g) => {
+        if (statusFilter !== 'all' && g.status !== statusFilter) return false;
+        if (channelFilter !== 'all' && g.sourceChannel !== channelFilter) return false;
+        if (search) {
+          const hay = `${g.customerMobile} ${g.sourceOrderCode} ${g.campaignName}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.grantedAt.localeCompare(a.grantedAt))
+      .slice(0, 200);
+
+    return grants.map((g) => {
+      let consumedRial = 0;
+      for (const r of store.reservations.values()) {
+        if (r.status !== 'consumed') continue;
+        for (const a of r.allocations) {
+          if (a.grantId === g.id) consumedRial += toIntRial(a.amountRial);
+        }
+      }
+      return {
+        ...g,
+        consumedRial,
+        saleDetails: {
+          sourceChannel: g.sourceChannel,
+          sourceOrderId: g.sourceOrderId,
+          sourceOrderCode: g.sourceOrderCode || g.sourceOrderId,
+          invoiceNumber: g.sourceOrderCode || null,
+          saleDate: g.grantedAt,
+          saleJalaliDate: formatIranJalaliDateOnly(g.grantedAt),
+          netTotalRial: g.eligibleAmountRial,
+          itemsCount: 0,
+          items: [],
+        },
+      };
+    });
+  }
+
+  const conditions = ['g.branch_id = $1'];
+  const values: any[] = [safeBranch];
+  if (statusFilter !== 'all') {
+    values.push(statusFilter);
+    conditions.push(`g.status = $${values.length}`);
+  }
+  if (channelFilter !== 'all') {
+    values.push(channelFilter);
+    conditions.push(`g.source_channel = $${values.length}`);
+  }
+  if (search) {
+    values.push(`%${search}%`);
+    conditions.push(
+      `(g.customer_mobile ILIKE $${values.length} OR g.source_order_code ILIKE $${values.length} OR g.campaign_name ILIKE $${values.length})`
+    );
+  }
+
+  const res = await pool.query(
+    `SELECT g.*,
+            COALESCE((
+              SELECT SUM((alloc->>'amountRial')::bigint)
+              FROM customer_wallet_reservations r,
+                   jsonb_array_elements(r.allocations_json) AS alloc
+              WHERE r.branch_id = g.branch_id
+                AND r.status = 'consumed'
+                AND alloc->>'grantId' = g.id
+            ), 0)::bigint AS consumed_rial
+     FROM customer_wallet_grants g
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY g.granted_at DESC
+     LIMIT 200`,
+    values
+  );
+
+  const mapped = res.rows.map((r) => ({
+    ...mapGrantRow(r),
+    consumedRial: toIntRial(r.consumed_rial),
+  }));
+
+  const saleMap = await resolveSaleDetailsMapPg(
+    pool,
+    safeBranch,
+    mapped.map((g) => ({
+      orderId: g.sourceOrderId,
+      orderCode: g.sourceOrderCode,
+      channel: g.sourceChannel,
+    }))
+  );
+
+  return mapped.map((g) => {
+    const saleDetails =
+      saleMap.get(`order:${g.sourceOrderId}`) ||
+      (g.sourceOrderCode ? saleMap.get(`code:${g.sourceOrderCode}`) : undefined) ||
+      null;
+    return {
+      ...g,
+      customerName: saleDetails?.customerName || null,
+      saleDetails,
+    };
+  });
+}
+
+async function recomputeCustomerWalletTotalsPg(
+  client: PoolClient,
+  branchId: string,
+  mobile: string
+): Promise<CustomerWalletRecord> {
+  const [gAgg, rAgg, eAgg] = await Promise.all([
+    client.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'active' THEN remaining_rial ELSE 0 END), 0)::bigint AS available_rial,
+         COALESCE(SUM(reserved_rial), 0)::bigint AS reserved_rial,
+         COALESCE(SUM(initial_rial), 0)::bigint AS total_earned_rial
+       FROM customer_wallet_grants
+       WHERE branch_id = $1 AND customer_mobile = $2`,
+      [branchId, mobile]
+    ),
+    client.query(
+      `SELECT COALESCE(SUM(total_reserved_rial), 0)::bigint AS total_spent_rial
+       FROM customer_wallet_reservations
+       WHERE branch_id = $1 AND customer_mobile = $2 AND status = 'consumed'`,
+      [branchId, mobile]
+    ),
+    client.query(
+      `SELECT COALESCE(SUM(amount_rial), 0)::bigint AS total_expired_rial
+       FROM customer_wallet_ledger
+       WHERE branch_id = $1 AND customer_mobile = $2 AND entry_type = 'expire'`,
+      [branchId, mobile]
+    ),
+  ]);
+
+  const avail = toIntRial(gAgg.rows[0]?.available_rial);
+  const resv = toIntRial(gAgg.rows[0]?.reserved_rial);
+  const earned = toIntRial(gAgg.rows[0]?.total_earned_rial);
+  const spent = toIntRial(rAgg.rows[0]?.total_spent_rial);
+  const expired = toIntRial(eAgg.rows[0]?.total_expired_rial);
+
+  const upd = await client.query(
+    `UPDATE customer_wallets
+     SET available_rial = $3,
+         reserved_rial = $4,
+         total_earned_rial = $5,
+         total_spent_rial = $6,
+         total_expired_rial = $7,
+         updated_at = NOW()
+     WHERE branch_id = $1 AND customer_mobile = $2
+     RETURNING *`,
+    [branchId, mobile, avail, resv, earned, spent, expired]
+  );
+  const wr = upd.rows[0];
+  return {
+    branchId,
+    customerMobile: mobile,
+    availableRial: wr ? toIntRial(wr.available_rial) : avail,
+    reservedRial: wr ? toIntRial(wr.reserved_rial) : resv,
+    totalEarnedRial: wr ? toIntRial(wr.total_earned_rial) : earned,
+    totalSpentRial: wr ? toIntRial(wr.total_spent_rial) : spent,
+    totalExpiredRial: wr ? toIntRial(wr.total_expired_rial) : expired,
+    updatedAt: wr?.updated_at ? new Date(wr.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function deleteCustomerCashbackGrant(params: {
+  branchId: string;
+  grantId: string;
+  actorName: string;
+  reason?: string;
+}): Promise<{
+  ok: true;
+  mode: 'deleted' | 'voided_remaining';
+  grantId: string;
+  customerMobile: string;
+  campaignName: string;
+  sourceOrderId: string;
+  sourceOrderCode: string;
+  removedRial: number;
+  wallet: CustomerWalletRecord;
+}> {
+  const safeGrantId = String(params.grantId || '').trim();
+  if (!safeGrantId) throw new Error('شناسه پاداش کش‌بک معتبر نیست.');
+  const { pool, branchId: safeBranch } = await getReadyCashbackPool(params.branchId);
+  const nowIso = new Date().toISOString();
+
+  if (!pool) {
+    const store = getLocalCashbackStore(safeBranch);
+    const existing = store.grants.get(safeGrantId);
+    if (!existing) throw new Error('پاداش کش‌بک مورد نظر یافت نشد.');
+
+    return withLocalWalletLock(safeBranch, existing.customerMobile, () => {
+      const g = store.grants.get(safeGrantId);
+      if (!g) throw new Error('پاداش کش‌بک مورد نظر یافت نشد.');
+      if (toIntRial(g.reservedRial) > 0) {
+        throw new Error('این کش‌بک دارای اعتبار رزروشده در یک سفارش باز است؛ ابتدا رزرو را آزاد کنید.');
+      }
+
+      let consumedFromGrant = 0;
+      for (const r of store.reservations.values()) {
+        if (r.status !== 'consumed') continue;
+        for (const a of r.allocations) {
+          if (a.grantId === g.id) consumedFromGrant += toIntRial(a.amountRial);
+        }
+      }
+
+      const wallet = getOrCreateLocalWallet(store, safeBranch, g.customerMobile, nowIso);
+
+      if (consumedFromGrant === 0) {
+        const removedRial = toIntRial(g.initialRial);
+        store.grants.delete(g.id);
+        if (store.grantBySourceOrder.get(g.sourceOrderId) === g.id) {
+          store.grantBySourceOrder.delete(g.sourceOrderId);
+        }
+        const removedExpired = store.ledger
+          .filter((l) => l.grantId === g.id && l.entryType === 'expire')
+          .reduce((s, l) => s + toIntRial(l.amountRial), 0);
+        store.ledger = store.ledger.filter(
+          (l) => !(l.grantId === g.id && (l.entryType === 'reward_grant' || l.entryType === 'expire'))
+        );
+        wallet.totalEarnedRial = Math.max(0, wallet.totalEarnedRial - removedRial);
+        wallet.totalExpiredRial = Math.max(0, wallet.totalExpiredRial - removedExpired);
+        recomputeLocalWalletBalances(store, safeBranch, g.customerMobile, nowIso);
+        return {
+          ok: true,
+          mode: 'deleted',
+          grantId: g.id,
+          customerMobile: g.customerMobile,
+          campaignName: g.campaignName,
+          sourceOrderId: g.sourceOrderId,
+          sourceOrderCode: g.sourceOrderCode,
+          removedRial,
+          wallet: { ...wallet },
+        };
+      }
+
+      const rem = toIntRial(g.remainingRial);
+      if (rem <= 0) {
+        throw new Error('این کش‌بک به‌طور کامل در خرید مشتری مصرف شده است و مانده‌ای برای حذف ندارد.');
+      }
+
+      g.remainingRial = 0;
+      g.initialRial = Math.max(consumedFromGrant, g.initialRial - rem);
+      g.status = 'exhausted';
+      wallet.totalEarnedRial = Math.max(0, wallet.totalEarnedRial - rem);
+      recomputeLocalWalletBalances(store, safeBranch, g.customerMobile, nowIso);
+      return {
+        ok: true,
+        mode: 'voided_remaining',
+        grantId: g.id,
+        customerMobile: g.customerMobile,
+        campaignName: g.campaignName,
+        sourceOrderId: g.sourceOrderId,
+        sourceOrderCode: g.sourceOrderCode,
+        removedRial: rem,
+        wallet: { ...wallet },
+      };
+    });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const gRes = await client.query(
+      `SELECT * FROM customer_wallet_grants
+       WHERE branch_id = $1 AND id = $2
+       FOR UPDATE`,
+      [safeBranch, safeGrantId]
+    );
+    if (!gRes.rows[0]) {
+      throw new Error('پاداش کش‌بک مورد نظر یافت نشد.');
+    }
+    const grant = mapGrantRow(gRes.rows[0]);
+    if (grant.reservedRial > 0) {
+      throw new Error('این کش‌بک دارای اعتبار رزروشده در یک سفارش باز است؛ ابتدا رزرو را آزاد کنید.');
+    }
+
+    await ensureAndLockWalletPg(client, safeBranch, grant.customerMobile);
+
+    const consRes = await client.query(
+      `SELECT COALESCE(SUM((alloc->>'amountRial')::bigint), 0)::bigint AS consumed_rial
+       FROM customer_wallet_reservations r,
+            jsonb_array_elements(r.allocations_json) AS alloc
+       WHERE r.branch_id = $1
+         AND r.status = 'consumed'
+         AND alloc->>'grantId' = $2`,
+      [safeBranch, grant.id]
+    );
+    const consumedFromGrant = toIntRial(consRes.rows[0]?.consumed_rial);
+
+    let mode: 'deleted' | 'voided_remaining' = 'deleted';
+    let removedRial = grant.initialRial;
+
+    if (consumedFromGrant === 0) {
+      // Remove ledger entries created directly for this grant (grant / expiry)
+      await client.query(
+        `DELETE FROM customer_wallet_ledger
+         WHERE branch_id = $1 AND grant_id = $2 AND entry_type IN ('reward_grant', 'expire')`,
+        [safeBranch, grant.id]
+      );
+      await client.query(
+        `DELETE FROM customer_wallet_grants WHERE branch_id = $1 AND id = $2`,
+        [safeBranch, grant.id]
+      );
+      if (grant.sourceChannel === 'online' && grant.sourceOrderId) {
+        await client
+          .query(
+            `UPDATE online_orders
+             SET cashback_campaign_id = NULL,
+                 cashback_campaign_name = NULL,
+                 cashback_reward_rial = 0,
+                 cashback_expires_at = NULL,
+                 cashback_awarded_at = NULL
+             WHERE id = $1 AND branch_id = $2`,
+            [grant.sourceOrderId, safeBranch]
+          )
+          .catch(() => {});
+      }
+    } else {
+      const rem = toIntRial(grant.remainingRial);
+      if (rem <= 0) {
+        throw new Error('این کش‌بک به‌طور کامل در خرید مشتری مصرف شده است و مانده‌ای برای حذف ندارد.');
+      }
+      mode = 'voided_remaining';
+      removedRial = rem;
+      const nextInitial = Math.max(consumedFromGrant, grant.initialRial - rem);
+      await client.query(
+        `UPDATE customer_wallet_grants
+         SET initial_rial = $3,
+             remaining_rial = 0,
+             status = 'exhausted'
+         WHERE branch_id = $1 AND id = $2`,
+        [safeBranch, grant.id, nextInitial]
+      );
+      if (grant.sourceChannel === 'online' && grant.sourceOrderId) {
+        await client
+          .query(
+            `UPDATE online_orders
+             SET cashback_reward_rial = $3
+             WHERE id = $1 AND branch_id = $2`,
+            [grant.sourceOrderId, safeBranch, nextInitial]
+          )
+          .catch(() => {});
+      }
+    }
+
+    const wallet = await recomputeCustomerWalletTotalsPg(client, safeBranch, grant.customerMobile);
+    await client.query('COMMIT');
+
+    return {
+      ok: true,
+      mode,
+      grantId: grant.id,
+      customerMobile: grant.customerMobile,
+      campaignName: grant.campaignName,
+      sourceOrderId: grant.sourceOrderId,
+      sourceOrderCode: grant.sourceOrderCode,
+      removedRial,
+      wallet,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function deleteCustomerWalletAllCashback(params: {
+  branchId: string;
+  customerMobile: string;
+  actorName: string;
+  reason?: string;
+}): Promise<{
+  ok: true;
+  customerMobile: string;
+  deletedCount: number;
+  voidedRemainingCount: number;
+  skippedCount: number;
+  removedRial: number;
+}> {
+  const mobile = normalizeIranianMobile(params.customerMobile);
+  if (!isValidIranianMobile(mobile)) {
+    throw new Error('شماره موبایل مشتری معتبر نیست.');
+  }
+  const { pool, branchId: safeBranch } = await getReadyCashbackPool(params.branchId);
+
+  let grantIds: string[] = [];
+  if (!pool) {
+    grantIds = Array.from(getLocalCashbackStore(safeBranch).grants.values())
+      .filter((g) => g.customerMobile === mobile)
+      .map((g) => g.id);
+  } else {
+    const res = await pool.query(
+      `SELECT id FROM customer_wallet_grants WHERE branch_id = $1 AND customer_mobile = $2`,
+      [safeBranch, mobile]
+    );
+    grantIds = res.rows.map((r) => String(r.id));
+  }
+
+  let deletedCount = 0;
+  let voidedRemainingCount = 0;
+  let skippedCount = 0;
+  let removedRial = 0;
+
+  for (const gid of grantIds) {
+    try {
+      const r = await deleteCustomerCashbackGrant({
+        branchId: safeBranch,
+        grantId: gid,
+        actorName: params.actorName,
+        reason: params.reason,
+      });
+      if (r.mode === 'deleted') deletedCount++;
+      else voidedRemainingCount++;
+      removedRial += r.removedRial;
+    } catch {
+      skippedCount++;
+    }
+  }
+
+  if (grantIds.length > 0 && deletedCount === 0 && voidedRemainingCount === 0) {
+    throw new Error('هیچ کش‌بک قابل‌حذفی برای این مشتری وجود ندارد (مصرف‌شده یا دارای رزرو فعال است).');
+  }
+
+  return {
+    ok: true,
+    customerMobile: mobile,
+    deletedCount,
+    voidedRemainingCount,
+    skippedCount,
+    removedRial,
+  };
+}
+

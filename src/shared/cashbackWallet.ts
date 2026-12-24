@@ -100,6 +100,35 @@ export interface CustomerWalletRecord {
   updatedAt: string;
 }
 
+export interface WalletSaleLineItem {
+  productId?: string | null;
+  productCode?: string | null;
+  productName: string;
+  quantity: number;
+  unit?: string | null;
+  lineTotalRial: number;
+}
+
+export interface WalletSaleDetails {
+  sourceChannel: WalletGrantSourceChannel | 'pos_desk';
+  sourceOrderId: string;
+  sourceOrderCode: string;
+  invoiceNumber?: string | null;
+  saleDate?: string | null;
+  saleJalaliDate?: string | null;
+  customerName?: string | null;
+  customerMobile?: string | null;
+  grossTotalRial?: number | null;
+  discountRial?: number | null;
+  netTotalRial: number;
+  paidTotalRial?: number | null;
+  walletUsedRial?: number | null;
+  paymentMethod?: string | null;
+  orderStatus?: string | null;
+  itemsCount: number;
+  items: WalletSaleLineItem[];
+}
+
 export interface CustomerWalletGrantRecord {
   id: string;
   branchId: string;
@@ -123,6 +152,12 @@ export interface CustomerWalletGrantRecord {
   grantedAt: string;
   expiresAt: string;
   expiredProcessedAt?: string | null;
+  saleDetails?: WalletSaleDetails | null;
+}
+
+export interface AdminCashbackGrantDirectoryItem extends CustomerWalletGrantRecord {
+  customerName?: string | null;
+  consumedRial: number;
 }
 
 export interface WalletReservationAllocation {
@@ -168,6 +203,7 @@ export interface CustomerWalletLedgerRecord {
   note: string;
   metadata?: Record<string, unknown>;
   createdAt: string;
+  saleDetails?: WalletSaleDetails | null;
 }
 
 export interface CustomerWalletSummaryPayload {
@@ -180,6 +216,7 @@ export interface CustomerWalletSummaryPayload {
   totalSpentRial: number;
   totalExpiredRial: number;
   activeGrants: CustomerWalletGrantRecord[];
+  allGrants?: CustomerWalletGrantRecord[];
   activeReservations: CustomerWalletReservationRecord[];
   recentLedger: CustomerWalletLedgerRecord[];
   nextExpiringGrant?: CustomerWalletGrantRecord | null;

@@ -231,11 +231,21 @@ function buildClientResequencePlan(
     });
 
     const formulaHits = (db.productFormulas || []).filter(
-      (f) => f.periodId === activePeriodId && (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')))
+      (f) =>
+        f.periodId === activePeriodId &&
+        ((f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || ''))) ||
+          (f.batchSpec?.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || ''))))
     ).length;
     if (formulaHits > 0) {
       cascadedRefsCount += formulaHits;
-      cascadedTargets.push(`مواد اولیه فرمول‌ها (${formulaHits})`);
+      cascadedTargets.push(`مواد اولیه فرمول‌ها و دستور پخت (${formulaHits})`);
+    }
+    const convAuditHits = (db.itemConversionAudits || []).filter(
+      (a) => (!a.periodId || a.periodId === activePeriodId) && (idToNew.has(a.itemId) || oldToNew.has(String(a.itemCode || '')))
+    ).length;
+    if (convAuditHits > 0) {
+      cascadedRefsCount += convAuditHits;
+      cascadedTargets.push(`تاریخچه تبدیل واحد کالا (${convAuditHits})`);
     }
 
     return {
@@ -256,16 +266,35 @@ function buildClientResequencePlan(
         ),
         productFormulas: (db.productFormulas || []).map((f) => {
           if (f.periodId !== activePeriodId) return f;
-          const changed = (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
-          if (!changed) return f;
+          const mainChanged = (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
+          const batchChanged = (f.batchSpec?.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
+          if (!mainChanged && !batchChanged) return f;
           return {
             ...f,
-            ingredients: (f.ingredients || []).map((ing) =>
-              oldToNew.has(String(ing.rawMaterialId || ''))
-                ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
-                : ing
-            ),
+            ingredients: mainChanged
+              ? (f.ingredients || []).map((ing) =>
+                  oldToNew.has(String(ing.rawMaterialId || ''))
+                    ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
+                    : ing
+                )
+              : f.ingredients,
+            batchSpec:
+              f.batchSpec && batchChanged
+                ? {
+                    ...f.batchSpec,
+                    ingredients: (f.batchSpec.ingredients || []).map((ing) =>
+                      oldToNew.has(String(ing.rawMaterialId || ''))
+                        ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
+                        : ing
+                    ),
+                  }
+                : f.batchSpec,
           };
+        }),
+        itemConversionAudits: (db.itemConversionAudits || []).map((a) => {
+          if (a.periodId && a.periodId !== activePeriodId) return a;
+          const nw = idToNew.get(a.itemId) || (a.itemCode ? oldToNew.get(a.itemCode) : undefined);
+          return nw && a.itemCode !== nw ? { ...a, itemCode: nw } : a;
         }),
       }),
     };
@@ -297,11 +326,15 @@ function buildClientResequencePlan(
       cascadedTargets.push(`تراکنش‌های فروش (${txHits})`);
     }
     const formulaProdHits = (db.productFormulas || []).filter(
-      (f) => f.periodId === activePeriodId && oldToNew.has(String(f.productId || ''))
+      (f) =>
+        f.periodId === activePeriodId &&
+        (oldToNew.has(String(f.productId || '')) ||
+          (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || ''))) ||
+          (f.batchSpec?.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || ''))))
     ).length;
     if (formulaProdHits > 0) {
       cascadedRefsCount += formulaProdHits;
-      cascadedTargets.push(`کد محصول در فرمول‌ها (${formulaProdHits})`);
+      cascadedTargets.push(`فرمول‌های قیمت تمام‌شده و مواد نیمه‌ساخته WIP (${formulaProdHits})`);
     }
     const dailyOrderHits = (db.dailyDepartmentOrders || []).filter(
       (o) =>
@@ -341,11 +374,35 @@ function buildClientResequencePlan(
             ? { ...t, productCode: oldToNew.get(t.productCode)! }
             : t
         ),
-        productFormulas: (db.productFormulas || []).map((f) =>
-          f.periodId === activePeriodId && oldToNew.has(String(f.productId || ''))
-            ? { ...f, productId: oldToNew.get(String(f.productId))! }
-            : f
-        ),
+        productFormulas: (db.productFormulas || []).map((f) => {
+          if (f.periodId !== activePeriodId) return f;
+          const prodChanged = oldToNew.has(String(f.productId || ''));
+          const ingChanged = (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
+          const batchChanged = (f.batchSpec?.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
+          if (!prodChanged && !ingChanged && !batchChanged) return f;
+          return {
+            ...f,
+            productId: prodChanged ? oldToNew.get(String(f.productId))! : f.productId,
+            ingredients: ingChanged
+              ? (f.ingredients || []).map((ing) =>
+                  oldToNew.has(String(ing.rawMaterialId || ''))
+                    ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
+                    : ing
+                )
+              : f.ingredients,
+            batchSpec:
+              f.batchSpec && batchChanged
+                ? {
+                    ...f.batchSpec,
+                    ingredients: (f.batchSpec.ingredients || []).map((ing) =>
+                      oldToNew.has(String(ing.rawMaterialId || ''))
+                        ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
+                        : ing
+                    ),
+                  }
+                : f.batchSpec,
+          };
+        }),
         dailyDepartmentOrders: (db.dailyDepartmentOrders || []).map((o) => {
           if (o.periodId !== activePeriodId) return o;
           const anyHit = (o.items || []).some(
@@ -919,9 +976,55 @@ function buildClientResequencePlan(
       }
       if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
     });
+    const remapCodeMap = <T,>(rec: Record<string, T> | undefined): { next: Record<string, T> | undefined; hits: number } => {
+      if (!rec) return { next: rec, hits: 0 };
+      let hits = 0;
+      const next: Record<string, T> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        if (oldToNew.has(k)) {
+          hits++;
+          next[oldToNew.get(k)!] = v;
+        } else if (!(k in next)) {
+          next[k] = v;
+        }
+      }
+      return { next: hits > 0 ? next : rec, hits };
+    };
+
     const contractHits = (db.personnelContracts || []).filter((c) => c.periodId === activePeriodId && oldToNew.has(String(c.employeeCode || ''))).length;
     const allocHits = (db.personnelAllocations || []).filter((a) => a.periodId === activePeriodId && oldToNew.has(String(a.employeeCode || ''))).length;
     const settleHits = (db.personnelSettlements || []).filter((s) => s.periodId === activePeriodId && oldToNew.has(String(s.employeeCode || ''))).length;
+    const payrollItemHits = (db.payrollItems || []).filter((p) => p.periodId === activePeriodId && oldToNew.has(String(p.employeeCode || ''))).length;
+    const shiftAssignHits = (db.shiftAssignments || []).filter(
+      (s) =>
+        s.periodId === activePeriodId &&
+        (oldToNew.has(String(s.employeeCode || '')) ||
+          (s.substitutedEmployeeCode ? oldToNew.has(String(s.substitutedEmployeeCode)) : false))
+    ).length;
+    const shiftSchemeHits = (db.shiftSchemes || []).filter(
+      (s) =>
+        s.periodId === activePeriodId &&
+        ((s.shiftAssignments || []).some(
+          (sa) =>
+            oldToNew.has(String(sa.employeeCode || '')) ||
+            (sa.substitutedEmployeeCode ? oldToNew.has(String(sa.substitutedEmployeeCode)) : false)
+        ) ||
+          remapCodeMap(s.personnelCapabilities).hits > 0)
+    ).length;
+    const capHits =
+      remapCodeMap(db.personnelCapabilities).hits +
+      remapCodeMap(db.personnelCapabilitiesByPeriod?.[activePeriodId]).hits;
+    const manualOverridePrefix = `${activePeriodId}_`;
+    const manualOverrideHits = Object.entries(db.payrollManualOverrides || {}).reduce((sum, [mKey, ov]) => {
+      if (!mKey.startsWith(manualOverridePrefix) || !ov) return sum;
+      return (
+        sum +
+        remapCodeMap(ov.workDays).hits +
+        remapCodeMap(ov.insuranceDays).hits +
+        remapCodeMap(ov.normalMgmtDeductions).hits
+      );
+    }, 0);
+
     if (contractHits > 0) {
       cascadedRefsCount += contractHits;
       cascadedTargets.push(`قراردادهای پرسنل (${contractHits})`);
@@ -934,6 +1037,27 @@ function buildClientResequencePlan(
       cascadedRefsCount += settleHits;
       cascadedTargets.push(`اسناد تسویه پرسنل (${settleHits})`);
     }
+    if (payrollItemHits > 0) {
+      cascadedRefsCount += payrollItemHits;
+      cascadedTargets.push(`اقلام لیست حقوق (${payrollItemHits})`);
+    }
+    if (shiftAssignHits > 0) {
+      cascadedRefsCount += shiftAssignHits;
+      cascadedTargets.push(`انتساب شیفت‌های کاری (${shiftAssignHits})`);
+    }
+    if (shiftSchemeHits > 0) {
+      cascadedRefsCount += shiftSchemeHits;
+      cascadedTargets.push(`الگوهای شیفت و مهارت‌ها (${shiftSchemeHits})`);
+    }
+    if (capHits > 0) {
+      cascadedRefsCount += capHits;
+      cascadedTargets.push(`مهارت‌های شغلی پرسنل (${capHits})`);
+    }
+    if (manualOverrideHits > 0) {
+      cascadedRefsCount += manualOverrideHits;
+      cascadedTargets.push(`تنظیمات دستی کارکرد حقوق (${manualOverrideHits})`);
+    }
+
     return {
       result: {
         docType,
@@ -945,27 +1069,104 @@ function buildClientResequencePlan(
         cascadedTargets,
       },
       changes,
-      applyToDb: () => ({
-        ...db,
-        personnel: (db.personnel || []).map((p) =>
-          idToNew.has(p.id) ? { ...p, employeeCode: idToNew.get(p.id)! } : p
-        ),
-        personnelContracts: (db.personnelContracts || []).map((c) =>
-          c.periodId === activePeriodId && oldToNew.has(String(c.employeeCode || ''))
-            ? { ...c, employeeCode: oldToNew.get(String(c.employeeCode))! }
-            : c
-        ),
-        personnelAllocations: (db.personnelAllocations || []).map((a) =>
-          a.periodId === activePeriodId && oldToNew.has(String(a.employeeCode || ''))
-            ? { ...a, employeeCode: oldToNew.get(String(a.employeeCode))! }
-            : a
-        ),
-        personnelSettlements: (db.personnelSettlements || []).map((s) =>
-          s.periodId === activePeriodId && oldToNew.has(String(s.employeeCode || ''))
-            ? { ...s, employeeCode: oldToNew.get(String(s.employeeCode))! }
-            : s
-        ),
-      }),
+      applyToDb: () => {
+        const nextCaps = remapCodeMap(db.personnelCapabilities).next;
+        const nextCapsByPeriod = db.personnelCapabilitiesByPeriod
+          ? {
+              ...db.personnelCapabilitiesByPeriod,
+              ...(db.personnelCapabilitiesByPeriod[activePeriodId]
+                ? { [activePeriodId]: remapCodeMap(db.personnelCapabilitiesByPeriod[activePeriodId]).next || {} }
+                : {}),
+            }
+          : db.personnelCapabilitiesByPeriod;
+        const nextManualOverrides = db.payrollManualOverrides
+          ? Object.fromEntries(
+              Object.entries(db.payrollManualOverrides).map(([mKey, ov]) => {
+                if (!mKey.startsWith(manualOverridePrefix) || !ov) return [mKey, ov];
+                return [
+                  mKey,
+                  {
+                    ...ov,
+                    workDays: ov.workDays ? remapCodeMap(ov.workDays).next : ov.workDays,
+                    insuranceDays: ov.insuranceDays ? remapCodeMap(ov.insuranceDays).next : ov.insuranceDays,
+                    normalMgmtDeductions: ov.normalMgmtDeductions
+                      ? remapCodeMap(ov.normalMgmtDeductions).next
+                      : ov.normalMgmtDeductions,
+                  },
+                ];
+              })
+            )
+          : db.payrollManualOverrides;
+
+        return {
+          ...db,
+          personnel: (db.personnel || []).map((p) =>
+            idToNew.has(p.id) ? { ...p, employeeCode: idToNew.get(p.id)! } : p
+          ),
+          personnelContracts: (db.personnelContracts || []).map((c) =>
+            c.periodId === activePeriodId && oldToNew.has(String(c.employeeCode || ''))
+              ? { ...c, employeeCode: oldToNew.get(String(c.employeeCode))! }
+              : c
+          ),
+          personnelAllocations: (db.personnelAllocations || []).map((a) =>
+            a.periodId === activePeriodId && oldToNew.has(String(a.employeeCode || ''))
+              ? { ...a, employeeCode: oldToNew.get(String(a.employeeCode))! }
+              : a
+          ),
+          personnelSettlements: (db.personnelSettlements || []).map((s) =>
+            s.periodId === activePeriodId && oldToNew.has(String(s.employeeCode || ''))
+              ? { ...s, employeeCode: oldToNew.get(String(s.employeeCode))! }
+              : s
+          ),
+          payrollItems: (db.payrollItems || []).map((p) =>
+            p.periodId === activePeriodId && oldToNew.has(String(p.employeeCode || ''))
+              ? { ...p, employeeCode: oldToNew.get(String(p.employeeCode))! }
+              : p
+          ),
+          shiftAssignments: (db.shiftAssignments || []).map((s) => {
+            if (s.periodId !== activePeriodId) return s;
+            const nextEmp = oldToNew.get(String(s.employeeCode || ''));
+            const nextSub = s.substitutedEmployeeCode ? oldToNew.get(String(s.substitutedEmployeeCode)) : undefined;
+            if (!nextEmp && !nextSub) return s;
+            return {
+              ...s,
+              ...(nextEmp ? { employeeCode: nextEmp } : {}),
+              ...(nextSub ? { substitutedEmployeeCode: nextSub } : {}),
+            };
+          }),
+          shiftSchemes: (db.shiftSchemes || []).map((s) => {
+            if (s.periodId !== activePeriodId) return s;
+            const capRes = remapCodeMap(s.personnelCapabilities);
+            const hasAssignHit = (s.shiftAssignments || []).some(
+              (sa) =>
+                oldToNew.has(String(sa.employeeCode || '')) ||
+                (sa.substitutedEmployeeCode ? oldToNew.has(String(sa.substitutedEmployeeCode)) : false)
+            );
+            if (!hasAssignHit && capRes.hits === 0) return s;
+            return {
+              ...s,
+              shiftAssignments: hasAssignHit
+                ? (s.shiftAssignments || []).map((sa) => {
+                    const nextEmp = oldToNew.get(String(sa.employeeCode || ''));
+                    const nextSub = sa.substitutedEmployeeCode
+                      ? oldToNew.get(String(sa.substitutedEmployeeCode))
+                      : undefined;
+                    if (!nextEmp && !nextSub) return sa;
+                    return {
+                      ...sa,
+                      ...(nextEmp ? { employeeCode: nextEmp } : {}),
+                      ...(nextSub ? { substitutedEmployeeCode: nextSub } : {}),
+                    };
+                  })
+                : s.shiftAssignments,
+              personnelCapabilities: capRes.next,
+            };
+          }),
+          personnelCapabilities: nextCaps,
+          personnelCapabilitiesByPeriod: nextCapsByPeriod,
+          payrollManualOverrides: nextManualOverrides,
+        };
+      },
     };
   }
 

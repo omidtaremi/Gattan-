@@ -9,11 +9,13 @@
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import { getShopCustomerToken } from './onlineStoreService';
 import type {
+  AdminCashbackGrantDirectoryItem,
   AdminWalletDirectoryItem,
   CashbackAdminOverview,
   CashbackCampaignRecord,
   CashbackCampaignStatus,
   CashbackEligibleOrderLine,
+  CustomerWalletRecord,
   CustomerWalletReservationRecord,
   CustomerWalletSummaryPayload,
   OrderWalletAndCashbackPreview,
@@ -151,6 +153,65 @@ export async function deleteCashbackCampaignAdminApi(id: string): Promise<void> 
     headers: buildStaffHeaders(),
   });
   await parseJson<{ ok: true }>(resp);
+}
+
+export async function fetchAdminCashbackGrantsApi(params?: {
+  search?: string;
+  status?: string;
+  channel?: string;
+}): Promise<AdminCashbackGrantDirectoryItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.search) qs.set('search', params.search);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.channel && params.channel !== 'all') qs.set('channel', params.channel);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const resp = await fetch(`/api/admin/cashback/grants${suffix}`, {
+    method: 'GET',
+    headers: buildStaffHeaders(),
+  });
+  const data = await parseJson<{ ok: true; grants: AdminCashbackGrantDirectoryItem[] }>(resp);
+  return data.grants || [];
+}
+
+export async function deleteCustomerCashbackGrantApi(
+  grantId: string,
+  reason?: string
+): Promise<{
+  ok: true;
+  mode: 'deleted' | 'voided_remaining';
+  grantId: string;
+  customerMobile: string;
+  campaignName: string;
+  sourceOrderId: string;
+  sourceOrderCode: string;
+  removedRial: number;
+  wallet: CustomerWalletRecord;
+}> {
+  const resp = await fetch(`/api/admin/cashback/grants/${encodeURIComponent(grantId)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+  return parseJson(resp);
+}
+
+export async function deleteCustomerWalletAllCashbackApi(
+  mobile: string,
+  reason?: string
+): Promise<{
+  ok: true;
+  customerMobile: string;
+  deletedCount: number;
+  voidedRemainingCount: number;
+  skippedCount: number;
+  removedRial: number;
+}> {
+  const resp = await fetch(`/api/admin/cashback/wallets/${encodeURIComponent(mobile)}/grants`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+  return parseJson(resp);
 }
 
 export async function fetchAdminWalletDirectoryApi(

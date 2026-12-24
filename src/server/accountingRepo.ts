@@ -2617,8 +2617,26 @@ export async function deleteDraftVoucher(
   if (!pg || !pool) {
     const idx = localStore.vouchers.findIndex((x) => x.id === voucherId && x.branchId === branchId);
     if (idx >= 0) localStore.vouchers.splice(idx, 1);
+    const remainingMax = localStore.vouchers
+      .filter((x) => x.branchId === branchId && x.periodId === periodId)
+      .reduce((acc, x) => Math.max(acc, Number(x.voucherNo || 0)), 0);
+    if (v.voucherNo > remainingMax) {
+      localStore.sequences.set(`${branchId}::${periodId}::journal`, remainingMax);
+      try {
+        const { rewindDocSequenceOnDelete } = await import('./erpSuiteRepo.ts');
+        await rewindDocSequenceOnDelete(
+          branchId,
+          periodId,
+          { docType: 'journal_voucher', remainingMax, deletedSeq: v.voucherNo },
+          actor
+        );
+      } catch {
+        // non-fatal
+      }
+    }
   } else {
     const client = await pool.connect();
+    let remainingMax = 0;
     try {
       await client.query('BEGIN');
       await client.query(`DELETE FROM acc_journal_lines WHERE voucher_id = $1`, [voucherId]);
@@ -2626,12 +2644,52 @@ export async function deleteDraftVoucher(
         `DELETE FROM acc_journal_vouchers WHERE id = $1 AND branch_id = $2 AND period_id = $3 AND status IN ('draft', 'rejected')`,
         [voucherId, branchId, periodId]
       );
+
+      const maxRes = await client.query<{ m: number }>(
+        `SELECT COALESCE(MAX(voucher_no), 0)::int AS m FROM acc_journal_vouchers WHERE branch_id = $1 AND period_id = $2`,
+        [branchId, periodId]
+      );
+      remainingMax = Number(maxRes.rows[0]?.m || 0);
+
+      if (v.voucherNo > remainingMax) {
+        const spAccSeq = 'sp_del_jv_acc_seq';
+        await client.query(`SAVEPOINT ${spAccSeq}`);
+        try {
+          await client.query(
+            `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number, updated_at)
+             VALUES ($1, $2, 'journal', $3, NOW())
+             ON CONFLICT (branch_id, period_id, seq_key) DO UPDATE SET
+               last_number = LEAST(acc_voucher_sequences.last_number, EXCLUDED.last_number),
+               updated_at = NOW()`,
+            [branchId, periodId, remainingMax]
+          );
+          await client.query(`RELEASE SAVEPOINT ${spAccSeq}`);
+        } catch {
+          await client.query(`ROLLBACK TO SAVEPOINT ${spAccSeq}`).catch(() => undefined);
+          await client.query(`RELEASE SAVEPOINT ${spAccSeq}`).catch(() => undefined);
+        }
+      }
+
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     } finally {
       client.release();
+    }
+
+    if (v.voucherNo > remainingMax) {
+      try {
+        const { rewindDocSequenceOnDelete } = await import('./erpSuiteRepo.ts');
+        await rewindDocSequenceOnDelete(
+          branchId,
+          periodId,
+          { docType: 'journal_voucher', remainingMax, deletedSeq: v.voucherNo },
+          actor
+        );
+      } catch {
+        // non-fatal
+      }
     }
   }
 

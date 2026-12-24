@@ -1713,7 +1713,22 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               }
               return ing;
             });
-            return changed ? { ...f, productId: nextProductId, ingredients: nextIngredients } : f;
+            let nextBatchSpec = f.batchSpec;
+            if (f.batchSpec && Array.isArray(f.batchSpec.ingredients)) {
+              let batchChanged = false;
+              const nextBatchIngs = f.batchSpec.ingredients.map(ing => {
+                if (doesIngredientMatchMaterial(ing.rawMaterialId, oldWip)) {
+                  batchChanged = true;
+                  return { ...ing, rawMaterialId: newKey };
+                }
+                return ing;
+              });
+              if (batchChanged) {
+                changed = true;
+                nextBatchSpec = { ...f.batchSpec, ingredients: nextBatchIngs };
+              }
+            }
+            return changed ? { ...f, productId: nextProductId, ingredients: nextIngredients, batchSpec: nextBatchSpec } : f;
           });
         }
       }

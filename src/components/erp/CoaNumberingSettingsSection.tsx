@@ -240,8 +240,8 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
           },
           activeBranchId
         );
-        if (reseqRes.result.affectedCount > 0) {
-          existingMsg = ` و ${toPersianDigits(reseqRes.result.affectedCount)} سرفصل/تفصیلی موجود بروزرسانی شد`;
+        if (reseqRes.result.affectedCount > 0 || reseqRes.result.cascadedRefsCount > 0) {
+          existingMsg = ` و ${toPersianDigits(reseqRes.result.affectedCount)} سرفصل/تفصیلی موجود و ${toPersianDigits(reseqRes.result.cascadedRefsCount)} ارجاع مرتبط بروزرسانی شد`;
           if (onCoaChanged) {
             await onCoaChanged();
           }
@@ -292,8 +292,12 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
         },
         activeBranchId
       );
+      const casSuffix =
+        res.result.cascadedRefsCount > 0
+          ? ` و ${toPersianDigits(res.result.cascadedRefsCount)} ارجاع مرتبط اصلاح شد`
+          : '';
       feedback.success(
-        `بازشماره‌گذاری کدینگ انجام شد (${toPersianDigits(res.result.affectedCount)} سرفصل/تفصیلی بروزرسانی شد).`
+        `بازشماره‌گذاری کدینگ انجام شد (${toPersianDigits(res.result.affectedCount)} سرفصل/تفصیلی بروزرسانی شد${casSuffix}).`
       );
       setReseqPreview(null);
       await loadConfig();
@@ -778,7 +782,7 @@ export const CoaNumberingSettingsSection: React.FC<Props> = ({
                 ۳. بازشماره‌گذاری و مرتب‌سازی کد سرفصل‌های موجود بر اساس الگوی بالا (اختیاری و همراه با پیش‌نمایش)
               </h4>
               <p className="text-[11px] text-slate-500 mt-1">
-                اسناد حسابداری به شناسه داخلی حساب متصل هستند؛ بنابراین تغییر کد سرفصل به گردش و تراز اسناد آسیب نمی‌زند و ارجاعات کنترلی نیز هم‌زمان بروزرسانی می‌شوند.
+                اسناد حسابداری به شناسه داخلی حساب متصل هستند؛ بنابراین تغییر کد سرفصل به گردش و تراز اسناد آسیب نمی‌زند و ارجاعات کنترلی، نگاشت‌های حسابداری و کد تفصیلی مشتریان/تأمین‌کنندگان/پرسنل نیز هم‌زمان بروزرسانی می‌شوند.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

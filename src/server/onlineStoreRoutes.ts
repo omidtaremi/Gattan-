@@ -12,6 +12,7 @@ import {
   canAccessSubTabOrModule,
   canAccessTab,
   canConfirmOnlinePayment,
+  canDeleteCustomerCashback,
   canExportCrmData,
   canManageOnlineStoreSettings,
   canManageSmsAndCampaigns,
@@ -105,8 +106,11 @@ import {
 import {
   consumeWalletAtPosDesk,
   deleteCashbackCampaign,
+  deleteCustomerCashbackGrant,
+  deleteCustomerWalletAllCashback,
   getCashbackAdminOverview,
   getCustomerWalletSummary,
+  listAdminCashbackGrantsDirectory,
   listAdminWalletDirectory,
   listCashbackCampaigns,
   lookupCustomerWalletForPosDesk,
@@ -1959,6 +1963,11 @@ export function mountOnlineStoreRoutes(
     'شما مجوز دسترسی به میز مصرف اعتبار صندوق را ندارید.'
   );
 
+  const requireCashbackDelete = requireStaffPermission(
+    (u) => canDeleteCustomerCashback(u),
+    'شما مجوز حذف کش‌بک و پاداش مشتری را ندارید.'
+  );
+
   app.get('/api/admin/cashback/overview', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
     try {
       const overview = await getCashbackAdminOverview(req.branchId || DEFAULT_BRANCH_ID);
@@ -2044,6 +2053,95 @@ export function mountOnlineStoreRoutes(
       res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف کمپین کش‌بک' });
     }
   });
+
+  app.get('/api/admin/cashback/grants', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const channel = typeof req.query.channel === 'string' ? req.query.channel : undefined;
+      const grants = await listAdminCashbackGrantsDirectory(req.branchId || DEFAULT_BRANCH_ID, {
+        search,
+        status,
+        channel,
+      });
+      res.json({ ok: true, grants });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جدول کش‌بک مشتریان' });
+    }
+  });
+
+  app.delete(
+    '/api/admin/cashback/grants/:grantId',
+    requireCashbackAdmin,
+    requireCashbackDelete,
+    async (req: AuthReq, res: Response) => {
+      try {
+        const branchId = req.branchId || DEFAULT_BRANCH_ID;
+        const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+        const result = await deleteCustomerCashbackGrant({
+          branchId,
+          grantId: String(req.params.grantId || ''),
+          actorName: actor,
+          reason,
+        });
+        await writeOnlineAuditLog(
+          branchId,
+          req.authUser || null,
+          'cashback_grant_deleted',
+          {
+            grantId: result.grantId,
+            mode: result.mode,
+            customerMobile: result.customerMobile,
+            campaignName: result.campaignName,
+            sourceOrderCode: result.sourceOrderCode,
+            removedRial: result.removedRial,
+            reason: reason || null,
+          },
+          getClientIp(req)
+        ).catch(() => {});
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف کش‌بک مشتری' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/cashback/wallets/:mobile/grants',
+    requireCashbackAdmin,
+    requireCashbackDelete,
+    async (req: AuthReq, res: Response) => {
+      try {
+        const branchId = req.branchId || DEFAULT_BRANCH_ID;
+        const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+        const result = await deleteCustomerWalletAllCashback({
+          branchId,
+          customerMobile: String(req.params.mobile || ''),
+          actorName: actor,
+          reason,
+        });
+        await writeOnlineAuditLog(
+          branchId,
+          req.authUser || null,
+          'cashback_wallet_cleared',
+          {
+            customerMobile: result.customerMobile,
+            deletedCount: result.deletedCount,
+            voidedRemainingCount: result.voidedRemainingCount,
+            skippedCount: result.skippedCount,
+            removedRial: result.removedRial,
+            reason: reason || null,
+          },
+          getClientIp(req)
+        ).catch(() => {});
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف کش‌بک‌های مشتری' });
+      }
+    }
+  );
 
   app.get('/api/admin/cashback/wallets', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
     try {

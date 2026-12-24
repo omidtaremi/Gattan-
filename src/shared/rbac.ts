@@ -62,6 +62,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'categories', label: 'گروه‌های مشتریان' },
       { id: 'crm', label: 'CRM و گزارش مشتریان' },
       { id: 'cashback', label: 'کمپین کش‌بک و کیف پول' },
+      { id: 'cashback_delete', label: 'حذف کش‌بک و پاداش مشتری' },
       { id: 'sms', label: 'پنل مدیریت پیامک' },
     ],
   },
@@ -849,6 +850,10 @@ export function canManageSmsAndCampaigns(user: AuthUserLike | null | undefined):
 
 export function canExportCrmData(user: AuthUserLike | null | undefined): boolean {
   return isAdminUser(user) || canAccessSubTabOrModule(user, 'customers', 'crm');
+}
+
+export function canDeleteCustomerCashback(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessSubTabOrModule(user, 'customers', 'cashback_delete');
 }
 
 export function canManageApprovedSurplus(user: AuthUserLike | null | undefined): boolean {

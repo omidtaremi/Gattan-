@@ -18,16 +18,19 @@ import {
   Pause,
   Play,
   Plus,
+  Receipt,
   RefreshCw,
   RotateCcw,
   Search,
+  ShoppingBag,
   Square,
   Store,
   Trash2,
   Wallet,
   X,
 } from 'lucide-react';
-import type { AppDatabase, Product } from '../types';
+import type { AppDatabase, Product, User } from '../types';
+import { canDeleteCustomerCashback, type AuthUserLike } from '../shared/rbac';
 import { formatMoneyFa, toFaDigits } from '../shared/currency';
 import {
   CASHBACK_CAMPAIGN_STATUS_LABELS_FA,
@@ -38,6 +41,7 @@ import {
   formatIranJalaliDateTime,
   formatIsoToIranJalaliDateAndTime,
   parseJalaliDateTimeToIso,
+  type AdminCashbackGrantDirectoryItem,
   type AdminWalletDirectoryItem,
   type CashbackAdminOverview,
   type CashbackCampaignRecord,
@@ -45,10 +49,15 @@ import {
   type CashbackChannelScope,
   type CustomerWalletSummaryPayload,
   type UpsertCashbackCampaignInput,
+  type WalletGrantStatus,
+  type WalletSaleDetails,
 } from '../shared/cashbackWallet';
 import {
   consumeWalletAtPosDeskApi,
   deleteCashbackCampaignAdminApi,
+  deleteCustomerCashbackGrantApi,
+  deleteCustomerWalletAllCashbackApi,
+  fetchAdminCashbackGrantsApi,
   fetchAdminWalletDirectoryApi,
   fetchCashbackCampaignsAdminApi,
   fetchCashbackOverviewAdminApi,
@@ -67,6 +76,7 @@ import { useErpFeedback } from './ui/ToastContext';
 interface CashbackCampaignAdminPanelProps {
   db: AppDatabase;
   activePeriodId: string;
+  currentUser?: User | AuthUserLike | null;
 }
 
 const STATUS_BADGE_CLASS: Record<CashbackCampaignStatus, string> = {
@@ -75,6 +85,101 @@ const STATUS_BADGE_CLASS: Record<CashbackCampaignStatus, string> = {
   paused: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
   ended: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
 };
+
+const GRANT_STATUS_LABEL_FA: Record<WalletGrantStatus, string> = {
+  active: 'فعال',
+  exhausted: 'مصرف‌شده',
+  expired: 'منقضی‌شده',
+};
+
+const GRANT_STATUS_BADGE_CLASS: Record<WalletGrantStatus, string> = {
+  active: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
+  exhausted: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+  expired: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+};
+
+function getSaleChannelLabelFa(channel: WalletSaleDetails['sourceChannel']): string {
+  if (channel === 'pos_desk') return 'میز صندوق حضوری';
+  return WALLET_SOURCE_CHANNEL_LABELS_FA[channel] || channel;
+}
+
+function SaleDetailsInlineCard({
+  sale,
+  compact = false,
+}: {
+  sale: WalletSaleDetails;
+  compact?: boolean;
+}) {
+  const dateLabel =
+    sale.saleJalaliDate || (sale.saleDate ? formatIranJalaliDateTime(sale.saleDate) : '—');
+  const docCode = sale.invoiceNumber || sale.sourceOrderCode || sale.sourceOrderId;
+
+  return (
+    <div
+      className={`rounded-xl border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/25 ${
+        compact ? 'p-2 mt-1.5' : 'p-2.5 mt-2'
+      } space-y-1.5 text-[11px]`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 font-black text-sky-800 dark:text-sky-200">
+            <Receipt className="w-3.5 h-3.5" />
+            فاکتور / سفارش: <span dir="ltr" className="font-mono">{docCode}</span>
+          </span>
+          <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+            {getSaleChannelLabelFa(sale.sourceChannel)}
+          </span>
+          {sale.paymentMethod && (
+            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+              ({sale.paymentMethod})
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-600 dark:text-slate-300">
+          <span>تاریخ فروش: {dateLabel}</span>
+          <span className="font-black text-slate-900 dark:text-white">
+            مبلغ خالص فروش: {formatMoneyFa(sale.netTotalRial, 'toman')}
+          </span>
+          {typeof sale.discountRial === 'number' && sale.discountRial > 0 && (
+            <span className="text-amber-700 dark:text-amber-300">
+              تخفیف: {formatMoneyFa(sale.discountRial, 'toman')}
+            </span>
+          )}
+          {typeof sale.walletUsedRial === 'number' && sale.walletUsedRial > 0 && (
+            <span className="text-indigo-600 dark:text-indigo-300">
+              پرداخت با کیف پول: {formatMoneyFa(sale.walletUsedRial, 'toman')}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {sale.items && sale.items.length > 0 && (
+        <div className="pt-1 border-t border-sky-200/60 dark:border-sky-900/50">
+          <div className="flex flex-wrap gap-1.5">
+            {sale.items.map((it, idx) => (
+              <span
+                key={`${it.productId || it.productCode || it.productName}-${idx}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] text-slate-700 dark:text-slate-200"
+              >
+                <ShoppingBag className="w-3 h-3 text-emerald-600 shrink-0" />
+                <span className="font-bold">{it.productName}</span>
+                <span className="text-slate-500">
+                  × {toFaDigits(it.quantity)}
+                  {it.unit ? ` ${it.unit}` : ''}
+                </span>
+                {it.lineTotalRial > 0 && (
+                  <span className="font-mono text-slate-500 dark:text-slate-400">
+                    ({formatMoneyFa(it.lineTotalRial, 'toman')})
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function defaultStartEndJalali(): {
   startDate: string;
@@ -133,9 +238,11 @@ function sanitizeIntegerInput(raw: string, allowNegative = false): string {
 export default function CashbackCampaignAdminPanel({
   db,
   activePeriodId,
+  currentUser,
 }: CashbackCampaignAdminPanelProps) {
   const { toast } = useErpFeedback();
-  const [innerTab, setInnerTab] = useState<'campaigns' | 'pos_desk' | 'wallets'>('campaigns');
+  const canDeleteCashback = useMemo(() => canDeleteCustomerCashback(currentUser), [currentUser]);
+  const [innerTab, setInnerTab] = useState<'campaigns' | 'grants' | 'pos_desk' | 'wallets'>('campaigns');
 
   const [loading, setLoading] = useState(false);
   const [overview, setOverview] = useState<CashbackAdminOverview | null>(null);
@@ -163,11 +270,37 @@ export default function CashbackCampaignAdminPanel({
   const [formAutoSepidar, setFormAutoSepidar] = useState(true);
   const [formPriority, setFormPriority] = useState('0');
 
-  // Wallets Directory state
+  // Wallets Directory & Grants Table state
   const [wallets, setWallets] = useState<AdminWalletDirectoryItem[]>([]);
   const [walletSearch, setWalletSearch] = useState('');
+  const [grants, setGrants] = useState<AdminCashbackGrantDirectoryItem[]>([]);
+  const [grantSearch, setGrantSearch] = useState('');
+  const [grantStatusFilter, setGrantStatusFilter] = useState<string>('all');
+  const [grantChannelFilter, setGrantChannelFilter] = useState<string>('all');
+  const [expandedGrantSaleId, setExpandedGrantSaleId] = useState<string | null>(null);
   const [inspectedWallet, setInspectedWallet] = useState<CustomerWalletSummaryPayload | null>(null);
   const [inspectBusy, setInspectBusy] = useState(false);
+  const [deleteBusyKey, setDeleteBusyKey] = useState<string | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<
+    | {
+        kind: 'grant';
+        grantId: string;
+        campaignName: string;
+        customerMobile: string;
+        customerName?: string;
+        sourceOrderCode: string;
+        remainingRial: number;
+        consumedRial: number;
+      }
+    | {
+        kind: 'wallet';
+        customerMobile: string;
+        customerName?: string;
+        availableRial: number;
+      }
+    | null
+  >(null);
 
   // Cashier POS Desk state (No OTP)
   const [posMobile, setPosMobile] = useState('');
@@ -233,20 +366,26 @@ export default function CashbackCampaignAdminPanel({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, camps, wals] = await Promise.all([
+      const [ov, camps, wals, grs] = await Promise.all([
         fetchCashbackOverviewAdminApi(),
         fetchCashbackCampaignsAdminApi({ status: statusFilter, search: searchText.trim() || undefined }),
         fetchAdminWalletDirectoryApi(walletSearch.trim() || undefined),
+        fetchAdminCashbackGrantsApi({
+          search: grantSearch.trim() || undefined,
+          status: grantStatusFilter,
+          channel: grantChannelFilter,
+        }),
       ]);
       setOverview(ov);
       setCampaigns(camps);
       setWallets(wals);
+      setGrants(grs);
     } catch (err: any) {
       toast(err?.message || 'خطا در بارگذاری اطلاعات کش‌بک و کیف پول', 'error');
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, searchText, walletSearch, toast]);
+  }, [statusFilter, searchText, walletSearch, grantSearch, grantStatusFilter, grantChannelFilter, toast]);
 
   useEffect(() => {
     loadAll();
@@ -377,6 +516,49 @@ export default function CashbackCampaignAdminPanel({
       toast(err?.message || 'خطا در دریافت جزئیات کیف پول', 'error');
     } finally {
       setInspectBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteCashback = async () => {
+    if (!confirmDeleteTarget) return;
+    if (!canDeleteCashback) {
+      toast('شما مجوز حذف کش‌بک مشتری را ندارید.', 'error');
+      return;
+    }
+    const target = confirmDeleteTarget;
+    const reason = deleteReason.trim() || undefined;
+    const busyKey = target.kind === 'grant' ? target.grantId : `wallet:${target.customerMobile}`;
+    setDeleteBusyKey(busyKey);
+    try {
+      if (target.kind === 'grant') {
+        const res = await deleteCustomerCashbackGrantApi(target.grantId, reason);
+        toast(
+          res.mode === 'deleted'
+            ? `کش‌بک «${target.campaignName}» به مبلغ ${formatMoneyFa(res.removedRial, 'toman')} به‌طور کامل حذف شد.`
+            : `مانده مصرف‌نشده کش‌بک به مبلغ ${formatMoneyFa(res.removedRial, 'toman')} حذف و ابطال شد.`,
+          'success'
+        );
+      } else {
+        const res = await deleteCustomerWalletAllCashbackApi(target.customerMobile, reason);
+        toast(
+          `تعداد ${toFaDigits(res.deletedCount + res.voidedRemainingCount)} کش‌بک مشتری (${formatMoneyFa(res.removedRial, 'toman')}) حذف شد.`,
+          'success'
+        );
+      }
+      setConfirmDeleteTarget(null);
+      setDeleteReason('');
+      await loadAll();
+      if (inspectedWallet && inspectedWallet.customerMobile === target.customerMobile) {
+        const refreshed = await fetchCustomerWalletDetailAdminApi(target.customerMobile);
+        setInspectedWallet({
+          ...refreshed,
+          customerName: refreshed.customerName || customerNameByMobile.get(refreshed.customerMobile),
+        });
+      }
+    } catch (err: any) {
+      toast(err?.message || 'خطا در حذف کش‌بک مشتری', 'error');
+    } finally {
+      setDeleteBusyKey(null);
     }
   };
 
@@ -638,6 +820,18 @@ export default function CashbackCampaignAdminPanel({
         >
           <Gift className="w-4 h-4" />
           کمپین‌های کش‌بک ({toFaDigits(campaigns.length)})
+        </button>
+        <button
+          type="button"
+          onClick={() => setInnerTab('grants')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
+            innerTab === 'grants'
+              ? 'bg-sky-600 text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <Receipt className="w-4 h-4" />
+          جدول کش‌بک مشتریان ({toFaDigits(grants.length)})
         </button>
         <button
           type="button"
@@ -1160,6 +1354,245 @@ export default function CashbackCampaignAdminPanel({
         </div>
       )}
 
+      {/* TAB 2b: Customer Cashback Grants Table (with Source Sale Details) */}
+      {innerTab === 'grants' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={grantSearch}
+                onChange={(e) => setGrantSearch(e.target.value)}
+                placeholder="جستجو با موبایل، نام کمپین یا شماره سفارش/فاکتور..."
+                className="w-full pr-9 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+              />
+            </div>
+            <select
+              value={grantStatusFilter}
+              onChange={(e) => setGrantStatusFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+            >
+              <option value="all">همه وضعیت‌ها</option>
+              <option value="active">فعال</option>
+              <option value="exhausted">مصرف‌شده</option>
+              <option value="expired">منقضی‌شده</option>
+            </select>
+            <select
+              value={grantChannelFilter}
+              onChange={(e) => setGrantChannelFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+            >
+              <option value="all">همه کانال‌ها</option>
+              <option value="online">فروشگاه آنلاین</option>
+              <option value="pos_sepidar">صندوق حضوری سپیدار</option>
+              <option value="pos_erp">فروش حضوری ERP</option>
+              <option value="manual">تخصیص سیستمی</option>
+            </select>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">مشتری / موبایل</th>
+                    <th className="py-3 px-4">کمپین کش‌بک</th>
+                    <th className="py-3 px-4">اطلاعات فروش مبدأ</th>
+                    <th className="py-3 px-4">مبلغ کش‌بک (اولیه / مانده)</th>
+                    <th className="py-3 px-4">وضعیت / انقضا</th>
+                    <th className="py-3 px-4">عملیات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {grants.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        موردی در جدول کش‌بک مشتریان یافت نشد.
+                      </td>
+                    </tr>
+                  ) : (
+                    grants.map((g) => {
+                      const sale = g.saleDetails;
+                      const displayName =
+                        g.customerName ||
+                        customerNameByMobile.get(g.customerMobile) ||
+                        sale?.customerName ||
+                        'مشتری';
+                      const isExpanded = expandedGrantSaleId === g.id;
+                      const canDeleteThisGrant =
+                        canDeleteCashback &&
+                        g.reservedRial === 0 &&
+                        (g.remainingRial > 0 || g.consumedRial === 0);
+
+                      return (
+                        <React.Fragment key={g.id}>
+                          <tr className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 align-top">
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-slate-900 dark:text-white">{displayName}</div>
+                              <div dir="ltr" className="text-[11px] font-mono text-slate-500 text-right">
+                                {g.customerMobile}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-slate-900 dark:text-white">{g.campaignName}</div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {toFaDigits(g.campaignSnapshot?.cashbackPercent || 0)}٪ ·{' '}
+                                {WALLET_SOURCE_CHANNEL_LABELS_FA[g.sourceChannel] || g.sourceChannel}
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                تخصیص: {formatIranJalaliDateTime(g.grantedAt)}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 min-w-[260px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 font-mono text-[11px] font-bold text-sky-800 dark:text-sky-200">
+                                  <Receipt className="w-3 h-3" />
+                                  {sale?.invoiceNumber || sale?.sourceOrderCode || g.sourceOrderCode || g.sourceOrderId}
+                                </span>
+                                <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                                  {formatMoneyFa(sale?.netTotalRial ?? g.eligibleAmountRial, 'toman')}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 mt-1">
+                                تاریخ فروش:{' '}
+                                {sale?.saleJalaliDate ||
+                                  (sale?.saleDate
+                                    ? formatIranJalaliDateTime(sale.saleDate)
+                                    : formatIranJalaliDateTime(g.grantedAt))}
+                                {sale?.paymentMethod ? ` · ${sale.paymentMethod}` : ''}
+                              </div>
+                              {sale && sale.items && sale.items.length > 0 && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1">
+                                  {sale.items.slice(0, 2).map((it, idx) => (
+                                    <span
+                                      key={`${g.id}-it-${idx}`}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] text-slate-700 dark:text-slate-300"
+                                    >
+                                      {it.productName} × {toFaDigits(it.quantity)}
+                                    </span>
+                                  ))}
+                                  {sale.items.length > 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedGrantSaleId(isExpanded ? null : g.id)
+                                      }
+                                      className="text-[10px] font-bold text-sky-600 hover:underline px-1"
+                                    >
+                                      {isExpanded
+                                        ? 'بستن جزئیات'
+                                        : `+${toFaDigits(sale.items.length - 2)} قلم دیگر`}
+                                    </button>
+                                  )}
+                                  {sale.items.length <= 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedGrantSaleId(isExpanded ? null : g.id)
+                                      }
+                                      className="text-[10px] font-bold text-sky-600 hover:underline px-1"
+                                    >
+                                      {isExpanded ? 'بستن جزئیات' : 'جزئیات فروش'}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-black text-emerald-600 dark:text-emerald-400">
+                                مانده: {formatMoneyFa(g.remainingRial, 'toman')}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                اولیه: {formatMoneyFa(g.initialRial, 'toman')}
+                              </div>
+                              {g.consumedRial > 0 && (
+                                <div className="text-[10px] text-indigo-600 dark:text-indigo-400">
+                                  مصرف‌شده: {formatMoneyFa(g.consumedRial, 'toman')}
+                                </div>
+                              )}
+                              {g.reservedRial > 0 && (
+                                <div className="text-[10px] text-amber-600">
+                                  رزروشده: {formatMoneyFa(g.reservedRial, 'toman')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                  GRANT_STATUS_BADGE_CLASS[g.status]
+                                }`}
+                              >
+                                {GRANT_STATUS_LABEL_FA[g.status]}
+                              </span>
+                              <div className="text-[10px] text-slate-500 mt-1">
+                                انقضا: {formatIranJalaliDateOnly(g.expiresAt)}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={inspectBusy}
+                                  onClick={() => handleInspectWallet(g.customerMobile)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 font-bold"
+                                >
+                                  <History className="w-3.5 h-3.5" />
+                                  کیف پول
+                                </button>
+                                {canDeleteThisGrant && (
+                                  <button
+                                    type="button"
+                                    disabled={deleteBusyKey === g.id}
+                                    onClick={() => {
+                                      setDeleteReason('');
+                                      setConfirmDeleteTarget({
+                                        kind: 'grant',
+                                        grantId: g.id,
+                                        campaignName: g.campaignName,
+                                        customerMobile: g.customerMobile,
+                                        customerName: displayName,
+                                        sourceOrderCode:
+                                          sale?.invoiceNumber ||
+                                          sale?.sourceOrderCode ||
+                                          g.sourceOrderCode ||
+                                          g.sourceOrderId,
+                                        remainingRial: g.remainingRial,
+                                        consumedRial: g.consumedRial,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold"
+                                    title={
+                                      g.consumedRial > 0
+                                        ? 'حذف مانده مصرف‌نشده این کش‌بک'
+                                        : 'حذف کامل کش‌بک مشتری'
+                                    }
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    {g.consumedRial > 0 ? 'حذف مانده' : 'حذف کش‌بک'}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                          {isExpanded && sale && (
+                            <tr className="bg-slate-50/70 dark:bg-slate-800/30">
+                              <td colSpan={6} className="px-4 pb-3 pt-1">
+                                <SaleDetailsInlineCard sale={sale} />
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* TAB 3: Customer Wallets Directory & Ledger */}
       {innerTab === 'wallets' && (
         <div className="space-y-4">
@@ -1197,41 +1630,63 @@ export default function CashbackCampaignAdminPanel({
                       </td>
                     </tr>
                   ) : (
-                    wallets.map((w) => (
-                      <tr key={w.customerMobile} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="py-3 px-4">
-                          <div className="font-bold text-slate-900 dark:text-white">
-                            {customerNameByMobile.get(w.customerMobile) || 'مشتری'}
-                          </div>
-                          <div dir="ltr" className="text-[11px] font-mono text-slate-500 text-right">
-                            {w.customerMobile}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 font-black text-emerald-600 dark:text-emerald-400">
-                          {formatMoneyFa(w.availableRial, 'toman')}
-                        </td>
-                        <td className="py-3 px-4 font-bold text-amber-600">
-                          {formatMoneyFa(w.reservedRial, 'toman')}
-                        </td>
-                        <td className="py-3 px-4">{formatMoneyFa(w.totalEarnedRial, 'toman')}</td>
-                        <td className="py-3 px-4">{formatMoneyFa(w.totalSpentRial, 'toman')}</td>
-                        <td className="py-3 px-4 text-rose-500">{formatMoneyFa(w.totalExpiredRial, 'toman')}</td>
-                        <td className="py-3 px-4 text-[11px] text-slate-500">
-                          {w.nearestExpiryAt ? formatIranJalaliDateOnly(w.nearestExpiryAt) : '—'}
-                        </td>
-                        <td className="py-3 px-4">
-                          <button
-                            type="button"
-                            disabled={inspectBusy}
-                            onClick={() => handleInspectWallet(w.customerMobile)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 font-bold"
-                          >
-                            <History className="w-3.5 h-3.5" />
-                            دفترکل و جزئیات
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                    wallets.map((w) => {
+                      const displayName = customerNameByMobile.get(w.customerMobile) || 'مشتری';
+                      return (
+                        <tr key={w.customerMobile} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4">
+                            <div className="font-bold text-slate-900 dark:text-white">{displayName}</div>
+                            <div dir="ltr" className="text-[11px] font-mono text-slate-500 text-right">
+                              {w.customerMobile}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 font-black text-emerald-600 dark:text-emerald-400">
+                            {formatMoneyFa(w.availableRial, 'toman')}
+                          </td>
+                          <td className="py-3 px-4 font-bold text-amber-600">
+                            {formatMoneyFa(w.reservedRial, 'toman')}
+                          </td>
+                          <td className="py-3 px-4">{formatMoneyFa(w.totalEarnedRial, 'toman')}</td>
+                          <td className="py-3 px-4">{formatMoneyFa(w.totalSpentRial, 'toman')}</td>
+                          <td className="py-3 px-4 text-rose-500">{formatMoneyFa(w.totalExpiredRial, 'toman')}</td>
+                          <td className="py-3 px-4 text-[11px] text-slate-500">
+                            {w.nearestExpiryAt ? formatIranJalaliDateOnly(w.nearestExpiryAt) : '—'}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={inspectBusy}
+                                onClick={() => handleInspectWallet(w.customerMobile)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 font-bold"
+                              >
+                                <History className="w-3.5 h-3.5" />
+                                دفترکل و جزئیات
+                              </button>
+                              {canDeleteCashback && (w.availableRial > 0 || w.totalEarnedRial > 0) && (
+                                <button
+                                  type="button"
+                                  disabled={deleteBusyKey === `wallet:${w.customerMobile}`}
+                                  onClick={() => {
+                                    setDeleteReason('');
+                                    setConfirmDeleteTarget({
+                                      kind: 'wallet',
+                                      customerMobile: w.customerMobile,
+                                      customerName: displayName,
+                                      availableRial: w.availableRial,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  حذف کش‌بک‌ها
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1542,8 +1997,8 @@ export default function CashbackCampaignAdminPanel({
       {/* Wallet Ledger Inspector Modal */}
       {inspectedWallet && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-3xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-4xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
               <div>
                 <h3 className="text-sm font-black text-slate-900 dark:text-white">
                   کیف پول و دفترکل تراکنش‌ها — {inspectedWallet.customerName || 'مشتری'}
@@ -1552,13 +2007,38 @@ export default function CashbackCampaignAdminPanel({
                   {inspectedWallet.customerMobile}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setInspectedWallet(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {canDeleteCashback &&
+                  (inspectedWallet.availableRial > 0 ||
+                    (inspectedWallet.allGrants || inspectedWallet.activeGrants).some(
+                      (g) => g.reservedRial === 0 && (g.remainingRial > 0 || g.status !== 'exhausted')
+                    )) && (
+                    <button
+                      type="button"
+                      disabled={deleteBusyKey === `wallet:${inspectedWallet.customerMobile}`}
+                      onClick={() => {
+                        setDeleteReason('');
+                        setConfirmDeleteTarget({
+                          kind: 'wallet',
+                          customerMobile: inspectedWallet.customerMobile,
+                          customerName: inspectedWallet.customerName || 'مشتری',
+                          availableRial: inspectedWallet.availableRial,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-bold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      حذف کش‌بک‌های مشتری
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setInspectedWallet(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="overflow-y-auto p-5 space-y-5">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
@@ -1590,71 +2070,235 @@ export default function CashbackCampaignAdminPanel({
 
               <div>
                 <h4 className="text-xs font-black text-slate-800 dark:text-slate-200 mb-2">
-                  اعتبارهای فعال (به ترتیب انقضا)
+                  پاداش‌های کش‌بک مشتری و اطلاعات فروش مبدأ
                 </h4>
-                {inspectedWallet.activeGrants.length === 0 ? (
-                  <p className="text-xs text-slate-400">اعتبار فعالی وجود ندارد.</p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {inspectedWallet.activeGrants.map((g) => (
-                      <div
-                        key={g.id}
-                        className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70"
-                      >
-                        <div>
-                          <span className="font-bold text-slate-900 dark:text-white">{g.campaignName}</span>
-                          <span className="text-[11px] text-slate-500 mr-2">
-                            انقضا: {formatIranJalaliDateTime(g.expiresAt)}
-                          </span>
-                        </div>
-                        <span className="font-black text-emerald-600">
-                          {formatMoneyFa(g.remainingRial, 'toman')}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {(() => {
+                  const modalGrants =
+                    inspectedWallet.allGrants && inspectedWallet.allGrants.length > 0
+                      ? inspectedWallet.allGrants
+                      : inspectedWallet.activeGrants;
+                  if (modalGrants.length === 0) {
+                    return <p className="text-xs text-slate-400">پاداش کش‌بکی ثبت نشده است.</p>;
+                  }
+                  return (
+                    <div className="space-y-2.5">
+                      {modalGrants.map((g) => {
+                        const consumedEst = Math.max(
+                          0,
+                          g.initialRial - g.remainingRial - g.reservedRial
+                        );
+                        const canDeleteGrant =
+                          canDeleteCashback &&
+                          g.reservedRial === 0 &&
+                          (g.remainingRial > 0 || consumedEst === 0);
+                        return (
+                          <div
+                            key={g.id}
+                            className="text-xs p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-black text-slate-900 dark:text-white">
+                                  {g.campaignName}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                    GRANT_STATUS_BADGE_CLASS[g.status]
+                                  }`}
+                                >
+                                  {GRANT_STATUS_LABEL_FA[g.status]}
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  ({toFaDigits(g.campaignSnapshot?.cashbackPercent || 0)}٪) ·{' '}
+                                  {WALLET_SOURCE_CHANNEL_LABELS_FA[g.sourceChannel] || g.sourceChannel}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <div className="text-left">
+                                  <span className="font-black text-emerald-600 dark:text-emerald-400">
+                                    مانده: {formatMoneyFa(g.remainingRial, 'toman')}
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 mr-2">
+                                    (اولیه: {formatMoneyFa(g.initialRial, 'toman')})
+                                  </span>
+                                </div>
+                                {canDeleteGrant && (
+                                  <button
+                                    type="button"
+                                    disabled={deleteBusyKey === g.id}
+                                    onClick={() => {
+                                      setDeleteReason('');
+                                      setConfirmDeleteTarget({
+                                        kind: 'grant',
+                                        grantId: g.id,
+                                        campaignName: g.campaignName,
+                                        customerMobile: g.customerMobile,
+                                        customerName: inspectedWallet.customerName || 'مشتری',
+                                        sourceOrderCode:
+                                          g.saleDetails?.invoiceNumber ||
+                                          g.saleDetails?.sourceOrderCode ||
+                                          g.sourceOrderCode ||
+                                          g.sourceOrderId,
+                                        remainingRial: g.remainingRial,
+                                        consumedRial: consumedEst,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-bold"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    {consumedEst > 0 ? 'حذف مانده' : 'حذف'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-500 mt-1">
+                              <span>تاریخ تخصیص: {formatIranJalaliDateTime(g.grantedAt)}</span>
+                              <span>انقضا: {formatIranJalaliDateTime(g.expiresAt)}</span>
+                            </div>
+                            {g.saleDetails ? (
+                              <SaleDetailsInlineCard sale={g.saleDetails} />
+                            ) : (
+                              <div className="mt-1.5 text-[11px] text-slate-500">
+                                شماره سفارش/فاکتور مبدأ:{' '}
+                                <span dir="ltr" className="font-mono font-bold">
+                                  {g.sourceOrderCode || g.sourceOrderId}
+                                </span>{' '}
+                                · مبلغ مشمول: {formatMoneyFa(g.eligibleAmountRial, 'toman')}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div>
                 <h4 className="text-xs font-black text-slate-800 dark:text-slate-200 mb-2">
-                  دفترکل تراکنش‌های کیف پول (غیرقابل‌تغییر)
+                  دفترکل تراکنش‌های کیف پول (همراه با اطلاعات فروش مرتبط)
                 </h4>
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   {inspectedWallet.recentLedger.map((l) => (
                     <div
                       key={l.id}
-                      className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 text-xs"
+                      className="p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 text-xs"
                     >
-                      <div>
-                        <span className="font-bold text-slate-900 dark:text-white">
-                          {WALLET_LEDGER_TYPE_LABELS_FA[l.entryType]}
-                        </span>
-                        <p className="text-[11px] text-slate-500">{l.note}</p>
-                        <p className="text-[10px] text-slate-400">
-                          {formatIranJalaliDateTime(l.createdAt)} · عامل: {l.actorName}
-                        </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            {WALLET_LEDGER_TYPE_LABELS_FA[l.entryType]}
+                          </span>
+                          <p className="text-[11px] text-slate-500">{l.note}</p>
+                          <p className="text-[10px] text-slate-400">
+                            {formatIranJalaliDateTime(l.createdAt)} · عامل: {l.actorName}
+                          </p>
+                        </div>
+                        <div className="text-left">
+                          <span
+                            className={`font-black ${
+                              l.entryType === 'reward_grant' || l.entryType === 'release'
+                                ? 'text-emerald-600'
+                                : l.entryType === 'expire'
+                                ? 'text-rose-500'
+                                : 'text-indigo-600'
+                            }`}
+                          >
+                            {l.entryType === 'reward_grant' || l.entryType === 'release' ? '+' : '-'}
+                            {formatMoneyFa(l.amountRial, 'toman')}
+                          </span>
+                          <p className="text-[10px] text-slate-400">
+                            مانده: {formatMoneyFa(l.availableAfterRial, 'toman')}
+                          </p>
+                        </div>
                       </div>
-                      <div className="text-left">
-                        <span
-                          className={`font-black ${
-                            l.entryType === 'reward_grant' || l.entryType === 'release'
-                              ? 'text-emerald-600'
-                              : l.entryType === 'expire'
-                              ? 'text-rose-500'
-                              : 'text-indigo-600'
-                          }`}
-                        >
-                          {l.entryType === 'reward_grant' || l.entryType === 'release' ? '+' : '-'}
-                          {formatMoneyFa(l.amountRial, 'toman')}
-                        </span>
-                        <p className="text-[10px] text-slate-400">
-                          مانده: {formatMoneyFa(l.availableAfterRial, 'toman')}
-                        </p>
-                      </div>
+                      {l.saleDetails && <SaleDetailsInlineCard sale={l.saleDetails} compact />}
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Customer Cashback Confirmation Modal */}
+      {confirmDeleteTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-sm font-black text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                <Trash2 className="w-4 h-4" />
+                {confirmDeleteTarget.kind === 'grant'
+                  ? 'تأیید حذف کش‌بک مشتری'
+                  : 'تأیید حذف کش‌بک‌های مشتری'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              {confirmDeleteTarget.kind === 'grant' ? (
+                <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                  آیا از حذف{' '}
+                  {confirmDeleteTarget.consumedRial > 0 ? 'مانده مصرف‌نشده ' : ''}
+                  کش‌بک «<strong>{confirmDeleteTarget.campaignName}</strong>» برای مشتری{' '}
+                  <strong>{confirmDeleteTarget.customerName || confirmDeleteTarget.customerMobile}</strong>{' '}
+                  (فاکتور/سفارش{' '}
+                  <span dir="ltr" className="font-mono font-bold">
+                    {confirmDeleteTarget.sourceOrderCode}
+                  </span>
+                  ) به مبلغ{' '}
+                  <strong className="text-rose-600">
+                    {formatMoneyFa(confirmDeleteTarget.remainingRial, 'toman')}
+                  </strong>{' '}
+                  اطمینان دارید؟
+                </p>
+              ) : (
+                <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                  تمام کش‌بک‌های مصرف‌نشده و مانده قابل‌حذف مشتری{' '}
+                  <strong>{confirmDeleteTarget.customerName || confirmDeleteTarget.customerMobile}</strong>{' '}
+                  (موجودی قابل‌مصرف فعلی:{' '}
+                  <strong className="text-rose-600">
+                    {formatMoneyFa(confirmDeleteTarget.availableRial, 'toman')}
+                  </strong>
+                  ) حذف و موجودی کیف پول به‌روزرسانی می‌شود.
+                </p>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  دلیل حذف (اختیاری — ثبت در گزارش ممیزی)
+                </label>
+                <input
+                  type="text"
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="مثلاً ابطال فاکتور، خطای ثبت یا اصلاح مانده..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteTarget(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-bold text-slate-600 dark:text-slate-300"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(deleteBusyKey)}
+                  onClick={handleConfirmDeleteCashback}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-black"
+                >
+                  {deleteBusyKey ? 'در حال حذف...' : 'تأیید و حذف نهایی'}
+                </button>
               </div>
             </div>
           </div>

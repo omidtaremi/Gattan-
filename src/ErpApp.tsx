@@ -3753,6 +3753,7 @@ function ErpApplication({
               activePeriodId={activePeriodId} 
               activeBranchId={activeBranchId}
               currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+              currentUser={currentUser}
             />
           )}
 

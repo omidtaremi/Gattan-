@@ -1144,7 +1144,22 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
               }
               return ing;
             });
-            return changed ? { ...f, ingredients: nextIngs } : f;
+            let nextBatchSpec = f.batchSpec;
+            if (f.batchSpec && Array.isArray(f.batchSpec.ingredients)) {
+              let batchChanged = false;
+              const nextBatchIngs = f.batchSpec.ingredients.map(ing => {
+                if (doesIngredientMatchMaterial(ing.rawMaterialId, prevItem)) {
+                  batchChanged = true;
+                  return { ...ing, rawMaterialId: newKey };
+                }
+                return ing;
+              });
+              if (batchChanged) {
+                changed = true;
+                nextBatchSpec = { ...f.batchSpec, ingredients: nextBatchIngs };
+              }
+            }
+            return changed ? { ...f, ingredients: nextIngs, batchSpec: nextBatchSpec } : f;
           });
         }
       }
