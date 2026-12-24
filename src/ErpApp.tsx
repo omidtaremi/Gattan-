@@ -3751,6 +3751,7 @@ function ErpApplication({
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
               activePeriodId={activePeriodId} 
+              activeBranchId={activeBranchId}
               currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
             />
           )}

@@ -75,6 +75,7 @@ export interface RawPhoneCustomerRecord {
   contactPerson?: string | null;
   phone?: string | null;
   tel?: string | null;
+  additionalPhones?: Array<string | null | undefined> | null;
   customerSource?: string | null;
   sourceSystem?: string | null;
   hasOnlineAccount?: boolean;
@@ -353,6 +354,12 @@ export function aggregateCustomerPhoneDirectory(
     if (primaryMob) candidateMobiles.add(primaryMob);
     const telMob = normalizeIranMobileStrict(c.tel);
     if (telMob) candidateMobiles.add(telMob);
+    if (Array.isArray(c.additionalPhones)) {
+      for (const extraPh of c.additionalPhones) {
+        const em = normalizeIranMobileStrict(extraPh);
+        if (em) candidateMobiles.add(em);
+      }
+    }
     if (Array.isArray(c.addresses)) {
       for (const addr of c.addresses) {
         const am = normalizeIranMobileStrict(addr?.phone);

@@ -2201,11 +2201,18 @@ export async function runSepidarAutoSyncForBranch(params: {
         if (!arr.includes(idx)) arr.push(idx);
         customerIdxsByStrippedCode.set(sc, arr);
       }
-      const ph = normalizeIranPhoneSafe(cu.phone);
-      if (ph && ph.length >= 10) {
-        const arr = customerIdxsByPhone.get(ph) || [];
-        if (!arr.includes(idx)) arr.push(idx);
-        customerIdxsByPhone.set(ph, arr);
+      const phoneCandidates = [
+        cu.phone,
+        cu.tel,
+        ...(Array.isArray(cu.additionalPhones) ? cu.additionalPhones : []),
+      ];
+      for (const rawPh of phoneCandidates) {
+        const ph = normalizeIranPhoneSafe(rawPh);
+        if (ph && ph.length >= 10) {
+          const arr = customerIdxsByPhone.get(ph) || [];
+          if (!arr.includes(idx)) arr.push(idx);
+          customerIdxsByPhone.set(ph, arr);
+        }
       }
     };
     for (let i = 0; i < customers.length; i++) {
@@ -2364,10 +2371,26 @@ export async function runSepidarAutoSyncForBranch(params: {
 
         if (idx !== undefined) {
           const cur = customers[idx];
+          const primaryPhone = normPhone || cur.phone;
+          const normPrimary = normalizeIranPhoneSafe(primaryPhone);
+          const extraPhonePool = new Set<string>();
+          for (const phObj of phones) {
+            const np = normalizeIranPhoneSafe(phObj?.Phone);
+            if (np && np !== normPrimary) extraPhonePool.add(np);
+          }
+          for (const existingExtra of [
+            cur.phone,
+            ...(Array.isArray(cur.additionalPhones) ? cur.additionalPhones : []),
+          ]) {
+            const np = normalizeIranPhoneSafe(existingExtra);
+            if (np && np !== normPrimary) extraPhonePool.add(np);
+          }
+          const mergedAdditionalPhones = Array.from(extraPhonePool);
           const candidateNoTs: Customer = {
             ...cur,
             name: fullName || cur.name,
-            phone: normPhone || cur.phone,
+            phone: primaryPhone,
+            ...(mergedAdditionalPhones.length > 0 ? { additionalPhones: mergedAdditionalPhones } : {}),
             economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : cur.economicCode,
             nationalId:
               p.NationalCode || p.IdentificationCode

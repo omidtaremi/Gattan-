@@ -276,6 +276,7 @@ export interface Customer extends SepidarSourceMeta {
   registrationNo?: string; // شماره ثبت
   phone: string; // تلفن همراه اصلی
   tel?: string; // تلفن ثابت
+  additionalPhones?: string[]; // سایر شماره‌های تماس (درج‌شده پس از ادغام یا از سپیدار)
   fax?: string;
   email?: string;
   province?: string; // استان

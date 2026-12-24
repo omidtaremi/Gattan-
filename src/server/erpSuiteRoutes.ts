@@ -62,6 +62,10 @@ import {
   syncClientDocSequenceLastValue,
   updateProductionOrderStatus,
 } from './erpSuiteRepo.ts';
+import {
+  executeCustomerMergeCascade,
+  previewCustomerMergeCascade,
+} from './customerMergeRepo.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -857,6 +861,50 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در پاکسازی کامل اطلاعات دوره مالی در سرور' });
+      }
+    }
+  );
+
+  // ==================== 8. CUSTOMER DUPLICATE MERGE PREVIEW & CASCADE ====================
+  app.post(
+    '/api/erp-suite/customers/duplicate-merge/preview',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireCounterpartyAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const preview = await previewCustomerMergeCascade(branchOf(req), getPeriodId(req), {
+          survivorCustomer: req.body?.survivorCustomer,
+          duplicateIds: Array.isArray(req.body?.duplicateIds) ? req.body.duplicateIds : [],
+        });
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در پیش‌نمایش اثر ادغام مشتریان تکراری' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/customers/duplicate-merge/execute',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireCounterpartyAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await executeCustomerMergeCascade(
+          branchOf(req),
+          getPeriodId(req),
+          {
+            survivorCustomer: req.body?.survivorCustomer,
+            duplicateIds: Array.isArray(req.body?.duplicateIds) ? req.body.duplicateIds : [],
+            baseVersions: req.body?.baseVersions,
+          },
+          req.authUser!,
+          req.ip
+        );
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در یکپارچه‌سازی مشتریان تکراری' });
       }
     }
   );

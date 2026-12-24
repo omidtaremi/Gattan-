@@ -12,6 +12,14 @@ import {
   isServerUnreachableError,
 } from '../utils/offlineErpQueue';
 import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations';
+import type {
+  BarterTransaction,
+  CounterpartySettlement,
+  Customer,
+  CustomerProductionOrder,
+  TreasuryPayment,
+  TreasuryReceipt,
+} from '../types';
 import {
   calculatePurchaseInvoiceLines,
   type AccInventoryFifoLayer,
@@ -919,6 +927,86 @@ export async function purgeServerPeriodDataApi(periodId: string, branchId?: stri
   return suiteFetch<{ ok: boolean; removedServerRows: number; affectedTables: string[] }>(
     `/api/erp-suite/periods/${encodeURIComponent(periodId)}/purge`,
     { method: 'DELETE' },
+    branchId
+  );
+}
+
+// 8. Customer Duplicate Audit & Atomic Cascade Unification
+export interface CustomerMergeCascadePreviewClient {
+  branchId: string;
+  periodId: string;
+  survivorId: string;
+  duplicateIds: string[];
+  targetMobile: string | null;
+  sourceMobilesToMerge: string[];
+  counts: {
+    posInvoices: number;
+    wasteSaleInvoices: number;
+    onlineOrders: number;
+    crmExtensions: number;
+    sepidarStagingParties: number;
+    sepidarImportedDocs: number;
+    salesTransactions: number;
+    productionOrders: number;
+    treasuryReceipts: number;
+    treasuryPayments: number;
+    counterpartySettlements: number;
+    barterTransactions: number;
+    subledgersToDeactivate: number;
+    journalLinesToTransfer: number;
+    expenseVouchersToTransfer: number;
+    walletCountToMerge: number;
+    walletGrantsToTransfer: number;
+    walletReservationsToTransfer: number;
+    walletAvailableRialToTransfer: number;
+    walletReservedRialToTransfer: number;
+  };
+}
+
+export interface CustomerMergeCascadeResultClient {
+  ok: boolean;
+  branchId: string;
+  periodId: string;
+  survivorCustomer: Customer;
+  removedCustomerIds: string[];
+  versions: Record<string, number>;
+  updatedCollections: {
+    customers: Customer[];
+    customerProductionOrders?: CustomerProductionOrder[];
+    treasuryReceipts?: TreasuryReceipt[];
+    treasuryPayments?: TreasuryPayment[];
+    counterpartySettlements?: CounterpartySettlement[];
+    barterTransactions?: BarterTransaction[];
+  };
+  counts: CustomerMergeCascadePreviewClient['counts'] & {
+    subledgerCodeAssigned: string | null;
+  };
+}
+
+export async function previewCustomerDuplicateMergeApi(
+  periodId: string,
+  payload: { survivorCustomer: Customer; duplicateIds: string[] },
+  branchId?: string
+) {
+  return suiteFetch<{ ok: boolean; preview: CustomerMergeCascadePreviewClient }>(
+    '/api/erp-suite/customers/duplicate-merge/preview',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+export async function executeCustomerDuplicateMergeApi(
+  periodId: string,
+  payload: {
+    survivorCustomer: Customer;
+    duplicateIds: string[];
+    baseVersions?: Record<string, number>;
+  },
+  branchId?: string
+) {
+  return suiteFetch<CustomerMergeCascadeResultClient>(
+    '/api/erp-suite/customers/duplicate-merge/execute',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
     branchId
   );
 }

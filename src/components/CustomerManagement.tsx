@@ -10,7 +10,7 @@ import {
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
   Download, Building2, UserCheck, ShieldAlert, Tag, Percent, Calendar, FileText,
   Clock, Hash, Mail, ArrowUpDown, ChevronDown, Check, Eye, Layers, Store, Briefcase, RefreshCw, Upload, ChefHat,
-  TrendingUp, MessageSquareText, ShoppingBag, Gift
+  TrendingUp, MessageSquareText, ShoppingBag, Gift, GitMerge
 } from 'lucide-react';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString 
@@ -37,18 +37,22 @@ import { fetchSubledgers } from '../services/accountingService';
 import type { AccSubledger } from '../shared/accounting';
 import { checkCustomerCategoryUsage, checkCustomerUsage } from '../utils/entityUsageGuard';
 import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
+import { detectDuplicateCustomers } from '../utils/customerDuplicateEngine';
+import { CustomerDuplicateAuditModal } from './CustomerDuplicateAuditModal';
 
 interface CustomerManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
   currentUserName?: string;
 }
 
-export default function CustomerManagement({ db, onUpdateDb, activePeriodId, currentUserName = '' }: CustomerManagementProps) {
+export default function CustomerManagement({ db, onUpdateDb, activePeriodId, activeBranchId, currentUserName = '' }: CustomerManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation Sub-tab — defaults directly to Customer Production Orders ('orders')
   const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'phone_directory' | 'cashback' | 'sms'>('orders');
+  const [showDuplicateAudit, setShowDuplicateAudit] = useState(false);
   const [showSubledgerMapper, setShowSubledgerMapper] = useState(false);
   const [accCustomerSubledgers, setAccCustomerSubledgers] = useState<AccSubledger[]>([]);
   const [subledgerSyncBusy, setSubledgerSyncBusy] = useState(false);
@@ -68,6 +72,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       o => o.periodId === activePeriodId && o.status !== 'delivered' && o.status !== 'cancelled'
     ).length;
   }, [db.customerProductionOrders, activePeriodId]);
+
+  const duplicateCustomerGroupsCount = useMemo(
+    () => detectDuplicateCustomers(db, activePeriodId).length,
+    [db, activePeriodId]
+  );
 
   // Search & Filtering
   const [searchQuery, setSearchQuery] = useState('');
@@ -260,6 +269,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             matchPersianString(c.code, searchQuery) ||
             matchPersianString(c.phone, searchQuery) ||
             matchPersianString(c.tel || '', searchQuery) ||
+            (Array.isArray(c.additionalPhones) &&
+              c.additionalPhones.some((ph) => matchPersianString(ph, searchQuery))) ||
             matchPersianString(c.contactPerson || '', searchQuery) ||
             matchPersianString(c.nationalId || '', searchQuery) ||
             matchPersianString(c.economicCode || '', searchQuery) ||
@@ -725,6 +736,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       registrationNo: formData.registrationNo?.trim() || '',
       phone: formData.phone.trim(),
       tel: formData.tel?.trim() || '',
+      additionalPhones: Array.isArray(formData.additionalPhones)
+        ? formData.additionalPhones.map((x) => x.trim()).filter(Boolean)
+        : isEdit && Array.isArray(editingCustomer.additionalPhones)
+          ? editingCustomer.additionalPhones
+          : undefined,
       fax: formData.fax?.trim() || '',
       email: formData.email?.trim() || '',
       province: formData.province?.trim() || '',
@@ -763,6 +779,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       blockReason: formData.status === 'blocked' ? (formData.blockReason?.trim() || '') : '',
       notes: formData.notes?.trim() || '',
       preferredProductIds: formData.preferredProductIds || [],
+      ...(isEdit && editingCustomer.sourceSystem ? {
+        sourceSystem: editingCustomer.sourceSystem,
+        sourceLabel: editingCustomer.sourceLabel,
+        sepidarSourceId: editingCustomer.sepidarSourceId,
+        sepidarSourceCode: editingCustomer.sepidarSourceCode,
+      } : {}),
       createdAt: isEdit ? editingCustomer.createdAt : nowIso,
       updatedAt: nowIso
     };
@@ -1146,7 +1168,20 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           recordCount={activeSubTab === 'orders' ? activeCustomerOrdersCount : activeSubTab === 'categories' ? categories.length : customers.length}
           recordLabel={activeSubTab === 'orders' ? 'سفارش فعال' : activeSubTab === 'categories' ? 'گروه' : 'مشتری'}
           actions={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ErpButton
+                variant={duplicateCustomerGroupsCount > 0 ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => setShowDuplicateAudit(true)}
+              >
+                <GitMerge className="h-3.5 w-3.5 ml-1" />
+                <span>پایش مشتریان تکراری</span>
+                {duplicateCustomerGroupsCount > 0 && (
+                  <span className="mr-1.5 px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-mono">
+                    {toPersianDigits(duplicateCustomerGroupsCount)}
+                  </span>
+                )}
+              </ErpButton>
               <ErpButton
                 variant="secondary"
                 size="sm"
@@ -1605,6 +1640,18 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                                 </span>
                               )}
                             </div>
+                            {Array.isArray(cust.additionalPhones) && cust.additionalPhones.length > 0 && (
+                              <div className="text-[10px] font-mono text-cyan-300 mt-0.5 flex flex-wrap items-center gap-1" dir="ltr">
+                                {cust.additionalPhones.map((ph) => (
+                                  <span
+                                    key={ph}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-950/50 border border-cyan-500/30"
+                                  >
+                                    {ph}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[220px]" title={cust.address}>
                               {cust.city ? `${cust.city}، ` : ''}{cust.address || '-'}
                             </div>
@@ -1966,6 +2013,29 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     onFocus={handleFocus}
                     placeholder="مثال: 02122019988"
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+
+                {/* Additional Phones */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                    شماره‌های تماس دوم / فرعی (جدا با ویرگول)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={Array.isArray(formData.additionalPhones) ? formData.additionalPhones.join(', ') : ''}
+                    onChange={(e) =>
+                      setFormData({
+                        ...formData,
+                        additionalPhones: e.target.value
+                          .split(/[،,\n]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    placeholder="09120000000, 09350000000"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-500"
                   />
                 </div>
 
@@ -2866,6 +2936,22 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                   <span className="font-mono text-slate-200" dir="ltr">{viewingCustomer.tel || '-'}</span>
                 </div>
 
+                {Array.isArray(viewingCustomer.additionalPhones) && viewingCustomer.additionalPhones.length > 0 && (
+                  <div className="col-span-2 sm:col-span-3">
+                    <span className="text-slate-500 block text-[10px]">شماره‌های تماس اضافی:</span>
+                    <div className="flex flex-wrap gap-1.5 mt-0.5" dir="ltr">
+                      {viewingCustomer.additionalPhones.map((ph) => (
+                        <span
+                          key={ph}
+                          className="px-2 py-0.5 rounded bg-cyan-950/60 border border-cyan-500/30 font-mono text-cyan-300 text-[11px]"
+                        >
+                          {ph}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <span className="text-slate-500 block text-[10px]">کد ملی / شناسه ملی:</span>
                   <span className="font-mono text-slate-200">{viewingCustomer.nationalId || '-'}</span>
@@ -3030,6 +3116,17 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           onUpdateDb={onUpdateDb}
         />
       )}
+      <CustomerDuplicateAuditModal
+        open={showDuplicateAudit}
+        onClose={() => setShowDuplicateAudit(false)}
+        db={db}
+        activePeriodId={activePeriodId}
+        branchId={activeBranchId}
+        onApplyMergedDb={(updatedDb, message) => {
+          onUpdateDb(updatedDb);
+          toast(message, 'success');
+        }}
+      />
     </div>
   );
 }
