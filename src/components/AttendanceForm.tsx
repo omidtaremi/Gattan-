@@ -697,7 +697,16 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         seenCodes.add(uniqueKey);
         return true;
       })
-      .sort((a, b) => (a.fullName || `${a.firstName || ''} ${a.lastName || ''}`).localeCompare(b.fullName || `${b.firstName || ''} ${b.lastName || ''}`, 'fa'));
+      .sort((a, b) => {
+        const codeA = normalizeAttCode(getEmpCode(a));
+        const codeB = normalizeAttCode(getEmpCode(b));
+        if (!codeA && !codeB) {
+          return (a.fullName || `${a.firstName || ''} ${a.lastName || ''}`).localeCompare(b.fullName || `${b.firstName || ''} ${b.lastName || ''}`, 'fa');
+        }
+        if (!codeA) return 1;
+        if (!codeB) return -1;
+        return codeA.localeCompare(codeB, 'en', { numeric: true });
+      });
   }, [allGenuinePeriodPersonnel, selectedYear, selectedMonth, hasAnyRecordOrPayrollForEmployee]);
 
   // Personnel list for the attendance-code matcher combobox sorted ascending by attendanceCode (کد تردد)

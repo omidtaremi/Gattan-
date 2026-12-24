@@ -44,7 +44,7 @@ import {
   invalidateDocNumberingCache,
   primeDocNumberingCache,
 } from '../../services/documentNumberingClient';
-import { toPersianDigits } from '../../utils/persianUtils';
+import { toEnglishDigits, toPersianDigits } from '../../utils/persianUtils';
 import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 import { CoaNumberingSettingsSection } from './CoaNumberingSettingsSection';
@@ -960,21 +960,92 @@ function buildClientResequencePlan(
   }
 
   if (docType === 'personnel_code') {
+    const normalizeYmd = (raw?: string): string => {
+      const cleaned = toEnglishDigits(String(raw || '')).trim().replace(/[-.]/g, '/');
+      if (!cleaned) return '';
+      const m = cleaned.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+      if (!m) return cleaned;
+      return `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')}`;
+    };
+
+    const earliestContractStartByEmpCode = new Map<string, string>();
+    for (const c of db.personnelContracts || []) {
+      if (c.periodId !== activePeriodId) continue;
+      const empCode = toEnglishDigits(String(c.employeeCode || '')).trim();
+      const startYmd = normalizeYmd(c.contractStartDate);
+      if (!empCode || !startYmd) continue;
+      const prev = earliestContractStartByEmpCode.get(empCode);
+      if (!prev || startYmd < prev) {
+        earliestContractStartByEmpCode.set(empCode, startYmd);
+      }
+    }
+
+    const resolveEntryDate = (p: (typeof db.personnel)[number]): string => {
+      const direct = normalizeYmd(p.entryDate || p.personnel?.entryDate);
+      if (direct) return direct;
+      const empContractStart = normalizeYmd(p.contractStartDate || p.personnel?.contractStartDate);
+      if (empContractStart) return empContractStart;
+      const empCode = toEnglishDigits(String(p.employeeCode || '')).trim();
+      return (empCode && earliestContractStartByEmpCode.get(empCode)) || '';
+    };
+
+    const compareAttendanceCode = (rawA?: string, rawB?: string): number => {
+      const attA = toEnglishDigits(String(rawA || '')).trim();
+      const attB = toEnglishDigits(String(rawB || '')).trim();
+      if (!attA && !attB) return 0;
+      if (!attA) return 1;
+      if (!attB) return -1;
+      const tokA = attA.split(/[,،\s/|-]+/).find(Boolean) || attA;
+      const tokB = attB.split(/[,،\s/|-]+/).find(Boolean) || attB;
+      const isNumA = /^\d+$/.test(tokA);
+      const isNumB = /^\d+$/.test(tokB);
+      if (isNumA && isNumB) {
+        const diff = Number(tokA) - Number(tokB);
+        if (diff !== 0) return diff;
+      }
+      const primaryCmp = tokA.localeCompare(tokB, 'en', { numeric: true });
+      if (primaryCmp !== 0) return primaryCmp;
+      return attA.localeCompare(attB, 'en', { numeric: true });
+    };
+
     const list = (db.personnel || [])
       .filter((x) => x.periodId === activePeriodId)
-      .sort((a, b) => String(a.employeeCode || a.id).localeCompare(String(b.employeeCode || b.id)));
+      .sort((a, b) => {
+        const attCmp = compareAttendanceCode(
+          a.attendanceCode || a.personnel?.attendanceCode,
+          b.attendanceCode || b.personnel?.attendanceCode
+        );
+        if (attCmp !== 0) return attCmp;
+
+        const dateA = resolveEntryDate(a);
+        const dateB = resolveEntryDate(b);
+        if (dateA && !dateB) return -1;
+        if (!dateA && dateB) return 1;
+        if (dateA && dateB) {
+          const dateCmp = dateA.localeCompare(dateB, 'en');
+          if (dateCmp !== 0) return dateCmp;
+        }
+
+        const codeA = toEnglishDigits(String(a.employeeCode || '')).trim();
+        const codeB = toEnglishDigits(String(b.employeeCode || '')).trim();
+        const codeCmp = codeA.localeCompare(codeB, 'en', { numeric: true });
+        if (codeCmp !== 0) return codeCmp;
+
+        return String(a.id || '').localeCompare(String(b.id || ''), 'en', { numeric: true });
+      });
     totalCount = list.length;
     const idToNew = new Map<string, string>();
     list.forEach((p, i) => {
       const nextNo = makeNo(i);
       const oldNo = String(p.employeeCode || '');
+      const entryDate = resolveEntryDate(p);
       idToNew.set(p.id, nextNo);
       if (oldNo !== nextNo) {
         affectedCount++;
         changes.push({ id: p.id, oldNo, newNo: nextNo });
         if (oldNo) oldToNew.set(oldNo, nextNo);
       }
-      if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
+      if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo, date: entryDate || undefined });
     });
     const remapCodeMap = <T,>(rec: Record<string, T> | undefined): { next: Record<string, T> | undefined; hits: number } => {
       if (!rec) return { next: rec, hits: 0 };
@@ -2052,6 +2123,11 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                 <p className="font-bold">
                   تعداد {toPersianDigits(reseqPreview.affectedCount)} رکورد در این بخش مجدداً شماره‌گذاری می‌شوند و شمارنده نهایی روی {toPersianDigits(reseqPreview.newLastValue)} تنظیم می‌گردد.
                 </p>
+                {reseqPreview.docType === 'personnel_code' && (
+                  <p className="text-[11px]">
+                    معیار مرتب‌سازی: ابتدا بر اساس <strong>کد تردد</strong> (صعودی عددی) و سپس <strong>تاریخ ورود به کار</strong> (موارد بدون کد یا تاریخ در انتها قرار می‌گیرند).
+                  </p>
+                )}
                 {reseqPreview.cascadedRefsCount > 0 ? (
                   <p>
                     همچنین <strong>{toPersianDigits(reseqPreview.cascadedRefsCount)} ارجاع</strong> در بخش‌های زیر به صورت خودکار و هم‌زمان اصلاح خواهند شد:{' '}

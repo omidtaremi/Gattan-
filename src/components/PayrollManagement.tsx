@@ -2113,10 +2113,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const monthlyRegisteredPayrollItems = useMemo(() => {
     const payrollPeriodId = `pp-${activePeriodId}-${calcYear}-${String(calcMonth).padStart(2, '0')}`;
-    return (db.payrollItems || []).filter(
-      pi => pi.periodId === activePeriodId && 
-      (pi.payrollPeriodId === payrollPeriodId || (Number(pi.year) === Number(calcYear) && Number(pi.month) === Number(calcMonth)))
-    );
+    return (db.payrollItems || [])
+      .filter(
+        pi => pi.periodId === activePeriodId && 
+        (pi.payrollPeriodId === payrollPeriodId || (Number(pi.year) === Number(calcYear) && Number(pi.month) === Number(calcMonth)))
+      )
+      .sort((a, b) => {
+        const codeA = toEnglishDigits(String(a.employeeCode || '')).trim();
+        const codeB = toEnglishDigits(String(b.employeeCode || '')).trim();
+        if (!codeA && !codeB) return 0;
+        if (!codeA) return 1;
+        if (!codeB) return -1;
+        return codeA.localeCompare(codeB, 'en', { numeric: true });
+      });
   }, [db.payrollItems, activePeriodId, calcYear, calcMonth]);
 
   useEffect(() => {
@@ -3492,16 +3501,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     return null;
   }, [db.periods, activePeriodId]);
 
-  // Lists scoped to periodId
+  // Lists scoped to periodId (sorted ascending by employeeCode for attendance & payroll tables)
   const personnel = useMemo(() => {
     const list = (db.personnel || []).filter(p => p.periodId === activePeriodId);
     const seen = new Set<string>();
-    return list.filter(p => {
-      if (!p.employeeCode) return true;
-      const dup = seen.has(p.employeeCode.trim());
-      seen.add(p.employeeCode.trim());
-      return !dup;
-    });
+    return list
+      .filter(p => {
+        if (!p.employeeCode) return true;
+        const dup = seen.has(p.employeeCode.trim());
+        seen.add(p.employeeCode.trim());
+        return !dup;
+      })
+      .sort((a, b) => {
+        const codeA = toEnglishDigits(String(a.employeeCode || '')).trim();
+        const codeB = toEnglishDigits(String(b.employeeCode || '')).trim();
+        if (!codeA && !codeB) return 0;
+        if (!codeA) return 1;
+        if (!codeB) return -1;
+        return codeA.localeCompare(codeB, 'en', { numeric: true });
+      });
   }, [db.personnel, activePeriodId]);
 
   const personnelByCodeMap = useMemo(() => {
@@ -5449,10 +5467,18 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   ]);
 
   const activeAttendancePerfRows = useMemo(() => {
-    if (isMonthLocked && activeRegisteredPayrollPeriod?.attendancePerformanceSnapshot?.length) {
-      return activeRegisteredPayrollPeriod.attendancePerformanceSnapshot;
-    }
-    return attendancePayrollCalculations.rows;
+    const sourceRows =
+      isMonthLocked && activeRegisteredPayrollPeriod?.attendancePerformanceSnapshot?.length
+        ? activeRegisteredPayrollPeriod.attendancePerformanceSnapshot
+        : attendancePayrollCalculations.rows;
+    return [...sourceRows].sort((a: any, b: any) => {
+      const codeA = toEnglishDigits(String(a?.employee?.employeeCode ?? a?.employeeCode ?? '')).trim();
+      const codeB = toEnglishDigits(String(b?.employee?.employeeCode ?? b?.employeeCode ?? '')).trim();
+      if (!codeA && !codeB) return 0;
+      if (!codeA) return 1;
+      if (!codeB) return -1;
+      return codeA.localeCompare(codeB, 'en', { numeric: true });
+    });
   }, [isMonthLocked, activeRegisteredPayrollPeriod, attendancePayrollCalculations.rows]);
 
   // Check whether an employee has a contract whose date range overlaps the selected payroll month (calcYear/calcMonth)
@@ -18147,7 +18173,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         <thead className="bg-slate-100 text-slate-800 font-extrabold whitespace-nowrap text-[10px]">
                           <tr className="divide-x divide-slate-200">
                             <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">ردیف</th>
-                            <th rowSpan={2} className="px-2 py-3 font-extrabold text-right border-l border-b border-slate-200 bg-slate-100 text-slate-800 min-w-[120px]">نام و فامیل پرسنل</th>
+                            <th rowSpan={2} className="sticky right-0 z-30 px-2.5 py-3 font-extrabold text-right border-l border-b border-slate-300 bg-slate-100 text-slate-800 min-w-[150px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.16)]">نام و فامیل پرسنل</th>
                             <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">کد پرسنل</th>
                             <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-emerald-50 text-emerald-900">مدت عادی</th>
                             <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-rose-100 text-rose-900">کسر مدیریتی ساعت عادی</th>
@@ -18228,7 +18254,15 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   }`}
                                 >
                                   <td className="px-2 py-3 text-center text-slate-400 font-mono font-bold border-l">{toPersianDigits(idx + 1)}</td>
-                                  <td className="px-2 py-3 font-bold text-slate-900 text-right font-sans border-l">
+                                  <td
+                                    className={`sticky right-0 z-10 px-2.5 py-3 font-bold text-slate-900 text-right font-sans border-l border-slate-300 min-w-[150px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.12)] ${
+                                      selectedEvalEmpCode === row.employee.employeeCode
+                                        ? 'bg-slate-100'
+                                        : isWarning
+                                          ? 'bg-amber-50'
+                                          : 'bg-white'
+                                    }`}
+                                  >
                                     {row.employee.firstName} {row.employee.lastName}
                                   </td>
                                   <td className="px-2 py-2.5 text-center text-slate-500 font-mono border-l">
@@ -18525,8 +18559,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">ردیف</th>
                           <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">کد پرسنل</th>
                           <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">کد بیمه</th>
-                          <th rowSpan={2} className="px-2 py-3 font-extrabold text-right border-l border-b border-slate-200 bg-slate-100 text-slate-800">نام</th>
-                          <th rowSpan={2} className="px-2 py-3 font-extrabold text-right border-l border-b border-slate-200 bg-slate-100 text-slate-800">نام خانوادگی</th>
+                          <th rowSpan={2} className="sticky right-0 z-30 px-2 py-3 font-extrabold text-right border-l border-b border-slate-200 bg-slate-100 text-slate-800 w-[96px] min-w-[96px] max-w-[96px]">نام</th>
+                          <th rowSpan={2} className="sticky right-[96px] z-30 px-2.5 py-3 font-extrabold text-right border-l border-b border-slate-300 bg-slate-100 text-slate-800 min-w-[135px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.16)]">نام خانوادگی</th>
                           
                           {/* Group 1: Attendance Hours */}
                           <th colSpan={4} className="px-2 py-1.5 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">ساعات کارکرد تردد</th>
@@ -18657,8 +18691,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                     )}
                                   </td>
                                   <td className="px-2 py-3 text-center text-slate-600 font-mono border-l">{toPersianDigits(emp.insuranceCode || '-')}</td>
-                                  <td className="px-2 py-3 font-bold text-slate-900 text-right border-l">{emp.firstName}</td>
-                                  <td className="px-2 py-3 font-bold text-slate-900 text-right border-l">
+                                  <td
+                                    className={`sticky right-0 z-10 px-2 py-3 font-bold text-slate-900 text-right border-l border-slate-200 w-[96px] min-w-[96px] max-w-[96px] truncate ${
+                                      selectedPayrollRowEmpCode === item.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                    }`}
+                                    title={emp.firstName}
+                                  >
+                                    {emp.firstName}
+                                  </td>
+                                  <td
+                                    className={`sticky right-[96px] z-10 px-2.5 py-3 font-bold text-slate-900 text-right border-l border-slate-300 min-w-[135px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.12)] ${
+                                      selectedPayrollRowEmpCode === item.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                    }`}
+                                  >
                                     {emp.lastName}
                                     {depInfo.isDeparted && (
                                       <span
@@ -18839,8 +18884,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 )}
                               </td>
                               <td className="px-2 py-3 text-center text-slate-600 font-mono border-l">{toPersianDigits(row.employee.insuranceCode || '')}</td>
-                              <td className="px-2 py-3 font-bold text-slate-900 text-right border-l">{row.employee.firstName}</td>
-                              <td className="px-2 py-3 font-bold text-slate-900 text-right border-l">
+                              <td
+                                className={`sticky right-0 z-10 px-2 py-3 font-bold text-slate-900 text-right border-l border-slate-200 w-[96px] min-w-[96px] max-w-[96px] truncate ${
+                                  selectedPayrollRowEmpCode === row.employee.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                }`}
+                                title={row.employee.firstName}
+                              >
+                                {row.employee.firstName}
+                              </td>
+                              <td
+                                className={`sticky right-[96px] z-10 px-2.5 py-3 font-bold text-slate-900 text-right border-l border-slate-300 min-w-[135px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.12)] ${
+                                  selectedPayrollRowEmpCode === row.employee.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                }`}
+                              >
                                 {row.employee.lastName}
                                 {(() => {
                                   const depInfo = getPayrollDepartureBadgeInfo(row.employee, row.isDepartedNoLeavePad);
