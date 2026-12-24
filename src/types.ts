@@ -1613,6 +1613,8 @@ export interface Cashier {
   id: string;
   periodId?: string;
   code: string; // کد صندوق‌دار e.g. CSHR-101
+  personnelId?: string; // شناسه پرسنل مرتبط در ماژول پرسنل
+  employeeCode?: string; // کد پرسنلی مرتبط
   fullName: string; // نام و نام خانوادگی
   nationalId?: string; // کد ملی
   phone: string; // شماره تماس

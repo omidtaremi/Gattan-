@@ -41,6 +41,7 @@ const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: stri
   { version: '013', filename: '013_cashback_wallet.sql' },
   { version: '014', filename: '014_unified_sales_invoices.sql' },
   { version: '015', filename: '015_data_integrity_hardening.sql' },
+  { version: '016', filename: '016_purchase_vat_ledger_columns.sql' },
 ];
 
 const completedBranchRuns = new Set<string>();
@@ -125,7 +126,22 @@ export async function runTrackedBranchMigrations(pool: Pool, branchId: string): 
             ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
             ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS branch_id TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS period_id TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS purchase_doc_id TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS purchase_doc_no TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS supplier_name TEXT NOT NULL DEFAULT '';
             ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS doc_date TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS taxable_base_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS exempt_base_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS vat_rate_percent NUMERIC(6, 2) NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS vat_amount_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS is_creditable BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS creditable_vat_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS non_creditable_vat_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS journal_voucher_id TEXT NULL;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS journal_voucher_no TEXT NULL;
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS notes TEXT NULL;
             ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
             ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 

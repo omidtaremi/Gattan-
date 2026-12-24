@@ -37,7 +37,7 @@ import {
   Building2,
   Receipt,
 } from 'lucide-react';
-import { allocateNextDocNumber } from '../services/documentNumberingClient';
+import { allocateNextDocNumber, rewindDocSequenceOnDelete } from '../services/documentNumberingClient';
 import type {
   AppDatabase,
   DailyDepartmentOrder,
@@ -800,6 +800,54 @@ export default function DailyDepartmentOrdersTab({
     toast.info(`سفارش ${toPersianDigits(cancelTarget.orderNumber)} لغو شد.`);
     setCancelTarget(null);
     setCancelReason('');
+  };
+
+  // ==================== DELETE ORDER MODAL STATE ====================
+  const [deleteTarget, setDeleteTarget] = useState<DailyDepartmentOrder | null>(null);
+
+  const deleteTargetLinkedSurplusCount = useMemo(() => {
+    if (!deleteTarget) return 0;
+    return (db.endOfDaySurplusRecords || []).filter(
+      (r) => r && r.linkedDailyOrderId === deleteTarget.id
+    ).length;
+  }, [deleteTarget, db.endOfDaySurplusRecords]);
+
+  const handleConfirmDeleteOrder = () => {
+    if (!deleteTarget) return;
+    const remainingOrders = (db.dailyDepartmentOrders || []).filter(
+      (o) => o.id !== deleteTarget.id
+    );
+    const updatedSurplusRecords = deleteTargetLinkedSurplusCount > 0
+      ? (db.endOfDaySurplusRecords || []).map((r) =>
+          r && r.linkedDailyOrderId === deleteTarget.id
+            ? { ...r, linkedDailyOrderId: undefined }
+            : r
+        )
+      : db.endOfDaySurplusRecords;
+
+    onUpdateDb({
+      ...db,
+      dailyDepartmentOrders: remainingOrders,
+      ...(deleteTargetLinkedSurplusCount > 0
+        ? { endOfDaySurplusRecords: updatedSurplusRecords }
+        : {}),
+    });
+
+    const remainingPeriodNos = remainingOrders
+      .filter((o) => o.periodId === activePeriodId)
+      .map((o) => o.orderNumber);
+    void rewindDocSequenceOnDelete(
+      'daily_production_order',
+      activePeriodId,
+      deleteTarget.orderNumber,
+      remainingPeriodNos
+    );
+
+    if (expandedOrderId === deleteTarget.id) {
+      setExpandedOrderId(null);
+    }
+    toast.success(`سفارش تولید ${toPersianDigits(deleteTarget.orderNumber)} با موفقیت حذف شد.`);
+    setDeleteTarget(null);
   };
 
   // ==================== DEPARTMENT TRACKING EDITOR STATE ====================
@@ -1958,7 +2006,7 @@ export default function DailyDepartmentOrdersTab({
                             ویرایش
                           </ErpButton>
                           <ErpButton
-                            variant="danger"
+                            variant="secondary"
                             size="sm"
                             onClick={() => {
                               setCancelTarget(order);
@@ -1971,6 +2019,15 @@ export default function DailyDepartmentOrdersTab({
                           </ErpButton>
                         </>
                       )}
+                      <ErpButton
+                        variant="danger"
+                        size="sm"
+                        onClick={() => setDeleteTarget(order)}
+                        icon={<Trash2 className="w-3.5 h-3.5" />}
+                        title="حذف سفارش تولید"
+                      >
+                        حذف
+                      </ErpButton>
                     </div>
                   </div>
 
@@ -2663,6 +2720,44 @@ export default function DailyDepartmentOrdersTab({
               className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white outline-none focus:border-rose-500"
             />
           </div>
+        </div>
+      </UnifiedModal>
+
+      {/* ==================== DELETE ORDER CONFIRMATION MODAL ==================== */}
+      <UnifiedModal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="حذف کامل سفارش تولید روزانه"
+        subtitle={
+          deleteTarget
+            ? `شماره سفارش: ${toPersianDigits(deleteTarget.orderNumber)} — تاریخ ${toPersianDigits(deleteTarget.date)}`
+            : undefined
+        }
+        icon={<Trash2 className="w-5 h-5 text-rose-500" />}
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <ErpButton variant="secondary" size="sm" onClick={() => setDeleteTarget(null)}>
+              انصراف
+            </ErpButton>
+            <ErpButton variant="danger" size="sm" onClick={handleConfirmDeleteOrder}>
+              تایید و حذف سفارش
+            </ErpButton>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-slate-600 dark:text-slate-300 leading-6">
+            آیا از حذف کامل این سفارش تولید ({deleteTarget ? toPersianDigits(getRealOrderItems(deleteTarget.items).length) : '۰'} ردیف کالا) اطمینان دارید؟ این عملیات غیرقابل بازگشت است.
+          </p>
+          {deleteTargetLinkedSurplusCount > 0 && (
+            <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200 leading-5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <span>
+                {toPersianDigits(deleteTargetLinkedSurplusCount)} رکورد مازاد/ضایعات پایان روز به این سفارش متصل است. با حذف سفارش، خود رکوردهای مازاد/ضایعات حفظ می‌شوند اما پیوندشان با این سفارش قطع خواهد شد.
+              </span>
+            </div>
+          )}
         </div>
       </UnifiedModal>
     </div>
