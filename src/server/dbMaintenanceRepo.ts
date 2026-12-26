@@ -42,6 +42,7 @@ export interface DbLighteningCategory {
   tableBytes: number;
   deadTuples: number;
   isLog: boolean;
+  optInOnly?: boolean;
 }
 
 export interface DbTableDiskStat {
@@ -121,8 +122,10 @@ interface CleanupRuleSpec {
   description: string;
   tableName: string;
   isLog: boolean;
+  optInOnly?: boolean;
   countSql: (days: number) => { sql: string; params: unknown[] };
-  deleteSql: (days: number) => { sql: string; params: unknown[] };
+  deleteSql?: (days: number) => { sql: string; params: unknown[] };
+  executeSql?: (days: number) => { sql: string; params: unknown[] };
 }
 
 const CLEANUP_RULES: CleanupRuleSpec[] = [
@@ -349,6 +352,33 @@ const CLEANUP_RULES: CleanupRuleSpec[] = [
       params: [days],
     }),
   },
+  {
+    id: 'archive_sepidar_transferred_payloads',
+    label: 'آرشیو و سبک‌سازی Payload اسناد منتقل‌شده سپیدار (اختیاری)',
+    description:
+      'فقط با انتخاب دستی: payload_json اسناد منتقل‌شده قدیمی‌تر از بازه انتخابی خالی می‌شود؛ متادیتا، شماره سند، تاریخ، مبلغ، هش و شناسه ERP حفظ می‌شوند.',
+    tableName: 'sepidar_staging_records',
+    isLog: false,
+    optInOnly: true,
+    countSql: (days) => ({
+      sql: `SELECT COUNT(*)::bigint AS cnt
+            FROM sepidar_staging_records
+            WHERE entity_group = 'document'
+              AND match_status = 'transferred'
+              AND payload_json <> '{}'::jsonb
+              AND COALESCE(transferred_at, updated_at) < NOW() - make_interval(days => $1)`,
+      params: [days],
+    }),
+    executeSql: (days) => ({
+      sql: `UPDATE sepidar_staging_records
+            SET payload_json = '{}'::jsonb
+            WHERE entity_group = 'document'
+              AND match_status = 'transferred'
+              AND payload_json <> '{}'::jsonb
+              AND COALESCE(transferred_at, updated_at) < NOW() - make_interval(days => $1)`,
+      params: [days],
+    }),
+  },
 ];
 
 function clampRetentionDays(val: unknown, fallback = DEFAULT_LOG_RETENTION_DAYS): number {
@@ -463,8 +493,10 @@ export async function previewDatabaseLightening(options?: {
     const ratio = Math.min(1, eligibleRows / totalTuples);
     const estimatedBytes = eligibleRows > 0 ? Math.round(tStat.totalBytes * ratio) : 0;
 
-    totalEligibleRows += eligibleRows;
-    totalEstimatedReclaimBytes += estimatedBytes;
+    if (!rule.optInOnly) {
+      totalEligibleRows += eligibleRows;
+      totalEstimatedReclaimBytes += estimatedBytes;
+    }
 
     categories.push({
       id: rule.id,
@@ -476,6 +508,7 @@ export async function previewDatabaseLightening(options?: {
       tableBytes: tStat.totalBytes,
       deadTuples: tStat.deadTuples,
       isLog: rule.isLog,
+      ...(rule.optInOnly ? { optInOnly: true } : {}),
     });
   }
 
@@ -523,7 +556,7 @@ export async function previewDatabaseLightening(options?: {
   };
 }
 
-async function deleteRuleSafely(
+async function executeRuleSafely(
   client: PoolClient,
   rule: CleanupRuleSpec,
   days: number
@@ -531,8 +564,8 @@ async function deleteRuleSafely(
   const sp = `sp_clean_${rule.id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
   await client.query(`SAVEPOINT ${sp}`);
   try {
-    const q = rule.deleteSql(days);
-    const r = await client.query(q.sql, q.params);
+    const stmt = rule.executeSql ? rule.executeSql(days) : rule.deleteSql!(days);
+    const r = await client.query(stmt.sql, stmt.params);
     await client.query(`RELEASE SAVEPOINT ${sp}`);
     return Number(r.rowCount || 0);
   } catch (err: any) {
@@ -582,8 +615,13 @@ export async function executeDatabaseLightening(options?: {
     await client.query('SET LOCAL statement_timeout = 0');
 
     for (const rule of CLEANUP_RULES) {
-      if (filterSet && !filterSet.has(rule.id)) continue;
-      const deletedRows = await deleteRuleSafely(client, rule, logRetentionDays);
+      // Strictly require explicit opt-in selection for archive rules so automated jobs never touch raw Sepidar payloads
+      if (rule.optInOnly) {
+        if (!filterSet || !filterSet.has(rule.id)) continue;
+      } else if (filterSet && !filterSet.has(rule.id)) {
+        continue;
+      }
+      const deletedRows = await executeRuleSafely(client, rule, logRetentionDays);
       details.push({ id: rule.id, label: rule.label, deletedRows });
       totalDeletedRows += deletedRows;
       if (deletedRows > 0) {

@@ -195,6 +195,13 @@ function createPgPool(overrideDbName?: string): Pool {
     throw new Error('نام پایگاه داده شعبه نامعتبر است.');
   }
 
+  const sslConfig = sslEnabled
+    ? {
+        rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false',
+        ca: process.env.PG_SSL_CA || undefined,
+      }
+    : undefined;
+
   if (process.env.DATABASE_URL && process.env.DATABASE_URL.trim() !== '') {
     let connStr = process.env.DATABASE_URL.trim();
     if (overrideDbName) {
@@ -209,7 +216,7 @@ function createPgPool(overrideDbName?: string): Pool {
       connectionTimeoutMillis: 8_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
-      ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
+      ssl: sslConfig,
     });
   }
 
@@ -224,7 +231,7 @@ function createPgPool(overrideDbName?: string): Pool {
     connectionTimeoutMillis: 8_000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
-    ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
+    ssl: sslConfig,
   });
 }
 
@@ -2144,6 +2151,21 @@ export async function loadCollectionManifestFromPg(branchId?: string): Promise<{
   };
 }
 
+const PERIOD_SCOPED_COLLECTION_KEYS = new Set([
+  'salesTransactions',
+  'treasuryReceipts',
+  'treasuryPayments',
+  'productSales',
+  'attendanceRecords',
+  'shiftAssignments',
+  'payrollItems',
+  'stockCounts',
+  'endOfDaySurplusRecords',
+  'customerProductionOrders',
+  'counterpartySettlements',
+  'barterTransactions',
+]);
+
 export async function loadCollectionPageFromPg(
   actor: AuthUserLike,
   collectionKey: string,
@@ -2153,6 +2175,7 @@ export async function loadCollectionPageFromPg(
     afterSortOrder?: number;
     afterRecordId?: string;
     afterChunkIndex?: number;
+    periodId?: string;
   }
 ): Promise<{
   branchId: string;
@@ -2249,67 +2272,143 @@ export async function loadCollectionPageFromPg(
       Number.isFinite(options.afterSortOrder) &&
       typeof options?.afterRecordId === 'string' &&
       options.afterRecordId.length > 0;
+    const cleanPeriodId = typeof options?.periodId === 'string' ? options.periodId.trim() : '';
+    const usePeriodFilter =
+      cleanPeriodId.length > 0 &&
+      cleanPeriodId.length <= 120 &&
+      PERIOD_SCOPED_COLLECTION_KEYS.has(cleanKey);
 
-    const { rows: recRows } = hasCursor
-      ? await targetPool.query<{
-          record_id: string;
-          sort_order: number;
-          data: unknown;
-          candidate_count: string;
-        }>(
-          `WITH candidates AS (
-             SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
-             FROM app_collection_records
-             WHERE collection_key = $1
-               AND (sort_order, record_id) > ($2::int, $3::text)
-             ORDER BY sort_order ASC, record_id ASC
-             LIMIT $4::int
-           ),
-           budgeted AS (
-             SELECT
-               record_id,
-               sort_order,
-               data,
-               SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
-               ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
-               COUNT(*) OVER () AS candidate_count
-             FROM candidates
-           )
-           SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
-           FROM budgeted
-           WHERE rn = 1 OR (rn <= $5::int AND cum_bytes <= $6::bigint)
-           ORDER BY sort_order ASC, record_id ASC`,
-          [cleanKey, Math.floor(options!.afterSortOrder!), options!.afterRecordId!, limit + 1, limit, maxPageBytes]
-        )
-      : await targetPool.query<{
-          record_id: string;
-          sort_order: number;
-          data: unknown;
-          candidate_count: string;
-        }>(
-          `WITH candidates AS (
-             SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
-             FROM app_collection_records
-             WHERE collection_key = $1
-             ORDER BY sort_order ASC, record_id ASC
-             LIMIT $2::int
-           ),
-           budgeted AS (
-             SELECT
-               record_id,
-               sort_order,
-               data,
-               SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
-               ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
-               COUNT(*) OVER () AS candidate_count
-             FROM candidates
-           )
-           SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
-           FROM budgeted
-           WHERE rn = 1 OR (rn <= $3::int AND cum_bytes <= $4::bigint)
-           ORDER BY sort_order ASC, record_id ASC`,
-          [cleanKey, limit + 1, limit, maxPageBytes]
-        );
+    const { rows: recRows } = usePeriodFilter
+      ? hasCursor
+        ? await targetPool.query<{
+            record_id: string;
+            sort_order: number;
+            data: unknown;
+            candidate_count: string;
+          }>(
+            `WITH candidates AS (
+               SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+               FROM app_collection_records
+               WHERE collection_key = $1
+                 AND COALESCE(data->>'periodId', '') = $2
+                 AND (sort_order, record_id) > ($3::int, $4::text)
+               ORDER BY sort_order ASC, record_id ASC
+               LIMIT $5::int
+             ),
+             budgeted AS (
+               SELECT
+                 record_id,
+                 sort_order,
+                 data,
+                 SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+                 ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+                 COUNT(*) OVER () AS candidate_count
+               FROM candidates
+             )
+             SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+             FROM budgeted
+             WHERE rn = 1 OR (rn <= $6::int AND cum_bytes <= $7::bigint)
+             ORDER BY sort_order ASC, record_id ASC`,
+            [
+              cleanKey,
+              cleanPeriodId,
+              Math.floor(options!.afterSortOrder!),
+              options!.afterRecordId!,
+              limit + 1,
+              limit,
+              maxPageBytes,
+            ]
+          )
+        : await targetPool.query<{
+            record_id: string;
+            sort_order: number;
+            data: unknown;
+            candidate_count: string;
+          }>(
+            `WITH candidates AS (
+               SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+               FROM app_collection_records
+               WHERE collection_key = $1
+                 AND COALESCE(data->>'periodId', '') = $2
+               ORDER BY sort_order ASC, record_id ASC
+               LIMIT $3::int
+             ),
+             budgeted AS (
+               SELECT
+                 record_id,
+                 sort_order,
+                 data,
+                 SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+                 ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+                 COUNT(*) OVER () AS candidate_count
+               FROM candidates
+             )
+             SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+             FROM budgeted
+             WHERE rn = 1 OR (rn <= $4::int AND cum_bytes <= $5::bigint)
+             ORDER BY sort_order ASC, record_id ASC`,
+            [cleanKey, cleanPeriodId, limit + 1, limit, maxPageBytes]
+          )
+      : hasCursor
+        ? await targetPool.query<{
+            record_id: string;
+            sort_order: number;
+            data: unknown;
+            candidate_count: string;
+          }>(
+            `WITH candidates AS (
+               SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+               FROM app_collection_records
+               WHERE collection_key = $1
+                 AND (sort_order, record_id) > ($2::int, $3::text)
+               ORDER BY sort_order ASC, record_id ASC
+               LIMIT $4::int
+             ),
+             budgeted AS (
+               SELECT
+                 record_id,
+                 sort_order,
+                 data,
+                 SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+                 ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+                 COUNT(*) OVER () AS candidate_count
+               FROM candidates
+             )
+             SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+             FROM budgeted
+             WHERE rn = 1 OR (rn <= $5::int AND cum_bytes <= $6::bigint)
+             ORDER BY sort_order ASC, record_id ASC`,
+            [cleanKey, Math.floor(options!.afterSortOrder!), options!.afterRecordId!, limit + 1, limit, maxPageBytes]
+          )
+        : await targetPool.query<{
+            record_id: string;
+            sort_order: number;
+            data: unknown;
+            candidate_count: string;
+          }>(
+            `WITH candidates AS (
+               SELECT record_id, sort_order, data, pg_column_size(data)::bigint AS row_bytes
+               FROM app_collection_records
+               WHERE collection_key = $1
+               ORDER BY sort_order ASC, record_id ASC
+               LIMIT $2::int
+             ),
+             budgeted AS (
+               SELECT
+                 record_id,
+                 sort_order,
+                 data,
+                 SUM(row_bytes) OVER (ORDER BY sort_order ASC, record_id ASC) AS cum_bytes,
+                 ROW_NUMBER() OVER (ORDER BY sort_order ASC, record_id ASC) AS rn,
+                 COUNT(*) OVER () AS candidate_count
+               FROM candidates
+             )
+             SELECT record_id, sort_order, data, candidate_count::text AS candidate_count
+             FROM budgeted
+             WHERE rn = 1 OR (rn <= $3::int AND cum_bytes <= $4::bigint)
+             ORDER BY sort_order ASC, record_id ASC`,
+            [cleanKey, limit + 1, limit, maxPageBytes]
+          );
 
     const candidateCount = Number(recRows[0]?.candidate_count || 0);
     const hasMore = recRows.length > 0 && (recRows.length < candidateCount || candidateCount > limit);
@@ -2957,7 +3056,8 @@ export async function syncCollectionsDeltaToPg(
   baseVersions: Record<string, number>,
   ipAddress?: string,
   recordPatches?: Record<string, RecordPatchInput>,
-  branchId?: string
+  branchId?: string,
+  options?: { txClient?: PoolClient }
 ): Promise<{
   ok: boolean;
   versions: Record<string, number>;
@@ -2967,7 +3067,8 @@ export async function syncCollectionsDeltaToPg(
   error?: string;
   forbiddenKeys?: string[];
 }> {
-  if (!pool) {
+  const externalTxClient = options?.txClient;
+  if (!pool && !externalTxClient) {
     return {
       ok: false,
       versions: {},
@@ -2997,7 +3098,9 @@ export async function syncCollectionsDeltaToPg(
   const candidateKeys = Array.from(candidateKeySet).sort();
 
   if (candidateKeys.length === 0) {
-    const versions = await getCollectionVersionsFromPg(branch.id);
+    const versions = externalTxClient
+      ? {}
+      : await getCollectionVersionsFromPg(branch.id);
     return { ok: true, versions, conflicts: [], mergedKeys: [], conflictedCollections: {} };
   }
 
@@ -3032,10 +3135,13 @@ export async function syncCollectionsDeltaToPg(
   };
 
   let lastTxErr: any = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const client = await targetPool.connect();
+  const maxAttempts = externalTxClient ? 1 : 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const client = externalTxClient || (await targetPool.connect());
     try {
-      await client.query('BEGIN');
+      if (!externalTxClient) {
+        await client.query('BEGIN');
+      }
 
       const { rows: existingRows } = await client.query<{
         collection_key: string;
@@ -3132,7 +3238,9 @@ export async function syncCollectionsDeltaToPg(
       [JSON.stringify({ initializedByUser: true, updatedAt: new Date().toISOString() })]
     );
 
-    await client.query('COMMIT');
+    if (!externalTxClient) {
+      await client.query('COMMIT');
+    }
 
     cachedLightStatuses.delete(branch.id);
     if (candidateKeys.some((k) => PUBLIC_MENU_RELEVANT_KEYS.has(k))) {
@@ -3141,12 +3249,14 @@ export async function syncCollectionsDeltaToPg(
 
     // Fetch latest data for any conflicted keys so the client can auto-reconcile
     let conflictedCollections: Record<string, unknown> = {};
-    if (conflicts.length > 0) {
+    if (conflicts.length > 0 && !externalTxClient) {
       const loaded = await loadCollectionsFromPg(actor, conflicts, branch.id);
       conflictedCollections = loaded.collections;
     }
 
-    const allVersions = await getCollectionVersionsFromPg(branch.id);
+    const allVersions = externalTxClient
+      ? {}
+      : await getCollectionVersionsFromPg(branch.id);
       return {
         ok: conflicts.length === 0,
         versions: { ...allVersions, ...updatedVersions },
@@ -3155,9 +3265,11 @@ export async function syncCollectionsDeltaToPg(
         conflictedCollections,
       };
     } catch (err: any) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!externalTxClient) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       lastTxErr = err;
-      if (attempt < 2 && isTransientPgError(err)) {
+      if (!externalTxClient && attempt < 2 && isTransientPgError(err)) {
         const delayMs = 80 * (attempt + 1) + Math.floor(Math.random() * 80);
         console.warn(`[PostgreSQL] Transient sync error (${err?.code || err?.message}), retrying attempt ${attempt + 2}...`);
         await new Promise((r) => setTimeout(r, delayMs));
@@ -3165,7 +3277,9 @@ export async function syncCollectionsDeltaToPg(
       }
       throw err;
     } finally {
-      client.release();
+      if (!externalTxClient) {
+        client.release();
+      }
     }
   }
   throw lastTxErr || new Error('خطا در همگام‌سازی پایگاه داده');

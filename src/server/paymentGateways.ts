@@ -51,6 +51,7 @@ export interface GatewayVerifyRequest {
   publicOrderCode: string;
   amountRial: number;
   authority: string; // Zarinpal Authority or IDPay id
+  gatewayCurrency?: GatewayCurrencyCode;
 }
 
 export interface GatewayVerifyResponse {
@@ -195,7 +196,7 @@ async function verifyZarinpal(
   const baseHost = creds.sandbox
     ? 'https://sandbox.zarinpal.com'
     : 'https://payment.zarinpal.com';
-  const converted = convertRialForGateway(req.amountRial, creds.currency || 'IRR');
+  const converted = convertRialForGateway(req.amountRial, req.gatewayCurrency || creds.currency || 'IRR');
 
   try {
     const resp = await fetch(`${baseHost}/pg/v4/payment/verify.json`, {
@@ -336,12 +337,12 @@ async function verifyIdpay(
 
     // 100 = verified, 101 = already verified
     if (resp.ok && (status === 100 || status === 101)) {
-      if (verifiedAmount > 0 && verifiedAmount !== req.amountRial) {
+      if (!Number.isFinite(verifiedAmount) || verifiedAmount <= 0 || verifiedAmount !== req.amountRial) {
         return {
           ok: false,
           verified: false,
           raw: data,
-          error: 'مبلغ تأییدشده توسط درگاه آیدی‌پی با مبلغ سفارش مطابقت ندارد.',
+          error: 'مبلغ تأییدشده توسط درگاه آیدی‌پی نامعتبر است یا با مبلغ سفارش مطابقت ندارد.',
         };
       }
       return {

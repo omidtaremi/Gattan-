@@ -1043,6 +1043,7 @@ export interface DbLighteningCategory {
   tableBytes: number;
   deadTuples: number;
   isLog: boolean;
+  optInOnly?: boolean;
 }
 
 export interface DbTableDiskStat {

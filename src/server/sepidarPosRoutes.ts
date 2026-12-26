@@ -20,6 +20,7 @@ import {
   getPublicBranchesFromPg,
   type PgUserPublic,
 } from './pgDb.ts';
+import { isProductionEnv } from './envMode.ts';
 import {
   SEPIDAR_DEFAULT_DB_NAME,
   SEPIDAR_MAX_BATCH_SIZE,
@@ -134,25 +135,12 @@ const VALID_STATUS_MEANINGS = new Set<SepidarMappedStatusMeaning>([
 ]);
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim().slice(0, 64);
-  }
-  return String(req.socket?.remoteAddress || req.ip || '').slice(0, 64);
+  return String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
 }
 
 function isLocalhostRequest(req: Request): boolean {
-  const host = String(req.hostname || req.headers.host || '').toLowerCase();
-  const ip = String(req.socket?.remoteAddress || req.ip || '');
-  return (
-    host === 'localhost' ||
-    host.startsWith('localhost:') ||
-    host === '127.0.0.1' ||
-    host.startsWith('127.0.0.1:') ||
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip === '::ffff:127.0.0.1'
-  );
+  const ip = String(req.socket?.remoteAddress || '').trim();
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
 function requirePostgresForSepidar(_req: Request, res: Response, next: NextFunction): void {
@@ -183,8 +171,8 @@ function requireSepidarHttps(req: Request, res: Response, next: NextFunction): v
     return;
   }
   const allowDevHttp =
-    process.env.SEPIDAR_ALLOW_HTTP_DEV === 'true' ||
-    process.env.NODE_ENV !== 'production';
+    !isProductionEnv ||
+    (process.env.SEPIDAR_ALLOW_HTTP_DEV === 'true' && process.env.NODE_ENV !== 'production');
   if (allowDevHttp && isLocalhostRequest(req)) {
     next();
     return;
@@ -255,7 +243,7 @@ async function requireSepidarAgentAuth(
     req.sepidarAgent = result.agent;
     next();
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || 'خطا در احراز هویت عامل سپیدار' });
+    res.status(500).json({ ok: false, error: 'خطا در احراز هویت عامل سپیدار' });
   }
 }
 
@@ -318,7 +306,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           branches: activeBranches,
         });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست شعب ERP' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت فهرست شعب ERP' });
       }
     }
   );
@@ -436,7 +424,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, config });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت ضربان عامل سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در ثبت ضربان عامل سپیدار' });
       }
     }
   );
@@ -457,7 +445,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         }
         res.json({ ok: true, release });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در خواندن نسخه عامل سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در خواندن نسخه عامل سپیدار' });
       }
     }
   );
@@ -478,7 +466,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         }
         res.json({ ok: true, release });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه بسته به‌روزرسانی عامل سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در تهیه بسته به‌روزرسانی عامل سپیدار' });
       }
     }
   );
@@ -603,7 +591,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const data = await getSepidarOverview(branchId);
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت نمای کلی سرویس صندوق سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت نمای کلی سرویس صندوق سپیدار' });
       }
     }
   );
@@ -629,7 +617,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.setHeader('X-Sepidar-Agent-Build', pkg.buildHash);
         res.send(pkg.buffer);
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه فایل ZIP سرویس ویندوزی سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در تهیه فایل ZIP سرویس ویندوزی سپیدار' });
       }
     }
   );
@@ -674,6 +662,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     '/api/sepidar/agents/:agentId/rotate-key',
     requirePostgresForSepidar,
     requireAuth,
+    requireBranchAccess,
     requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
@@ -769,6 +758,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     '/api/sepidar/agents/:agentId',
     requirePostgresForSepidar,
     requireAuth,
+    requireBranchAccess,
     requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
@@ -880,7 +870,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری صف staging صندوق' });
+        res.status(500).json({ ok: false, error: 'خطا در بارگذاری صف staging صندوق' });
       }
     }
   );
@@ -898,7 +888,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const result = await recomputeMatchesForBranch(req.authUser!, branchId);
         res.json({ ok: true, ...result });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در محاسبه مجدد تطبیق‌ها' });
+        res.status(500).json({ ok: false, error: 'خطا در محاسبه مجدد تطبیق‌ها' });
       }
     }
   );
@@ -916,7 +906,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const candidates = await listErpLinkCandidates(req.authUser!, branchId);
         res.json({ ok: true, candidates });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست رکوردهای پایه ERP' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت فهرست رکوردهای پایه ERP' });
       }
     }
   );
@@ -1310,7 +1300,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const mappings = await listSepidarStatusMappings(branchId);
         res.json({ ok: true, mappings });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جدول نگاشت کدهای وضعیت' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت جدول نگاشت کدهای وضعیت' });
       }
     }
   );
@@ -1370,7 +1360,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, report });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش ماهانه تطبیق فروش' });
+        res.status(500).json({ ok: false, error: 'خطا در تهیه گزارش ماهانه تطبیق فروش' });
       }
     }
   );
@@ -1422,7 +1412,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست بسته‌های همگام‌سازی' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت لیست بسته‌های همگام‌سازی' });
       }
     }
   );
@@ -1450,7 +1440,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش خطاها' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت گزارش خطاها' });
       }
     }
   );
@@ -1513,7 +1503,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         );
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });
       }
     }
   );
@@ -1542,7 +1532,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه عملیات سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تاریخچه عملیات سپیدار' });
       }
     }
   );
@@ -1562,7 +1552,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const report = await getSepidarDailyDashboard({ branchId, date, cashId });
         res.json({ ok: true, report });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه داشبورد روزانه فروش و صندوق' });
+        res.status(500).json({ ok: false, error: 'خطا در تهیه داشبورد روزانه فروش و صندوق' });
       }
     }
   );
@@ -1745,7 +1735,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const customers = await listSepidarCustomers(branchId, search);
         res.json({ ok: true, customers });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست مشتریان صندوق سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت فهرست مشتریان صندوق سپیدار' });
       }
     }
   );
@@ -1817,7 +1807,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         });
         res.json({ ok: true, report });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش مرور حساب سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در تهیه گزارش مرور حساب سپیدار' });
       }
     }
   );
@@ -1835,7 +1825,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const workspace = await getSepidarProductPricingWorkspace(req.authUser!, branchId);
         res.json({ ok: true, workspace });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری کارتابل به‌روزرسانی قیمت محصولات' });
+        res.status(500).json({ ok: false, error: 'خطا در بارگذاری کارتابل به‌روزرسانی قیمت محصولات' });
       }
     }
   );
@@ -1882,7 +1872,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const history = await listSepidarPriceHistory(branchId, limit);
         res.json({ ok: true, history });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه تغییرات قیمت محصولات' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تاریخچه تغییرات قیمت محصولات' });
       }
     }
   );
@@ -1900,7 +1890,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const config = await getSepidarAutoSyncConfig(branchId);
         res.json({ ok: true, config });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات همگام‌سازی خودکار سپیدار' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تنظیمات همگام‌سازی خودکار سپیدار' });
       }
     }
   );

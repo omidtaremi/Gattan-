@@ -36,8 +36,7 @@ function toSafeIntegerRial(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
 }
 
-const isProductionEnv =
-  process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+import { isProductionEnv } from './envMode.ts';
 
 const ensuredEngagementBranches = new Set<string>();
 
@@ -388,6 +387,39 @@ export async function recordPromoRedemption(
   const normMobile = normalizeIranianMobile(params.customerMobile);
 
   if (pgClient) {
+    const pRes = await pgClient.query(
+      `SELECT * FROM online_promo_codes
+       WHERE id = $1 AND branch_id = $2
+       FOR UPDATE`,
+      [params.promoId, safeBranch]
+    );
+    if (!pRes.rows[0]) {
+      throw new Error('کد تخفیف یافت نشد.');
+    }
+    const lockedPromo = mapPromoRow(pRes.rows[0]);
+    const nowMs = Date.now();
+    if (!lockedPromo.isActive) {
+      throw new Error('این کد تخفیف غیرفعال است.');
+    }
+    if (lockedPromo.startsAt && new Date(lockedPromo.startsAt).getTime() > nowMs) {
+      throw new Error('زمان شروع استفاده از این کد تخفیف هنوز فرا نرسیده است.');
+    }
+    if (lockedPromo.expiresAt && new Date(lockedPromo.expiresAt).getTime() < nowMs) {
+      throw new Error('مهلت استفاده از این کد تخفیف به پایان رسیده است.');
+    }
+    if (lockedPromo.maxUsesTotal > 0 && lockedPromo.usedCount >= lockedPromo.maxUsesTotal) {
+      throw new Error('ظرفیت استفاده از این کد تخفیف تکمیل شده است.');
+    }
+    if (lockedPromo.maxUsesPerCustomer > 0 && normMobile) {
+      const { rows: cntRows } = await pgClient.query(
+        `SELECT COUNT(*)::int AS cnt FROM online_promo_redemptions
+         WHERE promo_id = $1 AND customer_mobile = $2`,
+        [params.promoId, normMobile]
+      );
+      if (Number(cntRows[0]?.cnt || 0) >= lockedPromo.maxUsesPerCustomer) {
+        throw new Error('سقف استفاده شما از این کد تخفیف تکمیل شده است.');
+      }
+    }
     await pgClient.query(
       `UPDATE online_promo_codes
        SET used_count = used_count + 1, updated_at = NOW()

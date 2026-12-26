@@ -159,7 +159,7 @@ export async function ensureCashbackWalletSchema(pool: Pool, branchId: string): 
         id TEXT PRIMARY KEY,
         branch_id TEXT NOT NULL,
         customer_mobile TEXT NOT NULL,
-        entry_type TEXT NOT NULL CHECK (entry_type IN ('reward_grant', 'reserve', 'consume', 'release', 'expire')),
+        entry_type TEXT NOT NULL CHECK (entry_type IN ('reward_grant', 'reserve', 'consume', 'release', 'expire', 'clawback')),
         amount_rial BIGINT NOT NULL CHECK (amount_rial > 0),
         signed_delta_rial BIGINT NOT NULL,
         available_after_rial BIGINT NOT NULL DEFAULT 0,
@@ -178,6 +178,22 @@ export async function ensureCashbackWalletSchema(pool: Pool, branchId: string): 
 
       CREATE INDEX IF NOT EXISTS idx_wallet_ledger_customer_time
         ON customer_wallet_ledger (branch_id, customer_mobile, created_at DESC);
+
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'customer_wallet_ledger_entry_type_check'
+            AND conrelid = 'customer_wallet_ledger'::regclass
+        ) THEN
+          ALTER TABLE customer_wallet_ledger DROP CONSTRAINT customer_wallet_ledger_entry_type_check;
+        END IF;
+        ALTER TABLE customer_wallet_ledger
+          ADD CONSTRAINT customer_wallet_ledger_entry_type_check
+          CHECK (entry_type IN ('reward_grant', 'reserve', 'consume', 'release', 'expire', 'clawback'));
+      EXCEPTION WHEN duplicate_object THEN
+        NULL;
+      END $$;
 
       ALTER TABLE IF EXISTS online_orders ADD COLUMN IF NOT EXISTS wallet_credit_used_rial BIGINT NOT NULL DEFAULT 0;
       ALTER TABLE IF EXISTS online_orders ADD COLUMN IF NOT EXISTS gross_total_rial BIGINT NOT NULL DEFAULT 0;
@@ -1464,13 +1480,16 @@ export async function reserveWalletCreditForOrder(params: {
 
     const walletUpdateRes = await client.query(
       `UPDATE customer_wallets
-       SET available_rial = GREATEST(0, available_rial - $3),
+       SET available_rial = available_rial - $3,
            reserved_rial = reserved_rial + $3,
            updated_at = NOW()
-       WHERE branch_id = $1 AND customer_mobile = $2
+       WHERE branch_id = $1 AND customer_mobile = $2 AND available_rial >= $3
        RETURNING available_rial, reserved_rial`,
       [safeBranch, mobile, plan.totalAllocatedRial]
     );
+    if (!walletUpdateRes.rowCount) {
+      throw new Error('موجودی قابل استفاده کیف پول برای رزرو کافی نیست.');
+    }
     const availAfter = toIntRial(walletUpdateRes.rows[0]?.available_rial);
     const resvAfter = toIntRial(walletUpdateRes.rows[0]?.reserved_rial);
 
@@ -1651,6 +1670,18 @@ export async function commitWalletReservationForOrder(params: {
   try {
     if (ownClient) await client.query('BEGIN');
 
+    const resvPeek = await client.query(
+      `SELECT customer_mobile FROM customer_wallet_reservations
+       WHERE branch_id = $1 AND order_id = $2`,
+      [safeBranch, params.orderId]
+    );
+    if (!resvPeek.rows[0]) {
+      if (ownClient) await client.query('COMMIT');
+      return { committed: false, alreadyCommitted: false, consumedRial: 0, reservation: null };
+    }
+    // Canonical lock order: customer_wallets -> customer_wallet_reservations -> customer_wallet_grants
+    await ensureAndLockWalletPg(client, safeBranch, String(resvPeek.rows[0].customer_mobile || ''));
+
     const resvRes = await client.query(
       `SELECT * FROM customer_wallet_reservations
        WHERE branch_id = $1 AND order_id = $2
@@ -1677,9 +1708,8 @@ export async function commitWalletReservationForOrder(params: {
       return { committed: false, alreadyCommitted: false, consumedRial: 0, reservation: resv };
     }
 
-    await ensureAndLockWalletPg(client, safeBranch, resv.customerMobile);
-
-    for (const alloc of resv.allocations) {
+    const sortedAllocs = [...resv.allocations].sort((a, b) => a.grantId.localeCompare(b.grantId));
+    for (const alloc of sortedAllocs) {
       const gRes = await client.query(
         `SELECT id, remaining_rial, reserved_rial, expires_at
          FROM customer_wallet_grants WHERE id = $1 FOR UPDATE`,
@@ -1705,13 +1735,16 @@ export async function commitWalletReservationForOrder(params: {
 
     const walletRes = await client.query(
       `UPDATE customer_wallets
-       SET reserved_rial = GREATEST(0, reserved_rial - $3),
+       SET reserved_rial = reserved_rial - $3,
            total_spent_rial = total_spent_rial + $3,
            updated_at = NOW()
-       WHERE branch_id = $1 AND customer_mobile = $2
+       WHERE branch_id = $1 AND customer_mobile = $2 AND reserved_rial >= $3
        RETURNING available_rial, reserved_rial`,
       [safeBranch, resv.customerMobile, resv.totalReservedRial]
     );
+    if (!walletRes.rowCount) {
+      throw new Error('موجودی رزروشده کیف پول برای نهایی‌سازی پرداخت کافی نیست.');
+    }
     const availAfter = toIntRial(walletRes.rows[0]?.available_rial);
     const resvAfter = toIntRial(walletRes.rows[0]?.reserved_rial);
 
@@ -1896,6 +1929,18 @@ export async function releaseWalletReservationForOrder(params: {
   try {
     if (ownClient) await client.query('BEGIN');
 
+    const resvPeek = await client.query(
+      `SELECT customer_mobile FROM customer_wallet_reservations
+       WHERE branch_id = $1 AND order_id = $2`,
+      [safeBranch, params.orderId]
+    );
+    if (!resvPeek.rows[0]) {
+      if (ownClient) await client.query('COMMIT');
+      return { released: false, releasedRial: 0, expiredOnReleaseRial: 0, reservation: null };
+    }
+    // Canonical lock order: customer_wallets -> customer_wallet_reservations -> customer_wallet_grants
+    await ensureAndLockWalletPg(client, safeBranch, String(resvPeek.rows[0].customer_mobile || ''));
+
     const resvRes = await client.query(
       `SELECT * FROM customer_wallet_reservations
        WHERE branch_id = $1 AND order_id = $2
@@ -1913,12 +1958,11 @@ export async function releaseWalletReservationForOrder(params: {
       return { released: false, releasedRial: 0, expiredOnReleaseRial: 0, reservation: resv };
     }
 
-    await ensureAndLockWalletPg(client, safeBranch, resv.customerMobile);
-
     let restoredRial = 0;
     let expiredRial = 0;
 
-    for (const alloc of resv.allocations) {
+    const sortedAllocs = [...resv.allocations].sort((a, b) => a.grantId.localeCompare(b.grantId));
+    for (const alloc of sortedAllocs) {
       const gRes = await client.query(
         `SELECT id, remaining_rial, reserved_rial, expires_at
          FROM customer_wallet_grants WHERE id = $1 FOR UPDATE`,
@@ -1951,13 +1995,16 @@ export async function releaseWalletReservationForOrder(params: {
     const walletRes = await client.query(
       `UPDATE customer_wallets
        SET available_rial = available_rial + $3,
-           reserved_rial = GREATEST(0, reserved_rial - $4),
+           reserved_rial = reserved_rial - $4,
            total_expired_rial = total_expired_rial + $5,
            updated_at = NOW()
-       WHERE branch_id = $1 AND customer_mobile = $2
+       WHERE branch_id = $1 AND customer_mobile = $2 AND reserved_rial >= $4
        RETURNING available_rial, reserved_rial`,
       [safeBranch, resv.customerMobile, restoredRial, resv.totalReservedRial, expiredRial]
     );
+    if (!walletRes.rowCount) {
+      throw new Error('موجودی رزروشده کیف پول برای آزادسازی کافی نیست.');
+    }
     const availAfter = toIntRial(walletRes.rows[0]?.available_rial);
     const resvAfter = toIntRial(walletRes.rows[0]?.reserved_rial);
 
@@ -2631,6 +2678,233 @@ export async function evaluateAndAwardSepidarSaleInvoiceCashback(params: {
     rewardRial: res.grant?.initialRial || 0,
     skipReason: res.skipReason,
   };
+}
+
+/**
+ * Transactionally claws back cashback awarded for an order/invoice when it is cancelled or returned
+ * (full or partial). Enforces canonical lock order (`customer_wallets` -> `customer_wallet_grants`),
+ * idempotency via `clawbackKey`, and never drives wallet or grant balances below zero.
+ */
+export async function clawbackCashbackForReturn(params: {
+  branchId: string;
+  sourceOrderId: string;
+  clawbackKey: string;
+  /** Fraction of the original order returned (0 < ratio <= 1). Defaults to 1 (full return/cancel). */
+  returnRatio?: number;
+  channel?: WalletGrantSourceChannel;
+  actorName?: string;
+  reason?: string;
+}): Promise<{
+  clawedBack: boolean;
+  alreadyProcessed: boolean;
+  targetClawbackRial: number;
+  deductedRial: number;
+  shortfallRial: number;
+}> {
+  const safeOrderId = String(params.sourceOrderId || '').trim();
+  const safeKey = String(params.clawbackKey || '').trim();
+  if (!safeOrderId || !safeKey) {
+    return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+  }
+  const rawRatio = params.returnRatio === undefined ? 1 : Number(params.returnRatio);
+  const ratio = Number.isFinite(rawRatio) ? Math.min(1, Math.max(0, rawRatio)) : 1;
+  if (ratio <= 0) {
+    return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+  }
+
+  const { pool, branchId: safeBranch } = await getReadyCashbackPool(params.branchId);
+  const actor = String(params.actorName || 'system').trim() || 'system';
+  const note = String(params.reason || `بازپس‌گیری کش‌بک بابت مرجوعی/لغو (${safeOrderId})`).trim();
+
+  if (!pool) {
+    const store = getLocalCashbackStore(safeBranch);
+    const grant = Array.from(store.grants.values()).find((g) => g.sourceOrderId === safeOrderId);
+    if (!grant) {
+      return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+    const already = store.ledger.some(
+      (l) => l.entryType === 'clawback' && l.metadata && l.metadata.clawbackKey === safeKey
+    );
+    if (already) {
+      return { clawedBack: false, alreadyProcessed: true, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+    const prevClawback = store.ledger
+      .filter((l) => l.entryType === 'clawback' && l.grantId === grant.id)
+      .reduce((s, l) => s + toIntRial(l.amountRial), 0);
+    const maxRemainingForOrder = Math.max(0, toIntRial(grant.initialRial) - prevClawback);
+    const targetClawbackRial = Math.min(
+      maxRemainingForOrder,
+      ratio >= 0.99999 ? maxRemainingForOrder : toIntRial(BigInt(grant.initialRial) * BigInt(Math.round(ratio * 10000)) / 10000n)
+    );
+    if (targetClawbackRial <= 0) {
+      return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+    const wallet = store.wallets.get(grant.customerMobile);
+    const deductedRial = Math.min(targetClawbackRial, toIntRial(grant.remainingRial), toIntRial(wallet?.availableRial || 0));
+    const shortfallRial = Math.max(0, targetClawbackRial - deductedRial);
+    if (deductedRial > 0 && wallet) {
+      grant.remainingRial = Math.max(0, toIntRial(grant.remainingRial) - deductedRial);
+      if (grant.remainingRial === 0 && toIntRial(grant.reservedRial) === 0 && grant.status === 'active') {
+        grant.status = 'exhausted';
+      }
+      wallet.availableRial = Math.max(0, toIntRial(wallet.availableRial) - deductedRial);
+      wallet.totalEarnedRial = Math.max(0, toIntRial(wallet.totalEarnedRial) - deductedRial);
+      wallet.updatedAt = new Date().toISOString();
+      store.ledger.unshift({
+        id: `wled-${crypto.randomUUID()}`,
+        branchId: safeBranch,
+        customerMobile: grant.customerMobile,
+        entryType: 'clawback',
+        amountRial: deductedRial,
+        signedDeltaRial: -deductedRial,
+        availableAfterRial: wallet.availableRial,
+        reservedAfterRial: wallet.reservedRial,
+        orderId: safeOrderId,
+        orderCode: grant.sourceOrderCode,
+        campaignId: grant.campaignId || undefined,
+        grantId: grant.id,
+        channel: params.channel || grant.sourceChannel,
+        actorName: actor,
+        note,
+        metadata: { clawbackKey: safeKey, targetClawbackRial, shortfallRial, returnRatio: ratio },
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return { clawedBack: deductedRial > 0, alreadyProcessed: false, targetClawbackRial, deductedRial, shortfallRial };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const grantMeta = await client.query<{ id: string; customer_mobile: string }>(
+      `SELECT id, customer_mobile FROM customer_wallet_grants
+       WHERE branch_id = $1 AND source_order_id = $2
+       LIMIT 1`,
+      [safeBranch, safeOrderId]
+    );
+    if (!grantMeta.rows[0]) {
+      await client.query('COMMIT');
+      return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+    const mobile = String(grantMeta.rows[0].customer_mobile);
+
+    // Canonical lock order: customer_wallets -> customer_wallet_grants
+    const walletRes = await client.query(
+      `SELECT * FROM customer_wallets WHERE branch_id = $1 AND customer_mobile = $2 FOR UPDATE`,
+      [safeBranch, mobile]
+    );
+    const grantRes = await client.query(
+      `SELECT * FROM customer_wallet_grants WHERE branch_id = $1 AND id = $2 FOR UPDATE`,
+      [safeBranch, grantMeta.rows[0].id]
+    );
+    const gRow = grantRes.rows[0];
+    const wRow = walletRes.rows[0];
+    if (!gRow || !wRow) {
+      await client.query('COMMIT');
+      return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+
+    // Idempotency check by clawbackKey
+    const dupRes = await client.query(
+      `SELECT 1 FROM customer_wallet_ledger
+       WHERE branch_id = $1 AND grant_id = $2 AND entry_type = 'clawback'
+         AND metadata_json->>'clawbackKey' = $3
+       LIMIT 1`,
+      [safeBranch, gRow.id, safeKey]
+    );
+    if (dupRes.rows[0]) {
+      await client.query('COMMIT');
+      return { clawedBack: false, alreadyProcessed: true, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+
+    const prevClawRes = await client.query<{ total: string }>(
+      `SELECT COALESCE(SUM(amount_rial), 0)::text AS total
+       FROM customer_wallet_ledger
+       WHERE branch_id = $1 AND grant_id = $2 AND entry_type = 'clawback'`,
+      [safeBranch, gRow.id]
+    );
+    const prevClawback = toIntRial(prevClawRes.rows[0]?.total || 0);
+    const initialRial = toIntRial(gRow.initial_rial);
+    const maxRemaining = Math.max(0, initialRial - prevClawback);
+    const targetClawbackRial = Math.min(
+      maxRemaining,
+      ratio >= 0.99999 ? maxRemaining : toIntRial((BigInt(initialRial) * BigInt(Math.round(ratio * 10000))) / 10000n)
+    );
+    if (targetClawbackRial <= 0) {
+      await client.query('COMMIT');
+      return { clawedBack: false, alreadyProcessed: false, targetClawbackRial: 0, deductedRial: 0, shortfallRial: 0 };
+    }
+
+    const grantRemaining = toIntRial(gRow.remaining_rial);
+    const walletAvailable = toIntRial(wRow.available_rial);
+    const deductedRial = Math.min(targetClawbackRial, grantRemaining, walletAvailable);
+    const shortfallRial = Math.max(0, targetClawbackRial - deductedRial);
+
+    if (deductedRial > 0) {
+      const updGrant = await client.query(
+        `UPDATE customer_wallet_grants
+         SET remaining_rial = remaining_rial - $3,
+             status = CASE
+               WHEN (remaining_rial - $3) = 0 AND reserved_rial = 0 AND status = 'active' THEN 'exhausted'
+               ELSE status
+             END
+         WHERE branch_id = $1 AND id = $2 AND remaining_rial >= $3
+         RETURNING remaining_rial`,
+        [safeBranch, gRow.id, deductedRial]
+      );
+      if (updGrant.rowCount === 0) {
+        throw new Error('تغییر هم‌زمان مانده اعتبار پاداش هنگام بازپس‌گیری کش‌بک');
+      }
+
+      const updWallet = await client.query(
+        `UPDATE customer_wallets
+         SET available_rial = available_rial - $3,
+             total_earned_rial = GREATEST(0, total_earned_rial - $3),
+             updated_at = NOW()
+         WHERE branch_id = $1 AND customer_mobile = $2 AND available_rial >= $3
+         RETURNING available_rial, reserved_rial`,
+        [safeBranch, mobile, deductedRial]
+      );
+      if (updWallet.rowCount === 0) {
+        throw new Error('تغییر هم‌زمان موجودی کیف‌پول هنگام بازپس‌گیری کش‌بک');
+      }
+      const nextAvail = toIntRial(updWallet.rows[0].available_rial);
+      const nextRes = toIntRial(updWallet.rows[0].reserved_rial);
+
+      await client.query(
+        `INSERT INTO customer_wallet_ledger (
+           id, branch_id, customer_mobile, entry_type, amount_rial, signed_delta_rial,
+           available_after_rial, reserved_after_rial, order_id, order_code, campaign_id,
+           grant_id, channel, actor_name, note, metadata_json, created_at
+         ) VALUES ($1,$2,$3,'clawback',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,NOW())`,
+        [
+          `wled-${crypto.randomUUID()}`,
+          safeBranch,
+          mobile,
+          deductedRial,
+          -deductedRial,
+          nextAvail,
+          nextRes,
+          safeOrderId,
+          String(gRow.source_order_code || ''),
+          gRow.campaign_id ? String(gRow.campaign_id) : null,
+          String(gRow.id),
+          params.channel || String(gRow.source_channel || 'online'),
+          actor,
+          note,
+          JSON.stringify({ clawbackKey: safeKey, targetClawbackRial, shortfallRial, returnRatio: ratio }),
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    return { clawedBack: deductedRial > 0, alreadyProcessed: false, targetClawbackRial, deductedRial, shortfallRial };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3383,6 +3657,17 @@ export async function deleteCustomerCashbackGrant(params: {
   try {
     await client.query('BEGIN');
 
+    const gPeek = await client.query(
+      `SELECT customer_mobile FROM customer_wallet_grants WHERE branch_id = $1 AND id = $2`,
+      [safeBranch, safeGrantId]
+    );
+    if (!gPeek.rows[0]) {
+      throw new Error('پاداش کش‌بک مورد نظر یافت نشد.');
+    }
+    const peekMobile = String(gPeek.rows[0].customer_mobile || '');
+    // Canonical lock order: customer_wallets -> customer_wallet_grants
+    await ensureAndLockWalletPg(client, safeBranch, peekMobile);
+
     const gRes = await client.query(
       `SELECT * FROM customer_wallet_grants
        WHERE branch_id = $1 AND id = $2
@@ -3396,8 +3681,6 @@ export async function deleteCustomerCashbackGrant(params: {
     if (grant.reservedRial > 0) {
       throw new Error('این کش‌بک دارای اعتبار رزروشده در یک سفارش باز است؛ ابتدا رزرو را آزاد کنید.');
     }
-
-    await ensureAndLockWalletPg(client, safeBranch, grant.customerMobile);
 
     const consRes = await client.query(
       `SELECT COALESCE(SUM((alloc->>'amountRial')::bigint), 0)::bigint AS consumed_rial
@@ -3425,8 +3708,9 @@ export async function deleteCustomerCashbackGrant(params: {
         [safeBranch, grant.id]
       );
       if (grant.sourceChannel === 'online' && grant.sourceOrderId) {
-        await client
-          .query(
+        await client.query('SAVEPOINT sp_grant_online_clear');
+        try {
+          await client.query(
             `UPDATE online_orders
              SET cashback_campaign_id = NULL,
                  cashback_campaign_name = NULL,
@@ -3435,8 +3719,13 @@ export async function deleteCustomerCashbackGrant(params: {
                  cashback_awarded_at = NULL
              WHERE id = $1 AND branch_id = $2`,
             [grant.sourceOrderId, safeBranch]
-          )
-          .catch(() => {});
+          );
+          await client.query('RELEASE SAVEPOINT sp_grant_online_clear');
+        } catch (err: any) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_grant_online_clear');
+          await client.query('RELEASE SAVEPOINT sp_grant_online_clear');
+          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+        }
       }
     } else {
       const rem = toIntRial(grant.remainingRial);
@@ -3455,14 +3744,20 @@ export async function deleteCustomerCashbackGrant(params: {
         [safeBranch, grant.id, nextInitial]
       );
       if (grant.sourceChannel === 'online' && grant.sourceOrderId) {
-        await client
-          .query(
+        await client.query('SAVEPOINT sp_grant_online_upd');
+        try {
+          await client.query(
             `UPDATE online_orders
              SET cashback_reward_rial = $3
              WHERE id = $1 AND branch_id = $2`,
             [grant.sourceOrderId, safeBranch, nextInitial]
-          )
-          .catch(() => {});
+          );
+          await client.query('RELEASE SAVEPOINT sp_grant_online_upd');
+        } catch (err: any) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_grant_online_upd');
+          await client.query('RELEASE SAVEPOINT sp_grant_online_upd');
+          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+        }
       }
     }
 

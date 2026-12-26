@@ -16,7 +16,8 @@ export type WalletLedgerEntryType =
   | 'reserve'
   | 'consume'
   | 'release'
-  | 'expire';
+  | 'expire'
+  | 'clawback';
 
 export const CASHBACK_CAMPAIGN_STATUS_LABELS_FA: Record<CashbackCampaignStatus, string> = {
   draft: 'پیش‌نویس',
@@ -37,6 +38,7 @@ export const WALLET_LEDGER_TYPE_LABELS_FA: Record<WalletLedgerEntryType, string>
   consume: 'مصرف قطعی اعتبار',
   release: 'آزادسازی رزرو اعتبار',
   expire: 'انقضای اعتبار',
+  clawback: 'بازپس‌گیری پاداش به علت مرجوعی/لغو',
 };
 
 export const WALLET_SOURCE_CHANNEL_LABELS_FA: Record<WalletGrantSourceChannel, string> = {

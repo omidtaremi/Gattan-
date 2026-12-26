@@ -368,15 +368,18 @@ export async function getPrintStationStatus(branchId?: string): Promise<PrintSta
 
 function sanitizePrintHtml(rawHtml: string): string {
   let clean = rawHtml
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
+    .replace(/<(script|iframe|object|embed|applet|form|base)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|iframe|object|embed|applet|form|base|link|meta)\b[^>]*\/?>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript\s*:/gi, '');
-  if (!/Content-Security-Policy/i.test(clean) && /<head[^>]*>/i.test(clean)) {
-    clean = clean.replace(
-      /<head([^>]*)>/i,
-      '<head$1><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data:;">'
-    );
+    .replace(/(?:href|src|action|formaction)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*(?!image\/(?:png|jpeg|jpg|gif|webp|bmp)))[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*(?!image\/(?:png|jpeg|jpg|gif|webp|bmp)))[^']*')/gi, '')
+    .replace(/javascript\s*:/gi, '')
+    .replace(/vbscript\s*:/gi, '');
+  const cspMeta =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data:;">';
+  if (/<head[^>]*>/i.test(clean)) {
+    clean = clean.replace(/<head([^>]*)>/i, `<head$1>${cspMeta}`);
+  } else {
+    clean = `<head>${cspMeta}</head>${clean}`;
   }
   return clean;
 }

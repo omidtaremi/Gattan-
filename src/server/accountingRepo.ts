@@ -2192,7 +2192,7 @@ export async function createOrUpdateJournalVoucher(
     const client = txClient || (await pool.connect());
     try {
       if (ownTx) await client.query('BEGIN');
-      await client.query(
+      const upsertVoucherRes = await client.query(
         `INSERT INTO acc_journal_vouchers (
            id, branch_id, period_id, voucher_no, voucher_date, effective_date, voucher_type,
            status, description, reference_no, attachment_name, attachment_url,
@@ -2217,7 +2217,10 @@ export async function createOrUpdateJournalVoucher(
            rejected_at = NULL,
            rejection_reason = NULL,
            version = EXCLUDED.version,
-           change_history = EXCLUDED.change_history`,
+           change_history = EXCLUDED.change_history
+         WHERE acc_journal_vouchers.branch_id = EXCLUDED.branch_id
+           AND acc_journal_vouchers.period_id = EXCLUDED.period_id
+           AND acc_journal_vouchers.status IN ('draft', 'rejected')`,
         [
           voucher.id,
           branchId,
@@ -2247,6 +2250,9 @@ export async function createOrUpdateJournalVoucher(
           JSON.stringify(voucher.changeHistory),
         ]
       );
+      if (!upsertVoucherRes.rowCount) {
+        throw new Error('سند حسابداری در وضعیت قابل ویرایش (پیش‌نویس/ردشده) نیست یا متعلق به این شعبه/دوره نمی‌باشد.');
+      }
       await client.query(`DELETE FROM acc_journal_lines WHERE voucher_id = $1`, [voucher.id]);
       for (const ln of linesWithVoucherId) {
         await client.query(
@@ -2639,11 +2645,13 @@ export async function deleteDraftVoucher(
     let remainingMax = 0;
     try {
       await client.query('BEGIN');
-      await client.query(`DELETE FROM acc_journal_lines WHERE voucher_id = $1`, [voucherId]);
-      await client.query(
+      const delRes = await client.query(
         `DELETE FROM acc_journal_vouchers WHERE id = $1 AND branch_id = $2 AND period_id = $3 AND status IN ('draft', 'rejected')`,
         [voucherId, branchId, periodId]
       );
+      if (!delRes.rowCount) {
+        throw new Error('سند حسابداری در وضعیت قابل حذف (پیش‌نویس یا ردشده) یافت نشد.');
+      }
 
       const maxRes = await client.query<{ m: number }>(
         `SELECT COALESCE(MAX(voucher_no), 0)::int AS m FROM acc_journal_vouchers WHERE branch_id = $1 AND period_id = $2`,
@@ -2777,6 +2785,17 @@ export async function reversePostedVoucher(
   }
   if (orig.reversedByVoucherId) {
     throw new Error('برای این سند قبلاً سند برگشتی صادر شده است.');
+  }
+
+  // Prevent direct manual reversal of vouchers owned by sub-modules unless invoked by that module
+  const isSystemLinked =
+    ['expense_voucher', 'expense_settlement', 'depreciation_run', 'monthly_cogs_closeout'].includes(
+      String(orig.sourceType || '')
+    ) && !String(cleanReason).startsWith('ابطال سند هزینه');
+  if (isSystemLinked && !isAdminUser(actor)) {
+    throw new Error(
+      `این سند (${orig.sourceType}) توسط زیرسیستم مرجع صادر شده است و باید از همان بخش برگشت یا ابطال شود.`
+    );
   }
 
   const revDate = normalizeAccountingJalaliDate(reversalDate || orig.effectiveDate);
@@ -3025,12 +3044,32 @@ export async function getGeneralLedger(
   periodId: string,
   filters: { accountId?: string; subledgerId?: string; dateFrom?: string; dateTo?: string; costCenter?: string }
 ) {
-  const [accounts, book] = await Promise.all([
+  const [accounts, allVouchers, book] = await Promise.all([
     listAccounts(branchId),
+    listJournalVouchers(branchId, periodId),
     getJournalBook(branchId, periodId, filters),
   ]);
   const acc = filters.accountId ? accounts.find((a) => a.id === filters.accountId) : null;
-  let running = 0;
+
+  // Compute opening balance strictly prior to dateFrom (plus opening vouchers on/before dateTo when dateFrom is set)
+  let openingNet = 0;
+  if (filters.dateFrom) {
+    const priorVouchers = allVouchers.filter(
+      (v) =>
+        (v.status === 'posted' || v.status === 'reversed') &&
+        v.effectiveDate < filters.dateFrom!
+    );
+    for (const v of priorVouchers) {
+      for (const ln of v.lines) {
+        if (filters.accountId && ln.accountId !== filters.accountId) continue;
+        if (filters.subledgerId && (ln.subledgerId || '') !== filters.subledgerId) continue;
+        if (filters.costCenter && (ln.costCenter || '') !== filters.costCenter) continue;
+        openingNet += ln.debit - ln.credit;
+      }
+    }
+  }
+
+  let running = openingNet;
   const entries = book.rows.map((r) => {
     running += r.debit - r.credit;
     return {
@@ -3041,6 +3080,8 @@ export async function getGeneralLedger(
   });
   return {
     account: acc || null,
+    openingBalance: Math.abs(openingNet),
+    openingNature: openingNet > 0 ? ('debit' as const) : openingNet < 0 ? ('credit' as const) : ('zero' as const),
     entries,
     totalDebit: book.totalDebit,
     totalCredit: book.totalCredit,
@@ -3257,9 +3298,11 @@ export async function getFinancialStatements(
   let financingNet = 0;
 
   for (const v of posted) {
+    if (v.voucherType === 'closing') continue;
     let voucherCashDelta = 0;
     const counterpartCategories = new Set<AccountCategory>();
     let hasFixedAssetCounterpart = false;
+    let hasLongTermDebtCounterpart = false;
     for (const ln of v.lines) {
       const acc = accMap.get(ln.accountId);
       if (isCashAccount(acc)) {
@@ -3268,6 +3311,8 @@ export async function getFinancialStatements(
         counterpartCategories.add(acc.category);
         if (acc.category === 'asset' && acc.code.startsWith('2')) {
           hasFixedAssetCounterpart = true;
+        } else if (acc.category === 'liability' && (acc.code.startsWith('34') || acc.code.startsWith('35'))) {
+          hasLongTermDebtCounterpart = true;
         }
       }
     }
@@ -3276,7 +3321,7 @@ export async function getFinancialStatements(
       openingCash += voucherCashDelta;
     } else if (hasFixedAssetCounterpart) {
       investingNet += voucherCashDelta;
-    } else if (counterpartCategories.has('equity')) {
+    } else if (counterpartCategories.has('equity') || hasLongTermDebtCounterpart) {
       financingNet += voucherCashDelta;
     } else {
       if (voucherCashDelta > 0) operatingInflow += voucherCashDelta;
@@ -3336,8 +3381,18 @@ function jalaliApproxDays(dateStr: string): number {
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = Number(m[3]);
+  // Exact Iranian solar (Birashk 2820-year cycle) leap-year day count
+  const epbase = y - (y >= 0 ? 474 : 473);
+  const epyear = 474 + (((epbase % 2820) + 2820) % 2820);
+  const leapDays = Math.floor((epyear * 682 - 110) / 2816);
   const daysBeforeMonth = mo <= 6 ? (mo - 1) * 31 : 186 + (mo - 7) * 30;
-  return y * 365 + daysBeforeMonth + d;
+  return (
+    d +
+    daysBeforeMonth +
+    (epyear - 1) * 365 +
+    leapDays +
+    Math.floor(epbase / 2820) * 1029983
+  );
 }
 
 export async function getCounterpartySubledgerReport(
@@ -3384,6 +3439,9 @@ export async function getCounterpartySubledgerReport(
     }
   >();
 
+  const openChargesMap = new Map<string, Array<{ ageDays: number; remaining: number }>>();
+  const paymentsTotalMap = new Map<string, number>();
+
   for (const v of posted) {
     const ageDays = Math.max(0, refDays - jalaliApproxDays(v.effectiveDate));
     for (const ln of v.lines) {
@@ -3409,11 +3467,32 @@ export async function getCounterpartySubledgerReport(
       g.totalCredit += ln.credit;
       g.lineCount += 1;
       const signed = sub.subledgerType === 'customer' ? ln.debit - ln.credit : ln.credit - ln.debit;
-      if (ageDays <= 30) g.aging0to30 += signed;
-      else if (ageDays <= 60) g.aging31to60 += signed;
-      else if (ageDays <= 90) g.aging61to90 += signed;
-      else g.agingOver90 += signed;
+      if (signed > 0) {
+        const list = openChargesMap.get(sub.id) || [];
+        list.push({ ageDays, remaining: signed });
+        openChargesMap.set(sub.id, list);
+      } else if (signed < 0) {
+        paymentsTotalMap.set(sub.id, (paymentsTotalMap.get(sub.id) || 0) + Math.abs(signed));
+      }
       summaryMap.set(sub.id, g);
+    }
+  }
+
+  // FIFO aging: apply settlements against the oldest open charges first
+  for (const [subId, g] of summaryMap.entries()) {
+    const charges = (openChargesMap.get(subId) || []).sort((a, b) => b.ageDays - a.ageDays);
+    let toOffset = paymentsTotalMap.get(subId) || 0;
+    for (const ch of charges) {
+      if (toOffset > 0) {
+        const applied = Math.min(ch.remaining, toOffset);
+        ch.remaining -= applied;
+        toOffset -= applied;
+      }
+      if (ch.remaining <= 0) continue;
+      if (ch.ageDays <= 30) g.aging0to30 += ch.remaining;
+      else if (ch.ageDays <= 60) g.aging31to60 += ch.remaining;
+      else if (ch.ageDays <= 90) g.aging61to90 += ch.remaining;
+      else g.agingOver90 += ch.remaining;
     }
   }
 
@@ -3497,6 +3576,110 @@ export async function closeAccountingPeriod(
   if (!checklist.canClose) {
     throw new Error(checklist.blockers[0] || 'شرایط بستن دوره مالی هنوز تکمیل نشده است.');
   }
+
+  // Generate and post a balanced closing voucher zeroing P&L accounts (revenue, cogs, expense) into Retained Earnings (4202/4201)
+  const [accounts, tb, allVouchers] = await Promise.all([
+    listAccounts(branchId),
+    getTrialBalance(branchId, periodId),
+    listJournalVouchers(branchId, periodId),
+  ]);
+  const existingClosing = allVouchers.find((v) => v.voucherType === 'closing' && v.status === 'posted' && !v.reversedByVoucherId);
+  let closingVoucherId: string | null = existingClosing?.id || null;
+
+  if (!existingClosing) {
+    const pnlRows = tb.rows.filter(
+      (r) =>
+        (r.category === 'revenue' || r.category === 'cogs' || r.category === 'expense') &&
+        (r.endingDebit > 0 || r.endingCredit > 0)
+    );
+    if (pnlRows.length > 0) {
+      const retainedAcc =
+        accounts.find((a) => a.isPostable && a.code === '4202') ||
+        accounts.find((a) => a.isPostable && a.code === '4201') ||
+        accounts.find((a) => a.isPostable && a.category === 'equity');
+      if (!retainedAcc) {
+        throw new Error('حساب سود و زیان انباشته (4202/4201) برای صدور سند اختتامیه یافت نشد.');
+      }
+      const closingLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [];
+      let netPnlCreditMinusDebit = 0;
+      for (const r of pnlRows) {
+        const netDr = r.endingDebit - r.endingCredit;
+        if (netDr > 0) {
+          // Debit-balance P&L account (expense/cogs) -> credit to zero
+          closingLines.push({
+            accountId: r.accountId,
+            debit: 0,
+            credit: netDr,
+            description: `بستن حساب موقت ${r.code} ${r.title}`,
+          });
+          netPnlCreditMinusDebit -= netDr;
+        } else if (netDr < 0) {
+          const absCr = Math.abs(netDr);
+          // Credit-balance P&L account (revenue) -> debit to zero
+          closingLines.push({
+            accountId: r.accountId,
+            debit: absCr,
+            credit: 0,
+            description: `بستن حساب موقت ${r.code} ${r.title}`,
+          });
+          netPnlCreditMinusDebit += absCr;
+        }
+      }
+      if (netPnlCreditMinusDebit > 0) {
+        closingLines.push({
+          accountId: retainedAcc.id,
+          debit: 0,
+          credit: netPnlCreditMinusDebit,
+          description: `انتقال سود خالص دوره مالی ${periodId}`,
+        });
+      } else if (netPnlCreditMinusDebit < 0) {
+        closingLines.push({
+          accountId: retainedAcc.id,
+          debit: Math.abs(netPnlCreditMinusDebit),
+          credit: 0,
+          description: `انتقال زیان خالص دوره مالی ${periodId}`,
+        });
+      }
+
+      const lastVoucherDate = allVouchers
+        .filter((v) => v.status === 'posted')
+        .map((v) => v.effectiveDate)
+        .sort()
+        .pop();
+      const tehranTodayParts = new Intl.DateTimeFormat('en-US-u-ca-persian', {
+        timeZone: 'Asia/Tehran',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date());
+      const jpYear = tehranTodayParts.find((p) => p.type === 'year')?.value || '1405';
+      const jpMonth = tehranTodayParts.find((p) => p.type === 'month')?.value || '01';
+      const jpDay = tehranTodayParts.find((p) => p.type === 'day')?.value || '01';
+      const closeDate = lastVoucherDate || `${jpYear}/${jpMonth}/${jpDay}`;
+      const { voucher: closeVoucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: closeDate,
+          effectiveDate: closeDate,
+          voucherType: 'closing',
+          description: `سند اختتامیه بستن حساب‌های موقت دوره مالی ${periodId}`,
+          referenceNo: `CLOSE-${periodId}`,
+          sourceSystem: 'erp',
+          sourceType: 'period_closing',
+          sourceDocumentId: periodId,
+          sourceKey: `period_close:${branchId}:${periodId}`,
+          lines: closingLines,
+        },
+        actor
+      );
+      const postedClose = await approveAndPostVoucher(branchId, periodId, closeVoucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      closingVoucherId = postedClose.id;
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const { pg, pool } = await getBranchAccountingPool(branchId);
   if (!pg || !pool) {
@@ -3505,13 +3688,24 @@ export async function closeAccountingPeriod(
     pc.closedBy = actorName(actor);
     pc.closedAt = nowIso;
     pc.updatedAt = nowIso;
+    if (closingVoucherId) (pc as any).closingVoucherId = closingVoucherId;
   } else {
-    await pool.query(
-      `UPDATE acc_period_controls
-       SET is_period_closed = TRUE, closed_by = $1, closed_at = NOW(), updated_at = NOW()
-       WHERE branch_id = $2 AND period_id = $3`,
-      [actorName(actor), branchId, periodId]
-    );
+    try {
+      await pool.query(
+        `UPDATE acc_period_controls
+         SET is_period_closed = TRUE, closed_by = $1, closed_at = NOW(), closing_voucher_id = $4, updated_at = NOW()
+         WHERE branch_id = $2 AND period_id = $3`,
+        [actorName(actor), branchId, periodId, closingVoucherId]
+      );
+    } catch (err: any) {
+      if (err?.code !== '42703') throw err;
+      await pool.query(
+        `UPDATE acc_period_controls
+         SET is_period_closed = TRUE, closed_by = $1, closed_at = NOW(), updated_at = NOW()
+         WHERE branch_id = $2 AND period_id = $3`,
+        [actorName(actor), branchId, periodId]
+      );
+    }
   }
   await logAccountingAudit({
     branchId,
@@ -3520,7 +3714,7 @@ export async function closeAccountingPeriod(
     entityId: `pctrl-${branchId}-${periodId}`,
     action: 'close_period',
     actor,
-    details: checklist.stats,
+    details: { ...checklist.stats, closingVoucherId },
   });
   return getPeriodControl(branchId, periodId);
 }
@@ -4019,7 +4213,7 @@ export async function saveExpenseVoucher(
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query(
+      const upsertExpRes = await client.query(
         `INSERT INTO acc_expense_vouchers (
            id, branch_id, period_id, expense_no, invoice_no, expense_date, effective_date,
            counterparty_type, counterparty_id, counterparty_name, counterparty_subledger_id,
@@ -4055,7 +4249,10 @@ export async function saveExpenseVoucher(
            remaining_amount = EXCLUDED.remaining_amount,
            rejected_by = NULL,
            rejected_at = NULL,
-           rejection_reason = NULL`,
+           rejection_reason = NULL
+         WHERE acc_expense_vouchers.branch_id = EXCLUDED.branch_id
+           AND acc_expense_vouchers.period_id = EXCLUDED.period_id
+           AND acc_expense_vouchers.status IN ('draft', 'rejected')`,
         [
           voucher.id,
           branchId,
@@ -4091,6 +4288,9 @@ export async function saveExpenseVoucher(
           voucher.createdBy,
         ]
       );
+      if (!upsertExpRes.rowCount) {
+        throw new Error('سند هزینه در وضعیت قابل ویرایش (پیش‌نویس/ردشده) نیست یا متعلق به این شعبه/دوره نمی‌باشد.');
+      }
       await client.query(`DELETE FROM acc_expense_lines WHERE expense_id = $1`, [voucher.id]);
       for (const ln of cleanLines) {
         await client.query(
@@ -4424,17 +4624,35 @@ export async function rejectOrVoidExpenseVoucher(
   const exp = all.find((e) => e.id === expenseId);
   if (!exp) throw new Error('سند هزینه یافت نشد.');
 
-  if (action === 'void' && exp.linkedJournalVoucherId) {
-    const jv = await getJournalVoucherById(branchId, periodId, exp.linkedJournalVoucherId);
-    if (jv && jv.status === 'posted') {
-      await reversePostedVoucher(
-        branchId,
-        periodId,
-        jv.id,
-        `ابطال سند هزینه ${exp.expenseNo}: ${cleanReason}`,
-        undefined,
-        actor
-      );
+  if (action === 'void') {
+    // Reverse any posted settlement vouchers linked to this expense voucher before voiding
+    for (const pl of exp.paymentLinks || []) {
+      if (pl.journalVoucherId) {
+        const sjv = await getJournalVoucherById(branchId, periodId, pl.journalVoucherId);
+        if (sjv && sjv.status === 'posted' && !sjv.reversedByVoucherId) {
+          await reversePostedVoucher(
+            branchId,
+            periodId,
+            sjv.id,
+            `ابطال سند هزینه ${exp.expenseNo} (برگشت تسویه): ${cleanReason}`,
+            undefined,
+            actor
+          );
+        }
+      }
+    }
+    if (exp.linkedJournalVoucherId) {
+      const jv = await getJournalVoucherById(branchId, periodId, exp.linkedJournalVoucherId);
+      if (jv && jv.status === 'posted' && !jv.reversedByVoucherId) {
+        await reversePostedVoucher(
+          branchId,
+          periodId,
+          jv.id,
+          `ابطال سند هزینه ${exp.expenseNo}: ${cleanReason}`,
+          undefined,
+          actor
+        );
+      }
     }
   }
 

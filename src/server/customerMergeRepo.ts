@@ -873,7 +873,7 @@ export async function executeCustomerMergeCascade(
       (await tableExists(client, 'customer_wallets'))
     ) {
       // Lock all involved wallet rows
-      const allMobiles = [targetMobile, ...sourceMobilesToMerge];
+      const allMobiles = [targetMobile, ...sourceMobilesToMerge].sort();
       const wRes = await client.query<{
         customer_mobile: string;
         available_rial: string;
@@ -886,6 +886,7 @@ export async function executeCustomerMergeCascade(
                 total_earned_rial::text, total_spent_rial::text, total_expired_rial::text
          FROM customer_wallets
          WHERE branch_id = $1 AND customer_mobile = ANY($2::text[])
+         ORDER BY customer_mobile ASC
          FOR UPDATE`,
         [branchId, allMobiles]
       );
@@ -998,165 +999,153 @@ export async function executeCustomerMergeCascade(
       }
     }
 
+    // 3. Remap active-period ERP collections (`customers`, `customerProductionOrders`, `treasuryReceipts`, `treasuryPayments`, `counterpartySettlements`, `barterTransactions`) atomically inside the same PG transaction
+    var changes: Record<string, unknown> = {};
+    var recordPatches: Record<string, { upserts?: any[]; deletes?: string[] }> = {};
+    var touchedCollectionKeys: string[] = ['customers'];
+
+    var nextCustomers = allCustomers
+      .filter((c) => !dupSet.has(c.id))
+      .map((c) => (c.id === survivorCustomer.id ? survivorCustomer : c));
+
+    recordPatches.customers = {
+      upserts: [survivorCustomer],
+      deletes: dupIds,
+    };
+
+    const prodOrders = (
+      Array.isArray(loaded.collections.customerProductionOrders) ? loaded.collections.customerProductionOrders : []
+    ) as CustomerProductionOrder[];
+    var updatedProdOrders: CustomerProductionOrder[] = [];
+    var nextProdOrders = prodOrders.map((po) => {
+      if (po.periodId === safePeriod && po.customerId && dupSet.has(po.customerId)) {
+        const next: CustomerProductionOrder = {
+          ...po,
+          customerId: survivorCustomer.id,
+          customerName: survivorCustomer.name,
+          customerPhone: po.customerPhone || survivorCustomer.phone || '',
+        };
+        updatedProdOrders.push(next);
+        return next;
+      }
+      return po;
+    });
+    if (updatedProdOrders.length > 0) {
+      counts.productionOrders = updatedProdOrders.length;
+      recordPatches.customerProductionOrders = { upserts: updatedProdOrders };
+      touchedCollectionKeys.push('customerProductionOrders');
+    }
+
+    const receipts = (Array.isArray(loaded.collections.treasuryReceipts) ? loaded.collections.treasuryReceipts : []) as TreasuryReceipt[];
+    var updatedReceipts: TreasuryReceipt[] = [];
+    var nextReceipts = receipts.map((r) => {
+      if (r.periodId === safePeriod && r.counterpartyType === 'customer' && r.counterpartyId && dupSet.has(r.counterpartyId)) {
+        const next: TreasuryReceipt = {
+          ...r,
+          counterpartyId: survivorCustomer.id,
+          counterpartyName: survivorCustomer.name,
+        };
+        updatedReceipts.push(next);
+        return next;
+      }
+      return r;
+    });
+    if (updatedReceipts.length > 0) {
+      counts.treasuryReceipts = updatedReceipts.length;
+      recordPatches.treasuryReceipts = { upserts: updatedReceipts };
+      touchedCollectionKeys.push('treasuryReceipts');
+    }
+
+    const payments = (Array.isArray(loaded.collections.treasuryPayments) ? loaded.collections.treasuryPayments : []) as TreasuryPayment[];
+    var updatedPayments: TreasuryPayment[] = [];
+    var nextPayments = payments.map((p) => {
+      if (p.periodId === safePeriod && p.beneficiaryType === 'customer' && p.beneficiaryId && dupSet.has(p.beneficiaryId)) {
+        const next: TreasuryPayment = {
+          ...p,
+          beneficiaryId: survivorCustomer.id,
+          beneficiaryName: survivorCustomer.name,
+        };
+        updatedPayments.push(next);
+        return next;
+      }
+      return p;
+    });
+    if (updatedPayments.length > 0) {
+      counts.treasuryPayments = updatedPayments.length;
+      recordPatches.treasuryPayments = { upserts: updatedPayments };
+      touchedCollectionKeys.push('treasuryPayments');
+    }
+
+    const settlements = (
+      Array.isArray(loaded.collections.counterpartySettlements) ? loaded.collections.counterpartySettlements : []
+    ) as CounterpartySettlement[];
+    var updatedSettlements: CounterpartySettlement[] = [];
+    var nextSettlements = settlements.map((s) => {
+      if (s.periodId === safePeriod && s.partyType === 'customer' && s.partyId && dupSet.has(s.partyId)) {
+        const next: CounterpartySettlement = {
+          ...s,
+          partyId: survivorCustomer.id,
+          partyName: survivorCustomer.name,
+        };
+        updatedSettlements.push(next);
+        return next;
+      }
+      return s;
+    });
+    if (updatedSettlements.length > 0) {
+      counts.counterpartySettlements = updatedSettlements.length;
+      recordPatches.counterpartySettlements = { upserts: updatedSettlements };
+      touchedCollectionKeys.push('counterpartySettlements');
+    }
+
+    const barters = (Array.isArray(loaded.collections.barterTransactions) ? loaded.collections.barterTransactions : []) as BarterTransaction[];
+    var updatedBarters: BarterTransaction[] = [];
+    var nextBarters = barters.map((b) => {
+      if (b.periodId !== safePeriod) return b;
+      let changed = false;
+      let next = b;
+      if (b.partyAType === 'customer' && b.partyAId && dupSet.has(b.partyAId)) {
+        changed = true;
+        next = { ...next, partyAId: survivorCustomer.id, partyAName: survivorCustomer.name };
+      }
+      if (b.partyBType === 'customer' && b.partyBId && dupSet.has(b.partyBId)) {
+        changed = true;
+        next = { ...next, partyBId: survivorCustomer.id, partyBName: survivorCustomer.name };
+      }
+      if (changed) updatedBarters.push(next);
+      return next;
+    });
+    if (updatedBarters.length > 0) {
+      counts.barterTransactions = updatedBarters.length;
+      recordPatches.barterTransactions = { upserts: updatedBarters };
+      touchedCollectionKeys.push('barterTransactions');
+    }
+
+    const baseVersions: Record<string, number> = {
+      ...(loaded.versions || {}),
+      ...(params.baseVersions || {}),
+    };
+
+    var syncRes = await syncCollectionsDeltaToPg(
+      actor,
+      changes,
+      baseVersions,
+      ipAddress,
+      recordPatches,
+      branchId,
+      { txClient: client }
+    );
+
+    if (!syncRes.ok) {
+      throw new Error(syncRes.error || 'خطا در همگام‌سازی مجموعه مشتریان با پایگاه داده');
+    }
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
   } finally {
     client.release();
-  }
-
-  // 3. Remap active-period ERP collections (`customers`, `customerProductionOrders`, `treasuryReceipts`, `treasuryPayments`, `counterpartySettlements`, `barterTransactions`) via delta patches
-  const changes: Record<string, unknown> = {};
-  const recordPatches: Record<string, { upserts?: any[]; deletes?: string[] }> = {};
-  const touchedCollectionKeys: string[] = ['customers'];
-
-  const nextCustomers = allCustomers
-    .filter((c) => !dupSet.has(c.id))
-    .map((c) => (c.id === survivorCustomer.id ? survivorCustomer : c));
-
-  recordPatches.customers = {
-    upserts: [survivorCustomer],
-    deletes: dupIds,
-  };
-
-  const prodOrders = (
-    Array.isArray(loaded.collections.customerProductionOrders) ? loaded.collections.customerProductionOrders : []
-  ) as CustomerProductionOrder[];
-  const updatedProdOrders: CustomerProductionOrder[] = [];
-  const nextProdOrders = prodOrders.map((po) => {
-    if (po.periodId === safePeriod && po.customerId && dupSet.has(po.customerId)) {
-      const next: CustomerProductionOrder = {
-        ...po,
-        customerId: survivorCustomer.id,
-        customerName: survivorCustomer.name,
-        customerPhone: po.customerPhone || survivorCustomer.phone || '',
-      };
-      updatedProdOrders.push(next);
-      return next;
-    }
-    return po;
-  });
-  if (updatedProdOrders.length > 0) {
-    counts.productionOrders = updatedProdOrders.length;
-    recordPatches.customerProductionOrders = { upserts: updatedProdOrders };
-    touchedCollectionKeys.push('customerProductionOrders');
-  }
-
-  const receipts = (Array.isArray(loaded.collections.treasuryReceipts) ? loaded.collections.treasuryReceipts : []) as TreasuryReceipt[];
-  const updatedReceipts: TreasuryReceipt[] = [];
-  const nextReceipts = receipts.map((r) => {
-    if (r.periodId === safePeriod && r.counterpartyType === 'customer' && r.counterpartyId && dupSet.has(r.counterpartyId)) {
-      const next: TreasuryReceipt = {
-        ...r,
-        counterpartyId: survivorCustomer.id,
-        counterpartyName: survivorCustomer.name,
-      };
-      updatedReceipts.push(next);
-      return next;
-    }
-    return r;
-  });
-  if (updatedReceipts.length > 0) {
-    counts.treasuryReceipts = updatedReceipts.length;
-    recordPatches.treasuryReceipts = { upserts: updatedReceipts };
-    touchedCollectionKeys.push('treasuryReceipts');
-  }
-
-  const payments = (Array.isArray(loaded.collections.treasuryPayments) ? loaded.collections.treasuryPayments : []) as TreasuryPayment[];
-  const updatedPayments: TreasuryPayment[] = [];
-  const nextPayments = payments.map((p) => {
-    if (p.periodId === safePeriod && p.beneficiaryType === 'customer' && p.beneficiaryId && dupSet.has(p.beneficiaryId)) {
-      const next: TreasuryPayment = {
-        ...p,
-        beneficiaryId: survivorCustomer.id,
-        beneficiaryName: survivorCustomer.name,
-      };
-      updatedPayments.push(next);
-      return next;
-    }
-    return p;
-  });
-  if (updatedPayments.length > 0) {
-    counts.treasuryPayments = updatedPayments.length;
-    recordPatches.treasuryPayments = { upserts: updatedPayments };
-    touchedCollectionKeys.push('treasuryPayments');
-  }
-
-  const settlements = (
-    Array.isArray(loaded.collections.counterpartySettlements) ? loaded.collections.counterpartySettlements : []
-  ) as CounterpartySettlement[];
-  const updatedSettlements: CounterpartySettlement[] = [];
-  const nextSettlements = settlements.map((s) => {
-    if (s.periodId === safePeriod && s.partyType === 'customer' && s.partyId && dupSet.has(s.partyId)) {
-      const next: CounterpartySettlement = {
-        ...s,
-        partyId: survivorCustomer.id,
-        partyName: survivorCustomer.name,
-      };
-      updatedSettlements.push(next);
-      return next;
-    }
-    return s;
-  });
-  if (updatedSettlements.length > 0) {
-    counts.counterpartySettlements = updatedSettlements.length;
-    recordPatches.counterpartySettlements = { upserts: updatedSettlements };
-    touchedCollectionKeys.push('counterpartySettlements');
-  }
-
-  const barters = (Array.isArray(loaded.collections.barterTransactions) ? loaded.collections.barterTransactions : []) as BarterTransaction[];
-  const updatedBarters: BarterTransaction[] = [];
-  const nextBarters = barters.map((b) => {
-    if (b.periodId !== safePeriod) return b;
-    let changed = false;
-    let next = b;
-    if (b.partyAType === 'customer' && b.partyAId && dupSet.has(b.partyAId)) {
-      changed = true;
-      next = { ...next, partyAId: survivorCustomer.id, partyAName: survivorCustomer.name };
-    }
-    if (b.partyBType === 'customer' && b.partyBId && dupSet.has(b.partyBId)) {
-      changed = true;
-      next = { ...next, partyBId: survivorCustomer.id, partyBName: survivorCustomer.name };
-    }
-    if (changed) updatedBarters.push(next);
-    return next;
-  });
-  if (updatedBarters.length > 0) {
-    counts.barterTransactions = updatedBarters.length;
-    recordPatches.barterTransactions = { upserts: updatedBarters };
-    touchedCollectionKeys.push('barterTransactions');
-  }
-
-  const baseVersions: Record<string, number> = {
-    ...(loaded.versions || {}),
-    ...(params.baseVersions || {}),
-  };
-
-  let syncRes = await syncCollectionsDeltaToPg(
-    actor,
-    changes,
-    baseVersions,
-    ipAddress,
-    recordPatches,
-    branchId
-  );
-
-  // Retry once on version conflict using fresh server versions since relational cascade already committed cleanly
-  if (!syncRes.ok && syncRes.conflicts && syncRes.conflicts.length > 0) {
-    const freshLoaded = await loadCollectionsFromPg(actor, touchedCollectionKeys, branchId);
-    syncRes = await syncCollectionsDeltaToPg(
-      actor,
-      changes,
-      freshLoaded.versions || {},
-      ipAddress,
-      recordPatches,
-      branchId
-    );
-  }
-
-  if (!syncRes.ok) {
-    throw new Error(syncRes.error || 'خطا در همگام‌سازی مجموعه مشتریان با پایگاه داده');
   }
 
   if (salesTxVersionBumped) {

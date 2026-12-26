@@ -2518,6 +2518,7 @@ export async function getInventoryBalances(
       map.set(key, entry);
     }
 
+    const prevRunningQty = entry.runningQty;
     const q = Number(m.qtyDelta);
     if (m.movementType === 'opening_balance') {
       entry.row.openingQty += q;
@@ -2526,7 +2527,12 @@ export async function getInventoryBalances(
     } else if (q > 0) {
       entry.row.inQty += q;
       entry.runningQty += q;
-      entry.runningVal += m.totalCostRial;
+      // Reset WAC basis when an inbound movement lifts stock from negative back above zero
+      if (prevRunningQty < -0.0001 && entry.runningQty > 0) {
+        entry.runningVal = roundRial(entry.runningQty * m.unitCostRial);
+      } else {
+        entry.runningVal += m.totalCostRial;
+      }
     } else if (q < 0) {
       const outAbs = Math.abs(q);
       entry.row.outQty += outAbs;
@@ -2583,6 +2589,7 @@ async function allocateFromFifoLayers(params: {
   outboundMovementId: string;
   qtyToConsume: number;
   allowNegativeOverride: boolean;
+  fallbackUnitCostRial?: number;
   txClient?: PoolClient;
 }): Promise<{
   totalCostRial: number;
@@ -2626,6 +2633,13 @@ async function allocateFromFifoLayers(params: {
           : a.createdAt.localeCompare(b.createdAt)
       );
 
+    const totalAvail = openLayers.reduce((s, l) => s + Number(l.remainingQty || 0), 0);
+    if (remaining - totalAvail > 0.0001 && !params.allowNegativeOverride) {
+      throw new Error(
+        `در روش ارزش‌گذاری FIFO، لایه موجودی کافی برای کالا «${params.itemName}» جهت خروج ${params.qtyToConsume} وجود ندارد (کمبود: ${Number((remaining - totalAvail).toFixed(4))}). خروج منفی در FIFO به‌صورت پیش‌فرض مسدود است.`
+      );
+    }
+
     for (const layer of openLayers) {
       if (remaining <= 0.00001) break;
       const take = Number(Math.min(layer.remainingQty, remaining).toFixed(4));
@@ -2659,49 +2673,67 @@ async function allocateFromFifoLayers(params: {
       });
     }
   } else {
-    const runner = params.txClient || pool;
-    const res = await runner.query(
-      `SELECT id, source_doc_no, effective_date, remaining_qty, unit_cost_rial
-       FROM acc_inventory_fifo_layers
-       WHERE branch_id = $1 AND period_id = $2 AND item_kind = $3 AND item_id = $4
-         AND warehouse_id = $5 AND status = 'open' AND remaining_qty > 0
-       ORDER BY effective_date ASC, created_at ASC
-       ${params.txClient ? 'FOR UPDATE' : ''}`,
-      [params.branchId, params.periodId, params.itemKind, params.itemId, params.warehouseId]
-    );
-
-    for (const r of res.rows) {
-      if (remaining <= 0.00001) break;
-      const layerRem = Number(r.remaining_qty || 0);
-      const take = Number(Math.min(layerRem, remaining).toFixed(4));
-      const unitCost = roundRial(r.unit_cost_rial);
-      const cost = roundRial(take * unitCost);
-      const nextRem = Number((layerRem - take).toFixed(4));
-      const nextStatus = nextRem <= 0.00001 ? 'exhausted' : 'open';
-
-      await runner.query(
-        `UPDATE acc_inventory_fifo_layers
-         SET remaining_qty = $1, status = $2, updated_at = NOW()
-         WHERE id = $3`,
-        [nextRem <= 0.00001 ? 0 : nextRem, nextStatus, r.id]
-      );
-      await runner.query(
-        `INSERT INTO acc_inventory_fifo_allocations (
-           id, branch_id, period_id, outbound_movement_id, layer_id, allocated_qty, unit_cost_rial, total_cost_rial, created_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())`,
-        [genId('fifoal'), params.branchId, params.periodId, params.outboundMovementId, r.id, take, unitCost, cost]
+    const ownTx = !params.txClient;
+    const runner = params.txClient || (await pool.connect());
+    try {
+      if (ownTx) await runner.query('BEGIN');
+      const res = await runner.query(
+        `SELECT id, source_doc_no, effective_date, remaining_qty, unit_cost_rial
+         FROM acc_inventory_fifo_layers
+         WHERE branch_id = $1 AND period_id = $2 AND item_kind = $3 AND item_id = $4
+           AND warehouse_id = $5 AND status = 'open' AND remaining_qty > 0
+         ORDER BY effective_date ASC, created_at ASC
+         FOR UPDATE`,
+        [params.branchId, params.periodId, params.itemKind, params.itemId, params.warehouseId]
       );
 
-      remaining = Number((remaining - take).toFixed(4));
-      totalCostRial += cost;
-      allocations.push({
-        layerId: String(r.id),
-        sourceDocNo: String(r.source_doc_no || ''),
-        effectiveDate: String(r.effective_date || ''),
-        allocatedQty: take,
-        unitCostRial: unitCost,
-        totalCostRial: cost,
-      });
+      const totalAvail = res.rows.reduce((s, r) => s + Number(r.remaining_qty || 0), 0);
+      if (remaining - totalAvail > 0.0001 && !params.allowNegativeOverride) {
+        throw new Error(
+          `در روش ارزش‌گذاری FIFO، لایه موجودی کافی برای کالا «${params.itemName}» جهت خروج ${params.qtyToConsume} وجود ندارد (کمبود: ${Number((remaining - totalAvail).toFixed(4))}). خروج منفی در FIFO به‌صورت پیش‌فرض مسدود است.`
+        );
+      }
+
+      for (const r of res.rows) {
+        if (remaining <= 0.00001) break;
+        const layerRem = Number(r.remaining_qty || 0);
+        const take = Number(Math.min(layerRem, remaining).toFixed(4));
+        const unitCost = roundRial(r.unit_cost_rial);
+        const cost = roundRial(take * unitCost);
+        const nextRem = Number((layerRem - take).toFixed(4));
+        const nextStatus = nextRem <= 0.00001 ? 'exhausted' : 'open';
+
+        await runner.query(
+          `UPDATE acc_inventory_fifo_layers
+           SET remaining_qty = $1, status = $2, updated_at = NOW()
+           WHERE id = $3`,
+          [nextRem <= 0.00001 ? 0 : nextRem, nextStatus, r.id]
+        );
+        await runner.query(
+          `INSERT INTO acc_inventory_fifo_allocations (
+             id, branch_id, period_id, outbound_movement_id, layer_id, allocated_qty, unit_cost_rial, total_cost_rial, created_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())`,
+          [genId('fifoal'), params.branchId, params.periodId, params.outboundMovementId, r.id, take, unitCost, cost]
+        );
+
+        remaining = Number((remaining - take).toFixed(4));
+        totalCostRial += cost;
+        allocations.push({
+          layerId: String(r.id),
+          sourceDocNo: String(r.source_doc_no || ''),
+          effectiveDate: String(r.effective_date || ''),
+          allocatedQty: take,
+          unitCostRial: unitCost,
+          totalCostRial: cost,
+        });
+      }
+
+      if (ownTx) await runner.query('COMMIT');
+    } catch (err) {
+      if (ownTx) await runner.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      if (ownTx) (runner as PoolClient).release();
     }
   }
 
@@ -2712,7 +2744,8 @@ async function allocateFromFifoLayers(params: {
   }
 
   const consumed = params.qtyToConsume - Math.max(0, remaining);
-  const unitCostRial = consumed > 0 ? roundRial(totalCostRial / consumed) : 0;
+  const fallbackCost = Math.max(0, roundRial(params.fallbackUnitCostRial || 0));
+  const unitCostRial = consumed > 0 ? roundRial(totalCostRial / consumed) : fallbackCost;
   if (remaining > 0.0001 && unitCostRial > 0) {
     totalCostRial += roundRial(remaining * unitCostRial);
   }
@@ -2902,12 +2935,16 @@ export async function postInventoryMovement(
       outboundMovementId: movementId,
       qtyToConsume: absQty,
       allowNegativeOverride: usedNegativeOverride || payload.movementType === 'stock_count_shortage',
+      fallbackUnitCostRial:
+        currentBal && currentBal.weightedAvgUnitCostRial > 0
+          ? currentBal.weightedAvgUnitCostRial
+          : roundRial(payload.unitCostRial || 0),
       txClient,
     });
     fifoAllocations = fifoRes.allocations;
     unitCostRial = fifoRes.unitCostRial;
     totalCostRial = fifoRes.totalCostRial;
-    if (totalCostRial === 0 && currentBal && currentBal.weightedAvgUnitCostRial > 0 && payload.movementType === 'stock_count_shortage') {
+    if (totalCostRial === 0 && currentBal && currentBal.weightedAvgUnitCostRial > 0 && (payload.movementType === 'stock_count_shortage' || usedNegativeOverride)) {
       unitCostRial = currentBal.weightedAvgUnitCostRial;
       totalCostRial = roundRial(absQty * unitCostRial);
     }
@@ -3483,14 +3520,20 @@ export async function createWasteSurplusEntry(
     sourceKey?: string;
     autoApprove?: boolean;
   },
-  actor: AuthUserLike
+  actor: AuthUserLike,
+  options?: { txClient?: PoolClient }
 ): Promise<{ entry: AccWasteSurplusEntry; alreadyExisted: boolean }> {
+  const txClient = options?.txClient;
   const reason = clampStr(payload.reason, 400);
   if (!reason) throw new Error('ثبت علت برای ثبت مازاد/برگشتی/ضایعات/کسری تولید الزامی است.');
   const qty = Number(payload.qty || 0);
   if (qty <= 0) throw new Error('مقدار باید بزرگ‌تر از صفر باشد.');
-  const effDate = normalizeAccountingJalaliDate(payload.effectiveDate);
-  if (!effDate) throw new Error('تاریخ مؤثر معتبر الزامی است.');
+  const effDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.effectiveDate,
+    'تاریخ مؤثر ثبت ضایعات/مازاد'
+  );
 
   const isConversionDisposition =
     payload.disposition === 'dispose_sellable_waste' || payload.disposition === 'convert_to_product';
@@ -3593,11 +3636,8 @@ export async function createWasteSurplusEntry(
     createdAt: new Date().toISOString(),
   };
 
-  const { pg, pool } = await getOpsPool(branchId);
-  if (!pg || !pool) {
-    localOps.wasteSurplus.unshift(entry);
-  } else {
-    await pool.query(
+  if (txClient) {
+    await txClient.query(
       `INSERT INTO acc_waste_surplus_ledger (
          id, doc_no, branch_id, period_id, category, disposition, item_kind, item_id,
          item_code, item_name, warehouse_id, qty, unit, effective_date, shift_name,
@@ -3642,9 +3682,60 @@ export async function createWasteSurplusEntry(
         entry.recordedBy,
       ]
     );
+  } else {
+    const { pg, pool } = await getOpsPool(branchId);
+    if (!pg || !pool) {
+      localOps.wasteSurplus.unshift(entry);
+    } else {
+      await pool.query(
+        `INSERT INTO acc_waste_surplus_ledger (
+           id, doc_no, branch_id, period_id, category, disposition, item_kind, item_id,
+           item_code, item_name, warehouse_id, qty, unit, effective_date, shift_name,
+           department_id, department_name, reason, valuation_method, unit_cost_rial,
+           total_value_rial,
+           target_item_kind, target_item_id, target_item_code, target_item_name,
+           target_warehouse_id, target_qty, target_unit, conversion_factor, target_unit_cost_rial,
+           status, source_key, recorded_by, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,'pending_approval',$31,$32,NOW())`,
+        [
+          entry.id,
+          entry.docNo,
+          branchId,
+          periodId,
+          entry.category,
+          entry.disposition,
+          entry.itemKind,
+          entry.itemId,
+          entry.itemCode,
+          entry.itemName,
+          entry.warehouseId,
+          entry.qty,
+          entry.unit,
+          entry.effectiveDate,
+          entry.shiftName,
+          entry.departmentId,
+          entry.departmentName,
+          entry.reason,
+          entry.valuationMethod,
+          entry.unitCostRial,
+          entry.totalValueRial,
+          entry.targetItemKind,
+          entry.targetItemId,
+          entry.targetItemCode,
+          entry.targetItemName,
+          entry.targetWarehouseId,
+          entry.targetQty,
+          entry.targetUnit,
+          entry.conversionFactor,
+          entry.targetUnitCostRial,
+          entry.sourceKey,
+          entry.recordedBy,
+        ]
+      );
+    }
   }
 
-  if (payload.autoApprove) {
+  if (payload.autoApprove && !txClient) {
     const approved = await approveWasteSurplusEntry(branchId, periodId, entry.id, actor);
     return { entry: approved, alreadyExisted: false };
   }
@@ -3663,173 +3754,215 @@ export async function approveWasteSurplusEntry(
   if (entry.status === 'approved') return entry; // Idempotent
   if (entry.status === 'reversed') throw new Error('این سند برگشت خورده است و قابل تأیید مجدد نیست.');
 
-  let outboundMovementId: string | null = null;
-  let inboundMovementId: string | null = null;
-  let journalVoucherId: string | null = null;
-  let journalVoucherNo: string | null = null;
-
-  if (entry.disposition === 'dispose_sellable_waste' || entry.disposition === 'convert_to_product') {
-    if (!entry.targetItemId || !entry.targetItemName || !entry.targetWarehouseId || !entry.targetQty || entry.targetQty <= 0) {
-      throw new Error('مشخصات کالای مقصد و مقدار تبدیل برای صدور برگ انتقال بین انبار کامل نیست.');
-    }
-    const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
-    const trfAlloc = await allocateFormattedDocumentNumber(branchId, periodId, 'warehouse_transfer');
-    const transferDocNo = trfAlloc.docNo;
-    const convLabel =
-      entry.disposition === 'dispose_sellable_waste'
-        ? `تبدیل ضایعات با قابلیت فروش (${entry.docNo})`
-        : `تبدیل به محصول دیگر (${entry.docNo})`;
-
-    const outMov = await postInventoryMovement(
-      branchId,
-      periodId,
-      {
-        movementType: 'warehouse_transfer_out',
-        itemKind: entry.itemKind,
-        itemId: entry.itemId,
-        itemCode: entry.itemCode,
-        itemName: entry.itemName,
-        warehouseId: entry.warehouseId,
-        counterpartWarehouseId: entry.targetWarehouseId,
-        qty: entry.qty,
-        unit: entry.unit,
-        unitCostRial: entry.unitCostRial,
-        effectiveDate: entry.effectiveDate,
-        sourceType: `waste_conv_out_${entry.disposition}`,
-        sourceId: entry.id,
-        sourceKey: `ws_trf_out:${entry.sourceKey}`,
-        reason: `${convLabel} -> ${entry.targetItemName}: ${entry.reason}`,
-        postToGl: false,
-        customMovementNo: `${transferDocNo}-OUT`,
-        allowNegativeOverride: true,
-        negativeOverrideReason: convLabel,
-      },
-      actor
-    );
-
-    const destUnitCost =
-      entry.targetUnitCostRial !== null && entry.targetUnitCostRial !== undefined && entry.targetUnitCostRial > 0
-        ? entry.targetUnitCostRial
-        : roundRial(entry.totalValueRial / entry.targetQty);
-
-    const inMov = await postInventoryMovement(
-      branchId,
-      periodId,
-      {
-        movementType: 'warehouse_transfer_in',
-        itemKind: entry.targetItemKind || 'product',
-        itemId: entry.targetItemId,
-        itemCode: entry.targetItemCode || '',
-        itemName: entry.targetItemName,
-        warehouseId: entry.targetWarehouseId,
-        counterpartWarehouseId: entry.warehouseId,
-        qty: entry.targetQty,
-        unit: entry.targetUnit || 'کیلوگرم',
-        conversionFactor: entry.conversionFactor || 1,
-        unitCostRial: destUnitCost,
-        effectiveDate: entry.effectiveDate,
-        sourceType: `waste_conv_in_${entry.disposition}`,
-        sourceId: entry.id,
-        sourceKey: `ws_trf_in:${entry.sourceKey}`,
-        reason: `${convLabel} از ${entry.itemName} (ضریب ${entry.conversionFactor || 1}): ${entry.reason}`,
-        postToGl: false,
-        customMovementNo: `${transferDocNo}-IN`,
-      },
-      actor
-    );
-
-    outboundMovementId = outMov.movement.id;
-    inboundMovementId = inMov.movement.id;
-  } else {
-    let movementType: InventoryMovementType;
-    let postToGl = true;
-    if (entry.disposition === 'restock_usable') {
-      movementType = 'production_receipt';
-      postToGl = false;
-    } else if (entry.disposition === 'shortage_writeoff' || entry.category === 'production_shortage') {
-      movementType = 'stock_count_shortage';
-      postToGl = true;
-    } else {
-      movementType = 'waste_disposal';
-      postToGl = true;
-    }
-
-    const movRes = await postInventoryMovement(
-      branchId,
-      periodId,
-      {
-        movementType,
-        itemKind: entry.itemKind,
-        itemId: entry.itemId,
-        itemCode: entry.itemCode,
-        itemName: entry.itemName,
-        warehouseId: entry.warehouseId,
-        qty: entry.qty,
-        unit: entry.unit,
-        unitCostRial: entry.unitCostRial,
-        effectiveDate: entry.effectiveDate,
-        sourceType: `waste_surplus_${entry.category}`,
-        sourceId: entry.id,
-        sourceKey: `ws_mov:${entry.sourceKey}`,
-        reason: `${entry.category}: ${entry.reason}`,
-        postToGl,
-        allowNegativeOverride: movementType === 'waste_disposal' || movementType === 'stock_count_shortage',
-        negativeOverrideReason: 'ثبت ضایعات/کسری تأییدشده',
-      },
-      actor
-    );
-    outboundMovementId = movRes.movement.id;
-    journalVoucherId = movRes.movement.journalVoucherId || null;
-    journalVoucherNo = movRes.movement.journalVoucherNo || null;
-  }
-
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
-
   const { pg, pool } = await getOpsPool(branchId);
-  if (!pg || !pool) {
-    const target = localOps.wasteSurplus.find((x) => x.id === entryId)!;
-    target.status = 'approved';
-    target.inventoryMovementId = outboundMovementId;
-    target.transferInMovementId = inboundMovementId;
-    target.journalVoucherId = journalVoucherId;
-    target.journalVoucherNo = journalVoucherNo;
-    target.approvedBy = actorStr;
-    target.approvedAt = nowIso;
-    return target;
-  }
 
-  await pool.query(
-    `UPDATE acc_waste_surplus_ledger
-     SET status = 'approved',
-         inventory_movement_id = $1,
-         transfer_in_movement_id = $2,
-         journal_voucher_id = $3,
-         journal_voucher_no = $4,
-         approved_by = $5,
-         approved_at = NOW()
-     WHERE id = $6 AND branch_id = $7`,
-    [
-      outboundMovementId,
-      inboundMovementId,
+  const runSteps = async (txClient?: PoolClient): Promise<AccWasteSurplusEntry> => {
+    let outboundMovementId: string | null = null;
+    let inboundMovementId: string | null = null;
+    let journalVoucherId: string | null = null;
+    let journalVoucherNo: string | null = null;
+
+    if (entry.disposition === 'dispose_sellable_waste' || entry.disposition === 'convert_to_product') {
+      if (!entry.targetItemId || !entry.targetItemName || !entry.targetWarehouseId || !entry.targetQty || entry.targetQty <= 0) {
+        throw new Error('مشخصات کالای مقصد و مقدار تبدیل برای صدور برگ انتقال بین انبار کامل نیست.');
+      }
+      const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+      const trfAlloc = await allocateFormattedDocumentNumber(branchId, periodId, 'warehouse_transfer', txClient);
+      const transferDocNo = trfAlloc.docNo;
+      const convLabel =
+        entry.disposition === 'dispose_sellable_waste'
+          ? `تبدیل ضایعات با قابلیت فروش (${entry.docNo})`
+          : `تبدیل به محصول دیگر (${entry.docNo})`;
+
+      const outMov = await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'warehouse_transfer_out',
+          itemKind: entry.itemKind,
+          itemId: entry.itemId,
+          itemCode: entry.itemCode,
+          itemName: entry.itemName,
+          warehouseId: entry.warehouseId,
+          counterpartWarehouseId: entry.targetWarehouseId,
+          qty: entry.qty,
+          unit: entry.unit,
+          unitCostRial: entry.unitCostRial,
+          effectiveDate: entry.effectiveDate,
+          sourceType: `waste_conv_out_${entry.disposition}`,
+          sourceId: entry.id,
+          sourceKey: `ws_trf_out:${entry.sourceKey}`,
+          reason: `${convLabel} -> ${entry.targetItemName}: ${entry.reason}`,
+          postToGl: false,
+          customMovementNo: `${transferDocNo}-OUT`,
+          allowNegativeOverride: true,
+          negativeOverrideReason: convLabel,
+        },
+        actor,
+        txClient ? { txClient } : undefined
+      );
+
+      const destUnitCost =
+        outMov.movement.totalCostRial > 0
+          ? roundRial(outMov.movement.totalCostRial / entry.targetQty)
+          : entry.targetUnitCostRial !== null && entry.targetUnitCostRial !== undefined && entry.targetUnitCostRial > 0
+            ? entry.targetUnitCostRial
+            : roundRial(entry.totalValueRial / entry.targetQty);
+
+      const inMov = await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'warehouse_transfer_in',
+          itemKind: entry.targetItemKind || 'product',
+          itemId: entry.targetItemId,
+          itemCode: entry.targetItemCode || '',
+          itemName: entry.targetItemName,
+          warehouseId: entry.targetWarehouseId,
+          counterpartWarehouseId: entry.warehouseId,
+          qty: entry.targetQty,
+          unit: entry.targetUnit || 'کیلوگرم',
+          conversionFactor: entry.conversionFactor || 1,
+          unitCostRial: destUnitCost,
+          effectiveDate: entry.effectiveDate,
+          sourceType: `waste_conv_in_${entry.disposition}`,
+          sourceId: entry.id,
+          sourceKey: `ws_trf_in:${entry.sourceKey}`,
+          reason: `${convLabel} از ${entry.itemName} (ضریب ${entry.conversionFactor || 1}): ${entry.reason}`,
+          postToGl: false,
+          customMovementNo: `${transferDocNo}-IN`,
+        },
+        actor,
+        txClient ? { txClient } : undefined
+      );
+
+      outboundMovementId = outMov.movement.id;
+      inboundMovementId = inMov.movement.id;
+    } else {
+      let movementType: InventoryMovementType;
+      let postToGl = true;
+      if (entry.disposition === 'restock_usable') {
+        movementType = 'production_receipt';
+        postToGl = false;
+      } else if (entry.disposition === 'shortage_writeoff' || entry.category === 'production_shortage') {
+        movementType = 'stock_count_shortage';
+        postToGl = true;
+      } else {
+        movementType = 'waste_disposal';
+        postToGl = true;
+      }
+
+      const movRes = await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType,
+          itemKind: entry.itemKind,
+          itemId: entry.itemId,
+          itemCode: entry.itemCode,
+          itemName: entry.itemName,
+          warehouseId: entry.warehouseId,
+          qty: entry.qty,
+          unit: entry.unit,
+          unitCostRial: entry.unitCostRial,
+          effectiveDate: entry.effectiveDate,
+          sourceType: `waste_surplus_${entry.category}`,
+          sourceId: entry.id,
+          sourceKey: `ws_mov:${entry.sourceKey}`,
+          reason: `${entry.category}: ${entry.reason}`,
+          postToGl,
+          allowNegativeOverride: movementType === 'waste_disposal' || movementType === 'stock_count_shortage',
+          negativeOverrideReason: 'ثبت ضایعات/کسری تأییدشده',
+        },
+        actor,
+        txClient ? { txClient } : undefined
+      );
+      outboundMovementId = movRes.movement.id;
+      journalVoucherId = movRes.movement.journalVoucherId || null;
+      journalVoucherNo = movRes.movement.journalVoucherNo || null;
+    }
+
+    if (!txClient) {
+      const target = localOps.wasteSurplus.find((x) => x.id === entryId)!;
+      target.status = 'approved';
+      target.inventoryMovementId = outboundMovementId;
+      target.transferInMovementId = inboundMovementId;
+      target.journalVoucherId = journalVoucherId;
+      target.journalVoucherNo = journalVoucherNo;
+      target.approvedBy = actorStr;
+      target.approvedAt = nowIso;
+      return target;
+    }
+
+    await txClient.query(
+      `UPDATE acc_waste_surplus_ledger
+       SET status = 'approved',
+           inventory_movement_id = $1,
+           transfer_in_movement_id = $2,
+           journal_voucher_id = $3,
+           journal_voucher_no = $4,
+           approved_by = $5,
+           approved_at = NOW()
+       WHERE id = $6 AND branch_id = $7`,
+      [
+        outboundMovementId,
+        inboundMovementId,
+        journalVoucherId,
+        journalVoucherNo,
+        actorStr,
+        entryId,
+        branchId,
+      ]
+    );
+
+    return {
+      ...entry,
+      status: 'approved',
+      inventoryMovementId: outboundMovementId,
+      transferInMovementId: inboundMovementId,
       journalVoucherId,
       journalVoucherNo,
-      actorStr,
-      entryId,
-      branchId,
-    ]
-  );
-
-  return {
-    ...entry,
-    status: 'approved',
-    inventoryMovementId: outboundMovementId,
-    transferInMovementId: inboundMovementId,
-    journalVoucherId,
-    journalVoucherNo,
-    approvedBy: actorStr,
-    approvedAt: nowIso,
+      approvedBy: actorStr,
+      approvedAt: nowIso,
+    };
   };
+
+  if (!pg || !pool) {
+    const snap = snapshotLocalOpsAndAccounting();
+    try {
+      return await runSteps();
+    } catch (err) {
+      restoreLocalOpsAndAccounting(snap);
+      throw err;
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const lockRes = await client.query(
+      `SELECT status FROM acc_waste_surplus_ledger WHERE id = $1 AND branch_id = $2 FOR UPDATE`,
+      [entryId, branchId]
+    );
+    if (!lockRes.rowCount) throw new Error('رکورد مازاد/ضایعات یافت نشد.');
+    if (lockRes.rows[0].status === 'approved') {
+      await client.query('COMMIT');
+      return entry;
+    }
+    if (lockRes.rows[0].status === 'reversed') {
+      throw new Error('این سند برگشت خورده است و قابل تأیید مجدد نیست.');
+    }
+    const result = await runSteps(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function reverseWasteSurplusEntry(
@@ -4173,6 +4306,9 @@ export async function createWasteSaleInvoice(
       actor
     );
 
+    const actualLineCogsRial = roundRial(movRes.movement.totalCostRial || lineCogsRial);
+    const actualUnitCogsRial = qty > 0 ? roundRial(actualLineCogsRial / qty) : unitCogsRial;
+
     computedLines.push({
       lineId,
       itemKind,
@@ -4188,8 +4324,8 @@ export async function createWasteSaleInvoice(
       vatRatePercent,
       vatAmountRial,
       lineTotalRial,
-      unitCogsRial,
-      lineCogsRial,
+      unitCogsRial: actualUnitCogsRial,
+      lineCogsRial: actualLineCogsRial,
       inventoryMovementId: movRes.movement.id,
     });
 
@@ -4198,7 +4334,7 @@ export async function createWasteSaleInvoice(
     netBeforeVatRial += lineNetRial;
     vatTotalRial += vatAmountRial;
     payableTotalRial += lineTotalRial;
-    totalCogsRial += lineCogsRial;
+    totalCogsRial += actualLineCogsRial;
   }
 
   const grossProfitRial = netBeforeVatRial - totalCogsRial;
@@ -4216,13 +4352,13 @@ export async function createWasteSaleInvoice(
       : paymentMethod === 'credit'
         ? findAccountByCodeOrId(accounts, null, ['1201', '1101'])
         : findAccountByCodeOrId(accounts, null, ['1102', '1101']);
-  const revenueAcc = findAccountByCodeOrId(accounts, null, ['6102', '6101', '6201']);
+  const revenueAcc = findAccountByCodeOrId(accounts, null, ['5101', '5102', '5103', '5201']);
   const vatOutAcc = findAccountByCodeOrId(accounts, taxSettings.vatOutputAccountId, ['3204', '3203', '3102']);
-  const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['7101', '7102']);
+  const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['6101', '6102']);
   const invAcc = findAccountByCodeOrId(
     accounts,
     invSettings.inventoryFinishedAccountId || invSettings.inventoryRawAccountId,
-    ['1302', '1301']
+    ['1303', '1301']
   );
 
   const glLines: Array<{
@@ -4501,6 +4637,7 @@ export async function getProductionSalesWasteReconciliation(branchId: string, pe
   };
   const byDepartment = new Map<string, { departmentName: string; wasteRial: number; surplusRial: number; shortageRial: number }>();
 
+  let approvedExpenseWasteLossRial = 0;
   for (const e of entries.filter((x) => x.status === 'approved')) {
     if (!byCategory[e.category]) {
       byCategory[e.category] = { count: 0, qty: 0, valueRial: 0 };
@@ -4508,11 +4645,22 @@ export async function getProductionSalesWasteReconciliation(branchId: string, pe
     byCategory[e.category].count += 1;
     byCategory[e.category].qty += e.qty;
     byCategory[e.category].valueRial += e.totalValueRial;
+    const isConversion =
+      e.disposition === 'dispose_sellable_waste' || e.disposition === 'convert_to_product';
+    if (
+      !isConversion &&
+      (e.category === 'workshop_waste' ||
+        e.category === 'customer_return_waste' ||
+        e.category === 'production_shortage' ||
+        e.category === 'accidental_production_waste')
+    ) {
+      approvedExpenseWasteLossRial += e.totalValueRial;
+    }
     const deptKey = e.departmentName || 'عمومی / بدون دپارتمان';
     const d = byDepartment.get(deptKey) || { departmentName: deptKey, wasteRial: 0, surplusRial: 0, shortageRial: 0 };
     if (e.category === 'eod_surplus' || e.category === 'return_to_production') d.surplusRial += e.totalValueRial;
     else if (e.category === 'production_shortage') d.shortageRial += e.totalValueRial;
-    else d.wasteRial += e.totalValueRial;
+    else if (!isConversion) d.wasteRial += e.totalValueRial;
     byDepartment.set(deptKey, d);
   }
 
@@ -4528,10 +4676,7 @@ export async function getProductionSalesWasteReconciliation(branchId: string, pe
     byDepartment: Array.from(byDepartment.values()),
     productionReceiptValueRial: productionReceiptValue,
     soldCogsValueRial: posSoldCogsValue,
-    totalApprovedWasteLossRial:
-      byCategory.workshop_waste.valueRial +
-      byCategory.customer_return_waste.valueRial +
-      byCategory.production_shortage.valueRial,
+    totalApprovedWasteLossRial: approvedExpenseWasteLossRial,
     totalRestockedSurplusRial:
       byCategory.eod_surplus.valueRial + byCategory.return_to_production.valueRial,
   };
@@ -4794,8 +4939,20 @@ async function recalculateShiftTotals(
   let returnsCash = 0;
   let partialReturnsCashOut = 0;
 
+  const parentWithPartialReturns = new Set<string>();
   for (const inv of invoices) {
-    if (inv.status === 'finalized') {
+    if (inv.returnType === 'partial' && inv.originalInvoiceId && (inv.status === 'returned' || inv.status === 'voided')) {
+      parentWithPartialReturns.add(inv.originalInvoiceId);
+    }
+  }
+
+  for (const inv of invoices) {
+    const isFullyPartiallyReturnedParent =
+      inv.status === 'returned' &&
+      !inv.originalInvoiceId &&
+      ((inv.childReturnIds && inv.childReturnIds.length > 0) || parentWithPartialReturns.has(inv.id));
+
+    if (inv.status === 'finalized' || isFullyPartiallyReturnedParent) {
       for (const p of inv.payments) {
         if (p.method === 'cash') cashSales += p.amountRial;
         else if (p.method === 'pos') posSales += p.amountRial;
@@ -5052,7 +5209,7 @@ function mapPosInvoiceRow(r: any): PosInvoiceRecord {
 
 export interface ListPosInvoicesFilters {
   status?: PosInvoiceRecord['status'];
-  sourceSystem?: PosInvoiceSourceSystem | 'all';
+  sourceSystem?: PosInvoiceSourceSystem | 'erp' | 'all';
   shiftId?: string;
   saleDate?: string;
   fromDate?: string;
@@ -5089,7 +5246,11 @@ export async function listPosInvoicesPaged(
       }));
     if (filters?.status) rows = rows.filter((i) => i.status === filters.status);
     if (filters?.sourceSystem && filters.sourceSystem !== 'all') {
-      rows = rows.filter((i) => (i.sourceSystem || 'erp_pos') === filters.sourceSystem);
+      if (filters.sourceSystem === 'erp') {
+        rows = rows.filter((i) => (i.sourceSystem || 'erp_pos') !== 'sepidar');
+      } else {
+        rows = rows.filter((i) => (i.sourceSystem || 'erp_pos') === filters.sourceSystem);
+      }
     }
     if (filters?.shiftId) rows = rows.filter((i) => i.shiftId === filters.shiftId);
     if (filters?.saleDate) rows = rows.filter((i) => i.saleDate === normalizeAccountingJalaliDate(filters.saleDate!));
@@ -5131,8 +5292,14 @@ export async function listPosInvoicesPaged(
     where.push(`status = $${params.length}`);
   }
   if (filters?.sourceSystem && filters.sourceSystem !== 'all') {
-    params.push(filters.sourceSystem);
-    where.push(`COALESCE(source_system, 'erp_pos') = $${params.length}`);
+    if (filters.sourceSystem === 'erp') {
+      where.push(`COALESCE(source_system, 'erp_pos') <> 'sepidar'`);
+    } else if (filters.sourceSystem === 'erp_pos') {
+      where.push(`COALESCE(source_system, 'erp_pos') NOT IN ('sepidar', 'online_store')`);
+    } else {
+      params.push(filters.sourceSystem);
+      where.push(`source_system = $${params.length}`);
+    }
   }
   if (filters?.shiftId) {
     params.push(filters.shiftId);
@@ -5195,12 +5362,156 @@ export async function listPosInvoicesPaged(
   }
 
   const res = await runner.query(sql, dataParams);
+  const mappedInvoices = res.rows.map(mapPosInvoiceRow);
+  const invoices = await enrichSepidarInvoiceLineNames(runner, branchId, mappedInvoices);
   return {
-    invoices: res.rows.map(mapPosInvoiceRow),
+    invoices,
     totalCount,
     page,
     pageSize,
   };
+}
+
+function isPlaceholderSepidarProductName(name: unknown): boolean {
+  const s = String(name || '').trim();
+  return !s || s === 'کالای سپیدار' || s.startsWith('کالای سپیدار ');
+}
+
+function extractSepidarItemRefFromLine(ln: {
+  productId?: string;
+  productCode?: string;
+  productName?: string;
+}): string {
+  const pid = String(ln.productId || '').trim();
+  const pidMatch = pid.match(/^sep-(?:item|prod)-(.+)$/i);
+  if (pidMatch?.[1]) return pidMatch[1].trim();
+  const pname = String(ln.productName || '').trim();
+  const nameMatch = pname.match(/^کالای سپیدار\s*#?(\S+)$/);
+  if (nameMatch?.[1]) return nameMatch[1].trim();
+  const code = String(ln.productCode || '').trim();
+  if (code && code !== 'SEP') return code;
+  return '';
+}
+
+async function enrichSepidarInvoiceLineNames(
+  runner: Pool | PoolClient,
+  branchId: string,
+  invoices: PosInvoiceRecord[]
+): Promise<PosInvoiceRecord[]> {
+  const itemRefs = new Set<string>();
+  const productIds = new Set<string>();
+
+  for (const inv of invoices) {
+    for (const ln of inv.lines || []) {
+      if (!isPlaceholderSepidarProductName(ln.productName)) continue;
+      const pid = String(ln.productId || '').trim();
+      if (pid && !pid.startsWith('sep-item-')) productIds.add(pid);
+      const ref = extractSepidarItemRefFromLine(ln);
+      if (ref) itemRefs.add(ref);
+    }
+  }
+
+  if (itemRefs.size === 0 && productIds.size === 0) return invoices;
+
+  const stagingBySourceId = new Map<string, { title: string; code: string; erpRecordId: string | null }>();
+  if (itemRefs.size > 0) {
+    try {
+      const refRes = await runner.query<{
+        source_id: string;
+        erp_record_id: string | null;
+        title: string | null;
+        name: string | null;
+        code: string | null;
+      }>(
+        `SELECT
+           source_id,
+           erp_record_id,
+           NULLIF(TRIM(COALESCE(payload_json->>'Title', '')), '') AS title,
+           NULLIF(TRIM(COALESCE(payload_json->>'Name', '')), '') AS name,
+           NULLIF(TRIM(COALESCE(payload_json->>'Code', '')), '') AS code
+         FROM sepidar_staging_records
+         WHERE branch_id = $1 AND entity_type = 'item' AND source_id = ANY($2::text[])`,
+        [branchId, Array.from(itemRefs)]
+      );
+      for (const r of refRes.rows) {
+        const sid = String(r.source_id || '').trim();
+        if (!sid) continue;
+        const erpId = r.erp_record_id ? String(r.erp_record_id).trim() : null;
+        if (erpId) productIds.add(erpId);
+        stagingBySourceId.set(sid, {
+          title: String(r.title || r.name || '').trim(),
+          code: String(r.code || '').trim(),
+          erpRecordId: erpId,
+        });
+      }
+    } catch {
+      // Non-fatal: table may not exist on fresh setups without Sepidar staging
+    }
+  }
+
+  const productNameById = new Map<string, { name: string; code: string }>();
+  const productNameBySepidarId = new Map<string, { name: string; code: string }>();
+  if (productIds.size > 0 || itemRefs.size > 0) {
+    try {
+      const prodRes = await runner.query<{
+        record_id: string;
+        name: string | null;
+        code: string | null;
+        account_id: string | null;
+        sep_id: string | null;
+      }>(
+        `SELECT
+           record_id,
+           NULLIF(TRIM(COALESCE(data->>'name', '')), '') AS name,
+           NULLIF(TRIM(COALESCE(data->>'code', '')), '') AS code,
+           NULLIF(TRIM(COALESCE(data->>'accountId', '')), '') AS account_id,
+           NULLIF(TRIM(COALESCE(data->>'sepidarSourceId', '')), '') AS sep_id
+         FROM app_collection_records
+         WHERE collection_key = 'products'
+           AND (
+             record_id = ANY($1::text[])
+             OR COALESCE(data->>'sepidarSourceId', '') = ANY($2::text[])
+           )`,
+        [Array.from(productIds), Array.from(itemRefs)]
+      );
+      for (const r of prodRes.rows) {
+        const nm = String(r.name || '').trim();
+        if (!nm || isPlaceholderSepidarProductName(nm)) continue;
+        const cd = String(r.account_id || r.code || '').trim();
+        productNameById.set(String(r.record_id), { name: nm, code: cd });
+        if (r.sep_id) productNameBySepidarId.set(String(r.sep_id), { name: nm, code: cd });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return invoices.map((inv) => {
+    let changed = false;
+    const nextLines = (inv.lines || []).map((ln) => {
+      if (!isPlaceholderSepidarProductName(ln.productName)) return ln;
+      const pid = String(ln.productId || '').trim();
+      const ref = extractSepidarItemRefFromLine(ln);
+      const stg = ref ? stagingBySourceId.get(ref) : undefined;
+      const prod =
+        (pid ? productNameById.get(pid) : undefined) ||
+        (stg?.erpRecordId ? productNameById.get(stg.erpRecordId) : undefined) ||
+        (ref ? productNameBySepidarId.get(ref) : undefined);
+
+      const resolvedName = prod?.name || (stg?.title && !isPlaceholderSepidarProductName(stg.title) ? stg.title : '');
+      if (!resolvedName) return ln;
+      changed = true;
+      const existingCode = String(ln.productCode || '').trim();
+      const nextCode =
+        !existingCode || existingCode === 'SEP' ? prod?.code || stg?.code || existingCode : existingCode;
+      return {
+        ...ln,
+        productName: resolvedName,
+        productCode: nextCode || ln.productCode,
+      };
+    });
+    return changed ? { ...inv, lines: nextLines } : inv;
+  });
 }
 
 export async function listPosInvoices(
@@ -6388,6 +6699,137 @@ async function syncPosInvoiceToTreasuryReceipt(
   }
 }
 
+async function cancelPosTreasuryReceipt(
+  branchId: string,
+  invoiceId: string,
+  reason: string,
+  actor?: AuthUserLike
+): Promise<void> {
+  if (!isPostgresModeActive()) return;
+  try {
+    const { pg, pool } = await getOpsPool(branchId);
+    if (!pg || !pool) return;
+    const receiptId = `trec-pos-${invoiceId}`;
+    const existing = await getSingleCollectionRecordFromPg<Record<string, unknown>>(
+      pool,
+      'treasuryReceipts',
+      receiptId
+    );
+    if (!existing) return;
+    const updated: Record<string, unknown> = {
+      ...existing,
+      status: 'cancelled',
+      description: `${String(existing.description || '')} | ابطال/مرجوعی کامل: ${reason}`.slice(0, 500),
+      cancelledAt: new Date().toISOString(),
+      cancelledBy: actor?.username || 'system-pos',
+    };
+    const treasuryVersion = await getCollectionVersionFromPg(pool, 'treasuryReceipts');
+    const systemActor: AuthUserLike = {
+      id: actor?.id || 'system-pos',
+      username: actor?.username || 'system-pos',
+      fullName: actor?.fullName || 'صندوق فروش سریع',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const syncRes = await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      treasuryVersion > 0 ? { treasuryReceipts: treasuryVersion } : {},
+      undefined,
+      {
+        treasuryReceipts: {
+          upserts: [{ id: receiptId, data: updated }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+    if (syncRes.ok) {
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['treasuryReceipts'],
+        versions: syncRes.versions,
+        actorUsername: actor?.username,
+      });
+    }
+  } catch (err: any) {
+    console.warn('[ERP][pos_void_return] Non-fatal treasury receipt cancel error:', err?.message || err);
+  }
+}
+
+async function syncPosPartialReturnTreasuryPayment(
+  branchId: string,
+  periodId: string,
+  parentInv: PosInvoiceRecord,
+  retInv: PosInvoiceRecord,
+  refundMethod: 'cash' | 'bank_transfer' | 'pos' | 'credit_note',
+  actor?: AuthUserLike
+): Promise<void> {
+  if (!isPostgresModeActive() || refundMethod === 'credit_note' || roundRial(retInv.paidTotal) <= 0) return;
+  try {
+    const { pg, pool } = await getOpsPool(branchId);
+    if (!pg || !pool) return;
+    const paymentId = `tpay-posret-${retInv.id}`;
+    const paymentVersion = await getCollectionVersionFromPg(pool, 'treasuryPayments');
+    const methodMapped = refundMethod === 'bank_transfer' ? 'bank_transfer' : refundMethod === 'pos' ? 'card' : 'cash';
+    const paymentRecord: Record<string, unknown> = {
+      id: paymentId,
+      periodId,
+      paymentNo: `REF-${retInv.invoiceNo}`,
+      date: retInv.saleDate,
+      time: retInv.saleTime || undefined,
+      beneficiaryType: 'customer',
+      beneficiaryId: parentInv.customerId || undefined,
+      beneficiaryName: parentInv.customerName || 'مشتری عمومی',
+      method: methodMapped,
+      amount: roundRial(retInv.paidTotal),
+      linkedInvoiceNo: parentInv.invoiceNo,
+      linkedAccountingVoucherId: retInv.receiptVoucherId || undefined,
+      category: 'استرداد وجه مرجوعی صندوق (POS)',
+      description: `استرداد وجه مرجوعی جزئی ${retInv.invoiceNo} از فاکتور ${parentInv.invoiceNo}: ${retInv.reason || ''}`.slice(0, 500),
+      registeredBy: actor?.fullName || actor?.username || 'صندوق فروش سریع',
+      status: 'confirmed',
+      createdAt: retInv.createdAt || new Date().toISOString(),
+    };
+    const systemActor: AuthUserLike = {
+      id: actor?.id || 'system-pos',
+      username: actor?.username || 'system-pos',
+      fullName: actor?.fullName || 'صندوق فروش سریع',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const syncRes = await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      paymentVersion > 0 ? { treasuryPayments: paymentVersion } : {},
+      undefined,
+      {
+        treasuryPayments: {
+          upserts: [{ id: paymentId, data: paymentRecord }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+    if (syncRes.ok) {
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['treasuryPayments'],
+        versions: syncRes.versions,
+        actorUsername: actor?.username,
+      });
+    }
+  } catch (err: any) {
+    console.warn('[ERP][pos_partial_return] Non-fatal treasury refund sync error:', err?.message || err);
+  }
+}
+
 /**
  * Voids or returns (FULL or PARTIAL) a finalized POS invoice with mandatory reason & full audit history.
  * NEVER physically deletes any invoice.
@@ -6539,95 +6981,386 @@ export async function voidOrReturnPosInvoice(
     const retId = genId('posret');
     const retNo = `RET-${String(all.filter((x) => x.originalInvoiceId).length + 1).padStart(5, '0')}`;
     const retDesc = `مرجوعی جزئی (${retNo}) از فاکتور ${inv.invoiceNo}: ${reason}`;
+    const refundMethod = payload.refundMethod || 'cash';
 
-    // 1) Proportional Sale Return + VAT reversal voucher
-    const saleRetLines: Array<{
-      accountId: string;
-      subledgerId?: string | null;
-      debit: number;
-      credit: number;
-      description: string;
-    }> = [];
-    if (totalRetExclVat > 0) {
-      saleRetLines.push({ accountId: revAcc.id, debit: totalRetExclVat, credit: 0, description: retDesc });
+    // Check if parent invoice is now 100% returned across all lines
+    const previewReturnedMap: Record<string, number> = { ...prevReturnedMap };
+    for (const r of retLinesComputed) {
+      previewReturnedMap[r.origLine.lineId] = Number(
+        ((previewReturnedMap[r.origLine.lineId] || 0) + r.retQty).toFixed(4)
+      );
     }
-    if (totalRetVat > 0 && vatOutputAcc) {
-      saleRetLines.push({
-        accountId: vatOutputAcc.id,
-        debit: totalRetVat,
-        credit: 0,
-        description: `برگشت مالیات ارزش افزوده مرجوعی جزئی ${retNo}`,
-      });
-    }
-    if (totalRetNet > 0) {
-      saleRetLines.push({
-        accountId: arAcc.id,
-        subledgerId: custSubId,
-        debit: 0,
-        credit: totalRetNet,
-        description: retDesc,
-      });
-    }
+    const allReturned = inv.lines.every(
+      (l) => Number((previewReturnedMap[l.lineId] || 0).toFixed(4)) >= Number(l.qty.toFixed(4)) - 0.0001
+    );
+    const nextChildIds = [...(inv.childReturnIds || []), retId];
+    const nextParentStatus: PosInvoiceRecord['status'] = allReturned ? 'returned' : 'finalized';
+    const nextParentHistory = [
+      ...inv.history,
+      { action: allReturned ? 'returned' : 'partial_return', actor: actorStr, at: nowIso, reason: `${retNo}: ${reason}` },
+    ];
 
-    let saleVoucherId: string | null = null;
-    let saleVoucherNo: string | null = null;
-    if (saleRetLines.length >= 2) {
-      const { voucher } = await createOrUpdateJournalVoucher(
-        branchId,
-        periodId,
-        {
-          voucherDate: revDate,
-          effectiveDate: revDate,
-          voucherType: 'normal',
+    const runPartialReturnBody = async (txClient?: PoolClient) => {
+      // 1) Proportional Sale Return + VAT reversal voucher
+      const saleRetLines: Array<{
+        accountId: string;
+        subledgerId?: string | null;
+        debit: number;
+        credit: number;
+        description: string;
+      }> = [];
+      if (totalRetExclVat > 0) {
+        saleRetLines.push({ accountId: revAcc.id, debit: totalRetExclVat, credit: 0, description: retDesc });
+      }
+      if (totalRetVat > 0 && vatOutputAcc) {
+        saleRetLines.push({
+          accountId: vatOutputAcc.id,
+          debit: totalRetVat,
+          credit: 0,
+          description: `برگشت مالیات ارزش افزوده مرجوعی جزئی ${retNo}`,
+        });
+      }
+      if (totalRetNet > 0) {
+        saleRetLines.push({
+          accountId: arAcc.id,
+          subledgerId: custSubId,
+          debit: 0,
+          credit: totalRetNet,
           description: retDesc,
-          referenceNo: retNo,
-          sourceSystem: 'erp',
-          sourceType: 'pos_partial_return_sale',
-          sourceDocumentId: retId,
-          sourceKey: `pos_gl_pret_sale:${retId}`,
-          lines: saleRetLines,
-        },
-        actor
-      );
-      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-        allowSameUserSystemPost: true,
-      });
-      saleVoucherId = posted.id;
-      saleVoucherNo = String(posted.voucherNo);
-    }
+        });
+      }
 
-    // 2) Proportional COGS reversal:
-    // Only reverse a daily GL COGS voucher if the original legacy invoice actually had one;
-    // otherwise record a negative operational `pos_return` row in `acc_daily_cogs_ledger`.
-    let cogsVoucherId: string | null = null;
-    let cogsVoucherNo: string | null = null;
-    if (inv.cogsVoucherId && totalRetCogs > 0 && cogsAcc && invFinAcc) {
-      const { voucher } = await createOrUpdateJournalVoucher(
+      let saleVoucherId: string | null = null;
+      let saleVoucherNo: string | null = null;
+      if (saleRetLines.length >= 2) {
+        const { voucher } = await createOrUpdateJournalVoucher(
+          branchId,
+          periodId,
+          {
+            voucherDate: revDate,
+            effectiveDate: revDate,
+            voucherType: 'normal',
+            description: retDesc,
+            referenceNo: retNo,
+            sourceSystem: 'erp',
+            sourceType: 'pos_partial_return_sale',
+            sourceDocumentId: retId,
+            sourceKey: `pos_gl_pret_sale:${retId}`,
+            lines: saleRetLines,
+          },
+          actor,
+          { txClient }
+        );
+        const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+          allowSameUserSystemPost: true,
+          txClient,
+        });
+        saleVoucherId = posted.id;
+        saleVoucherNo = String(posted.voucherNo);
+      }
+
+      // 2) Proportional COGS reversal
+      let cogsVoucherId: string | null = null;
+      let cogsVoucherNo: string | null = null;
+      if (inv.cogsVoucherId && totalRetCogs > 0 && cogsAcc && invFinAcc) {
+        const { voucher } = await createOrUpdateJournalVoucher(
+          branchId,
+          periodId,
+          {
+            voucherDate: revDate,
+            effectiveDate: revDate,
+            voucherType: 'normal',
+            description: `برگشت بهای تمام‌شده مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
+            referenceNo: retNo,
+            sourceSystem: 'erp',
+            sourceType: 'pos_partial_return_cogs',
+            sourceDocumentId: retId,
+            sourceKey: `pos_gl_pret_cogs:${retId}`,
+            lines: [
+              { accountId: invFinAcc.id, debit: totalRetCogs, credit: 0, description: retDesc },
+              { accountId: cogsAcc.id, debit: 0, credit: totalRetCogs, description: retDesc },
+            ],
+          },
+          actor,
+          { txClient }
+        );
+        const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+          allowSameUserSystemPost: true,
+          txClient,
+        });
+        cogsVoucherId = posted.id;
+        cogsVoucherNo = String(posted.voucherNo);
+      }
+
+      // 3) Refund voucher (unless credit_note reduces customer AR directly)
+      let receiptVoucherId: string | null = null;
+      let receiptVoucherNo: string | null = null;
+      const retPayments: PosPaymentEntry[] = [];
+      if (totalRetNet > 0 && refundMethod !== 'credit_note') {
+        const refundAcc = refundMethod === 'bank_transfer' ? bankAcc : refundMethod === 'pos' ? posAcc || bankAcc : cashAcc;
+        const refundSubId =
+          refundMethod === 'bank_transfer' ? bankSubId : refundMethod === 'pos' ? posSubId : cashSubId;
+        retPayments.push({
+          paymentId: genId('ppay'),
+          method: refundMethod === 'pos' ? 'pos' : refundMethod === 'bank_transfer' ? 'bank_transfer' : 'cash',
+          amountRial: totalRetNet,
+        });
+        const { voucher } = await createOrUpdateJournalVoucher(
+          branchId,
+          periodId,
+          {
+            voucherDate: revDate,
+            effectiveDate: revDate,
+            voucherType: 'normal',
+            description: `استرداد وجه مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
+            referenceNo: retNo,
+            sourceSystem: 'erp',
+            sourceType: 'pos_partial_return_refund',
+            sourceDocumentId: retId,
+            sourceKey: `pos_gl_pret_refund:${retId}`,
+            lines: [
+              { accountId: arAcc.id, subledgerId: custSubId, debit: totalRetNet, credit: 0, description: retDesc },
+              { accountId: refundAcc.id, subledgerId: refundSubId, debit: 0, credit: totalRetNet, description: retDesc },
+            ],
+          },
+          actor,
+          { txClient }
+        );
+        const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+          allowSameUserSystemPost: true,
+          txClient,
+        });
+        receiptVoucherId = posted.id;
+        receiptVoucherNo = String(posted.voucherNo);
+      }
+
+      // 4) Inventory return movement (+ queue for waste disposition)
+      for (const r of retLinesComputed) {
+        await postInventoryMovement(
+          branchId,
+          periodId,
+          {
+            movementType: 'sale_return',
+            itemKind: 'product',
+            itemId: r.origLine.productId,
+            itemCode: r.origLine.productCode,
+            itemName: r.origLine.productName,
+            warehouseId: inv.warehouseId,
+            qty: r.retBaseQty,
+            unit: r.origLine.unit,
+            unitCostRial: r.origLine.unitCogsRial,
+            effectiveDate: revDate,
+            sourceType: 'pos_partial_return',
+            sourceId: retId,
+            sourceKey: `pos_pret_mov:${retId}:${r.origLine.lineId}`,
+            reason: retDesc,
+            postToGl: false,
+          },
+          actor,
+          { txClient }
+        );
+
+        await createWasteSurplusEntry(
+          branchId,
+          periodId,
+          {
+            category: 'customer_return_waste',
+            disposition: r.isDamagedWaste ? 'dispose_waste' : 'restock_usable',
+            itemKind: 'product',
+            itemId: r.origLine.productId,
+            itemCode: r.origLine.productCode,
+            itemName: r.origLine.productName,
+            warehouseId: inv.warehouseId,
+            qty: r.retBaseQty,
+            unit: r.origLine.unit,
+            effectiveDate: revDate,
+            reason: `برگشت از فروش جزئی ${retNo} از فاکتور ${inv.invoiceNo}: ${reason}`,
+            unitCostRial: r.origLine.unitCogsRial,
+            sourceKey: `pos_pret_waste:${retId}:${r.origLine.lineId}`,
+            autoApprove: false,
+          },
+          actor,
+          { txClient }
+        );
+      }
+
+      const childReturnInvoice: PosInvoiceRecord = {
+        id: retId,
+        invoiceNo: retNo,
         branchId,
         periodId,
-        {
-          voucherDate: revDate,
-          effectiveDate: revDate,
-          voucherType: 'normal',
-          description: `برگشت بهای تمام‌شده مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
-          referenceNo: retNo,
-          sourceSystem: 'erp',
-          sourceType: 'pos_partial_return_cogs',
-          sourceDocumentId: retId,
-          sourceKey: `pos_gl_pret_cogs:${retId}`,
-          lines: [
-            { accountId: invFinAcc.id, debit: totalRetCogs, credit: 0, description: retDesc },
-            { accountId: cogsAcc.id, debit: 0, credit: totalRetCogs, description: retDesc },
-          ],
-        },
-        actor
-      );
-      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-        allowSameUserSystemPost: true,
-      });
-      cogsVoucherId = posted.id;
-      cogsVoucherNo = String(posted.voucherNo);
+        shiftId: inv.shiftId,
+        status: 'returned',
+        saleDate: revDate,
+        saleTime: new Date().toTimeString().slice(0, 5),
+        isWalkIn: inv.isWalkIn,
+        customerId: inv.customerId,
+        customerCode: inv.customerCode,
+        customerName: inv.customerName,
+        cashierId: actorStr,
+        cashierName: actorStr,
+        warehouseId: inv.warehouseId,
+        lines: retLinesComputed.map((r) => ({
+          ...r.origLine,
+          qty: r.retQty,
+          baseStockQty: r.retBaseQty,
+          lineGross: r.retGross,
+          lineDiscount: r.retDiscount,
+          taxableBase: r.retTaxableBase,
+          exemptBase: r.retExemptBase,
+          vatAmount: r.retVat,
+          lineNet: r.retNet,
+          lineCogsRial: r.retCogs,
+        })),
+        payments: retPayments,
+        grossTotal: totalRetGross,
+        discountTotal: totalRetDiscount,
+        invoiceDiscountRial: 0,
+        taxableTotal: totalRetTaxable,
+        exemptTotal: totalRetExempt,
+        vatTotal: totalRetVat,
+        netTotal: totalRetNet,
+        paidTotal: refundMethod === 'credit_note' ? 0 : totalRetNet,
+        cashReceivedRial: 0,
+        changeDueRial: 0,
+        creditBalanceRial: refundMethod === 'credit_note' ? totalRetNet : 0,
+        totalCogsRial: totalRetCogs,
+        vatRateSnapshot: inv.vatRateSnapshot,
+        originalInvoiceId: inv.id,
+        returnType: 'partial',
+        returnedQtyMap: {},
+        childReturnIds: [],
+        reason,
+        notes: retDesc,
+        saleVoucherId,
+        saleVoucherNo,
+        cogsVoucherId,
+        cogsVoucherNo,
+        receiptVoucherId,
+        receiptVoucherNo,
+        sourceKey: `pos_partial_return:${retId}`,
+        history: [{ action: 'partial_return', actor: actorStr, at: nowIso, reason }],
+        createdBy: actorStr,
+        updatedBy: actorStr,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (!txClient) {
+        localOps.posInvoices.unshift(childReturnInvoice);
+        const target = localOps.posInvoices.find((i) => i.id === invoiceId)!;
+        target.status = nextParentStatus;
+        target.returnType = allReturned ? 'full' : 'partial';
+        target.returnedQtyMap = previewReturnedMap;
+        target.childReturnIds = nextChildIds;
+        target.history = nextParentHistory;
+        target.updatedBy = actorStr;
+        target.updatedAt = nowIso;
+      } else {
+        await txClient.query(
+          `INSERT INTO pos_invoices (
+             id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
+             is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
+             warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
+             taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
+             change_due_rial, credit_balance_rial, total_cogs_rial, vat_rate_snapshot,
+             original_invoice_id, return_type, reason, notes,
+             sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
+             receipt_voucher_id, receipt_voucher_no, source_key, history_json,
+             created_by, updated_by, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,'returned',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
+                     $17,$18,0,$19,$20,$21,$22,$23,0,0,$24,$25,$26,$27,'partial',$28,$29,$30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38,$38,NOW(),NOW())`,
+          [
+            childReturnInvoice.id,
+            childReturnInvoice.invoiceNo,
+            branchId,
+            periodId,
+            childReturnInvoice.shiftId,
+            childReturnInvoice.saleDate,
+            childReturnInvoice.saleTime,
+            childReturnInvoice.isWalkIn,
+            childReturnInvoice.customerId,
+            childReturnInvoice.customerCode,
+            childReturnInvoice.customerName,
+            childReturnInvoice.cashierId,
+            childReturnInvoice.cashierName,
+            childReturnInvoice.warehouseId,
+            JSON.stringify(childReturnInvoice.lines),
+            JSON.stringify(childReturnInvoice.payments),
+            childReturnInvoice.grossTotal,
+            childReturnInvoice.discountTotal,
+            childReturnInvoice.taxableTotal,
+            childReturnInvoice.exemptTotal,
+            childReturnInvoice.vatTotal,
+            childReturnInvoice.netTotal,
+            childReturnInvoice.paidTotal,
+            childReturnInvoice.creditBalanceRial,
+            childReturnInvoice.totalCogsRial,
+            childReturnInvoice.vatRateSnapshot,
+            childReturnInvoice.originalInvoiceId,
+            childReturnInvoice.reason,
+            childReturnInvoice.notes,
+            childReturnInvoice.saleVoucherId,
+            childReturnInvoice.saleVoucherNo,
+            childReturnInvoice.cogsVoucherId,
+            childReturnInvoice.cogsVoucherNo,
+            childReturnInvoice.receiptVoucherId,
+            childReturnInvoice.receiptVoucherNo,
+            childReturnInvoice.sourceKey,
+            JSON.stringify(childReturnInvoice.history),
+            actorStr,
+          ]
+        );
+        await txClient.query(
+          `UPDATE pos_invoices
+           SET status = $1, return_type = $2, returned_qty_map = $3::jsonb,
+               child_return_ids = $4::jsonb, history_json = $5::jsonb,
+               updated_by = $6, updated_at = NOW()
+           WHERE id = $7 AND branch_id = $8`,
+          [
+            nextParentStatus,
+            allReturned ? 'full' : 'partial',
+            JSON.stringify(previewReturnedMap),
+            JSON.stringify(nextChildIds),
+            JSON.stringify(nextParentHistory),
+            actorStr,
+            invoiceId,
+            branchId,
+          ]
+        );
+      }
+
+      if (inv.shiftId) {
+        await recalculateShiftTotals(branchId, periodId, inv.shiftId, { txClient });
+      }
+      return childReturnInvoice;
+    };
+
+    const { pg, pool } = await getOpsPool(branchId);
+    let childReturnInvoice: PosInvoiceRecord;
+    if (!pg || !pool) {
+      const snap = snapshotLocalOpsAndAccounting();
+      try {
+        childReturnInvoice = await runPartialReturnBody(undefined);
+      } catch (err) {
+        restoreLocalOpsAndAccounting(snap);
+        throw err;
+      }
+    } else {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        childReturnInvoice = await runPartialReturnBody(client);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
     }
+
+    // Post-commit operational syncs (daily COGS ledger, treasury refund, cashback clawback, projections)
     try {
       const { recordDailyProvisionalCogsEntry } = await import('./monthlyCogsRepo.ts');
       for (const rln of retLinesComputed) {
@@ -6647,8 +7380,8 @@ export async function voidOrReturnPosInvoice(
             qty: -Math.abs(rln.retBaseQty),
             provisionalUnitCostRial: roundRial(rln.origLine.unitCogsRial || 0),
             provisionalTotalCogsRial: -Math.abs(roundRial(rln.retCogs || 0)),
-            legacyDailyVoucherId: cogsVoucherId,
-            legacyDailyVoucherNo: cogsVoucherNo,
+            legacyDailyVoucherId: childReturnInvoice.cogsVoucherId,
+            legacyDailyVoucherNo: childReturnInvoice.cogsVoucherNo,
           },
           actor
         );
@@ -6657,260 +7390,22 @@ export async function voidOrReturnPosInvoice(
       // non-blocking
     }
 
-    // 3) Refund voucher (unless credit_note reduces customer AR directly)
-    const refundMethod = payload.refundMethod || 'cash';
-    let receiptVoucherId: string | null = null;
-    let receiptVoucherNo: string | null = null;
-    const retPayments: PosPaymentEntry[] = [];
-    if (totalRetNet > 0 && refundMethod !== 'credit_note') {
-      const refundAcc = refundMethod === 'bank_transfer' ? bankAcc : refundMethod === 'pos' ? posAcc || bankAcc : cashAcc;
-      const refundSubId =
-        refundMethod === 'bank_transfer' ? bankSubId : refundMethod === 'pos' ? posSubId : cashSubId;
-      retPayments.push({
-        paymentId: genId('ppay'),
-        method: refundMethod === 'pos' ? 'pos' : refundMethod === 'bank_transfer' ? 'bank_transfer' : 'cash',
-        amountRial: totalRetNet,
+    await syncPosPartialReturnTreasuryPayment(branchId, periodId, inv, childReturnInvoice, refundMethod, actor);
+    try {
+      const { clawbackCashbackForReturn } = await import('./cashbackWalletRepo.ts');
+      const retRatio = inv.netTotal > 0 ? Math.min(1, totalRetNet / inv.netTotal) : 1;
+      await clawbackCashbackForReturn({
+        branchId,
+        sourceOrderId: inv.id,
+        clawbackKey: `pos_pret:${retId}`,
+        returnRatio: retRatio,
+        channel: 'pos_erp',
+        actorName: actorStr,
+        reason: retDesc,
       });
-      const { voucher } = await createOrUpdateJournalVoucher(
-        branchId,
-        periodId,
-        {
-          voucherDate: revDate,
-          effectiveDate: revDate,
-          voucherType: 'normal',
-          description: `استرداد وجه مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
-          referenceNo: retNo,
-          sourceSystem: 'erp',
-          sourceType: 'pos_partial_return_refund',
-          sourceDocumentId: retId,
-          sourceKey: `pos_gl_pret_refund:${retId}`,
-          lines: [
-            { accountId: arAcc.id, subledgerId: custSubId, debit: totalRetNet, credit: 0, description: retDesc },
-            { accountId: refundAcc.id, subledgerId: refundSubId, debit: 0, credit: totalRetNet, description: retDesc },
-          ],
-        },
-        actor
-      );
-      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-        allowSameUserSystemPost: true,
-      });
-      receiptVoucherId = posted.id;
-      receiptVoucherNo = String(posted.voucherNo);
+    } catch {
+      // non-blocking
     }
-
-    // 4) Inventory return movement (+ optional damaged waste)
-    for (const r of retLinesComputed) {
-      await postInventoryMovement(
-        branchId,
-        periodId,
-        {
-          movementType: 'sale_return',
-          itemKind: 'product',
-          itemId: r.origLine.productId,
-          itemCode: r.origLine.productCode,
-          itemName: r.origLine.productName,
-          warehouseId: inv.warehouseId,
-          qty: r.retBaseQty,
-          unit: r.origLine.unit,
-          unitCostRial: r.origLine.unitCogsRial,
-          effectiveDate: revDate,
-          sourceType: 'pos_partial_return',
-          sourceId: retId,
-          sourceKey: `pos_pret_mov:${retId}:${r.origLine.lineId}`,
-          reason: retDesc,
-          postToGl: false,
-        },
-        actor
-      );
-
-      // Always queue returned goods for explicit disposition in Daily Waste & Surplus
-      await createWasteSurplusEntry(
-        branchId,
-        periodId,
-        {
-          category: 'customer_return_waste',
-          disposition: r.isDamagedWaste ? 'dispose_waste' : 'restock_usable',
-          itemKind: 'product',
-          itemId: r.origLine.productId,
-          itemCode: r.origLine.productCode,
-          itemName: r.origLine.productName,
-          warehouseId: inv.warehouseId,
-          qty: r.retBaseQty,
-          unit: r.origLine.unit,
-          effectiveDate: revDate,
-          reason: `برگشت از فروش جزئی ${retNo} از فاکتور ${inv.invoiceNo}: ${reason}`,
-          unitCostRial: r.origLine.unitCogsRial,
-          sourceKey: `pos_pret_waste:${retId}:${r.origLine.lineId}`,
-          autoApprove: false,
-        },
-        actor
-      );
-
-      prevReturnedMap[r.origLine.lineId] = Number(
-        ((prevReturnedMap[r.origLine.lineId] || 0) + r.retQty).toFixed(4)
-      );
-    }
-
-    // Check if parent invoice is now 100% returned across all lines
-    const allReturned = inv.lines.every(
-      (l) => Number((prevReturnedMap[l.lineId] || 0).toFixed(4)) >= Number(l.qty.toFixed(4)) - 0.0001
-    );
-
-    const childReturnInvoice: PosInvoiceRecord = {
-      id: retId,
-      invoiceNo: retNo,
-      branchId,
-      periodId,
-      shiftId: inv.shiftId,
-      status: 'returned',
-      saleDate: revDate,
-      saleTime: new Date().toTimeString().slice(0, 5),
-      isWalkIn: inv.isWalkIn,
-      customerId: inv.customerId,
-      customerCode: inv.customerCode,
-      customerName: inv.customerName,
-      cashierId: actorStr,
-      cashierName: actorStr,
-      warehouseId: inv.warehouseId,
-      lines: retLinesComputed.map((r) => ({
-        ...r.origLine,
-        qty: r.retQty,
-        baseStockQty: r.retBaseQty,
-        lineGross: r.retGross,
-        lineDiscount: r.retDiscount,
-        taxableBase: r.retTaxableBase,
-        exemptBase: r.retExemptBase,
-        vatAmount: r.retVat,
-        lineNet: r.retNet,
-        lineCogsRial: r.retCogs,
-      })),
-      payments: retPayments,
-      grossTotal: totalRetGross,
-      discountTotal: totalRetDiscount,
-      invoiceDiscountRial: 0,
-      taxableTotal: totalRetTaxable,
-      exemptTotal: totalRetExempt,
-      vatTotal: totalRetVat,
-      netTotal: totalRetNet,
-      paidTotal: refundMethod === 'credit_note' ? 0 : totalRetNet,
-      cashReceivedRial: 0,
-      changeDueRial: 0,
-      creditBalanceRial: refundMethod === 'credit_note' ? totalRetNet : 0,
-      totalCogsRial: totalRetCogs,
-      vatRateSnapshot: inv.vatRateSnapshot,
-      originalInvoiceId: inv.id,
-      returnType: 'partial',
-      returnedQtyMap: {},
-      childReturnIds: [],
-      reason,
-      notes: retDesc,
-      saleVoucherId,
-      saleVoucherNo,
-      cogsVoucherId,
-      cogsVoucherNo,
-      receiptVoucherId,
-      receiptVoucherNo,
-      sourceKey: `pos_partial_return:${retId}`,
-      history: [{ action: 'partial_return', actor: actorStr, at: nowIso, reason }],
-      createdBy: actorStr,
-      updatedBy: actorStr,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const nextChildIds = [...(inv.childReturnIds || []), retId];
-    const nextParentStatus: PosInvoiceRecord['status'] = allReturned ? 'returned' : 'finalized';
-    const nextParentHistory = [
-      ...inv.history,
-      { action: allReturned ? 'returned' : 'partial_return', actor: actorStr, at: nowIso, reason: `${retNo}: ${reason}` },
-    ];
-
-    const { pg, pool } = await getOpsPool(branchId);
-    if (!pg || !pool) {
-      localOps.posInvoices.unshift(childReturnInvoice);
-      const target = localOps.posInvoices.find((i) => i.id === invoiceId)!;
-      target.status = nextParentStatus;
-      target.returnType = allReturned ? 'full' : 'partial';
-      target.returnedQtyMap = prevReturnedMap;
-      target.childReturnIds = nextChildIds;
-      target.history = nextParentHistory;
-      target.updatedBy = actorStr;
-      target.updatedAt = nowIso;
-    } else {
-      await pool.query(
-        `INSERT INTO pos_invoices (
-           id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
-           is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
-           warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
-           taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
-           change_due_rial, credit_balance_rial, total_cogs_rial, vat_rate_snapshot,
-           original_invoice_id, return_type, reason, notes,
-           sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
-           receipt_voucher_id, receipt_voucher_no, source_key, history_json,
-           created_by, updated_by, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,'returned',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
-                   $17,$18,0,$19,$20,$21,$22,$23,0,0,$24,$25,$26,$27,'partial',$28,$29,$30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38,$38,NOW(),NOW())`,
-        [
-          childReturnInvoice.id,
-          childReturnInvoice.invoiceNo,
-          branchId,
-          periodId,
-          childReturnInvoice.shiftId,
-          childReturnInvoice.saleDate,
-          childReturnInvoice.saleTime,
-          childReturnInvoice.isWalkIn,
-          childReturnInvoice.customerId,
-          childReturnInvoice.customerCode,
-          childReturnInvoice.customerName,
-          childReturnInvoice.cashierId,
-          childReturnInvoice.cashierName,
-          childReturnInvoice.warehouseId,
-          JSON.stringify(childReturnInvoice.lines),
-          JSON.stringify(childReturnInvoice.payments),
-          childReturnInvoice.grossTotal,
-          childReturnInvoice.discountTotal,
-          childReturnInvoice.taxableTotal,
-          childReturnInvoice.exemptTotal,
-          childReturnInvoice.vatTotal,
-          childReturnInvoice.netTotal,
-          childReturnInvoice.paidTotal,
-          childReturnInvoice.creditBalanceRial,
-          childReturnInvoice.totalCogsRial,
-          childReturnInvoice.vatRateSnapshot,
-          childReturnInvoice.originalInvoiceId,
-          childReturnInvoice.reason,
-          childReturnInvoice.notes,
-          childReturnInvoice.saleVoucherId,
-          childReturnInvoice.saleVoucherNo,
-          childReturnInvoice.cogsVoucherId,
-          childReturnInvoice.cogsVoucherNo,
-          childReturnInvoice.receiptVoucherId,
-          childReturnInvoice.receiptVoucherNo,
-          childReturnInvoice.sourceKey,
-          JSON.stringify(childReturnInvoice.history),
-          actorStr,
-        ]
-      );
-      await pool.query(
-        `UPDATE pos_invoices
-         SET status = $1, return_type = $2, returned_qty_map = $3::jsonb,
-             child_return_ids = $4::jsonb, history_json = $5::jsonb,
-             updated_by = $6, updated_at = NOW()
-         WHERE id = $7 AND branch_id = $8`,
-        [
-          nextParentStatus,
-          allReturned ? 'full' : 'partial',
-          JSON.stringify(prevReturnedMap),
-          JSON.stringify(nextChildIds),
-          JSON.stringify(nextParentHistory),
-          actorStr,
-          invoiceId,
-          branchId,
-        ]
-      );
-    }
-
-    if (inv.shiftId) await recalculateShiftTotals(branchId, periodId, inv.shiftId);
     await rebuildSalesProjectionsFromPosInvoices(branchId, periodId, actor).catch(() => undefined);
 
     await logAccountingAudit({
@@ -6928,7 +7423,7 @@ export async function voidOrReturnPosInvoice(
         ...inv,
         status: nextParentStatus,
         returnType: allReturned ? 'full' : 'partial',
-        returnedQtyMap: prevReturnedMap,
+        returnedQtyMap: previewReturnedMap,
         childReturnIds: nextChildIds,
         history: nextParentHistory,
         updatedBy: actorStr,
@@ -7041,6 +7536,21 @@ export async function voidOrReturnPosInvoice(
 
   if (inv.shiftId) {
     await recalculateShiftTotals(branchId, periodId, inv.shiftId);
+  }
+  await cancelPosTreasuryReceipt(branchId, inv.id, revReason, actor);
+  try {
+    const { clawbackCashbackForReturn } = await import('./cashbackWalletRepo.ts');
+    await clawbackCashbackForReturn({
+      branchId,
+      sourceOrderId: inv.id,
+      clawbackKey: `pos_full_${payload.action}:${inv.id}`,
+      returnRatio: 1,
+      channel: 'pos_erp',
+      actorName: actorStr,
+      reason: revReason,
+    });
+  } catch {
+    // non-blocking
   }
   await rebuildSalesProjectionsFromPosInvoices(branchId, periodId, actor).catch(() => undefined);
 
@@ -9318,6 +9828,16 @@ export async function getPosReports(
       partialTaxable += inv.taxableTotal;
       partialExempt += inv.exemptTotal;
       partialCredit += inv.creditBalanceRial;
+      const dRet = byDay.get(inv.saleDate) || { date: inv.saleDate, count: 0, netTotal: 0, vatTotal: 0, cogsTotal: 0 };
+      dRet.netTotal -= inv.netTotal;
+      dRet.vatTotal -= inv.vatTotal;
+      dRet.cogsTotal -= inv.totalCogsRial;
+      byDay.set(inv.saleDate, dRet);
+
+      const cRet = byCashier.get(inv.cashierName) || { cashierName: inv.cashierName, count: 0, netTotal: 0 };
+      cRet.netTotal -= inv.netTotal;
+      byCashier.set(inv.cashierName, cRet);
+
       for (const ln of inv.lines) {
         const p = byProduct.get(ln.productId) || {
           productId: ln.productId,
@@ -9330,6 +9850,32 @@ export async function getPosReports(
         p.netTotal -= ln.lineNet;
         p.cogsTotal -= ln.lineCogsRial;
         byProduct.set(ln.productId, p);
+      }
+      for (const pay of inv.payments) {
+        const pm = byPaymentMethod.get(pay.method) || { method: pay.method, amountRial: 0, count: 0 };
+        pm.amountRial -= pay.amountRial;
+        byPaymentMethod.set(pay.method, pm);
+
+        if (pay.method === 'pos' && pay.posTerminalId) {
+          const t = byTerminal.get(pay.posTerminalId) || {
+            terminalId: pay.posTerminalId,
+            terminalName: pay.posTerminalName || pay.posTerminalId,
+            amountRial: 0,
+            count: 0,
+          };
+          t.amountRial -= pay.amountRial;
+          byTerminal.set(pay.posTerminalId, t);
+        }
+      }
+      if (inv.creditBalanceRial > 0 && inv.customerId) {
+        const cr = openCreditByCustomer.get(inv.customerId) || {
+          customerId: inv.customerId,
+          customerName: inv.customerName,
+          creditRial: 0,
+          count: 0,
+        };
+        cr.creditRial -= inv.creditBalanceRial;
+        openCreditByCustomer.set(inv.customerId, cr);
       }
       return;
     }

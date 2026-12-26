@@ -181,7 +181,7 @@ export default function PosManagement({
   const [invoiceTotalCount, setInvoiceTotalCount] = useState<number>(0);
   const [invoicePage, setInvoicePage] = useState<number>(1);
   const INVOICE_PAGE_SIZE = 50;
-  const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | PosInvoiceSourceSystem>('all');
+  const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | 'erp' | PosInvoiceSourceSystem>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [invoiceDateFilterMode, setInvoiceDateFilterMode] = useState<InvoiceDateFilterMode>('today');
   const [invoiceSingleJalali, setInvoiceSingleJalali] = useState<string>(() => getTodayJalali());
@@ -612,10 +612,59 @@ export default function PosManagement({
       .slice(0, 8);
   }, [rankedProducts, mobileSearchQuery]);
 
+  const invoiceProductLookup = useMemo(() => {
+    const byId = new Map<string, Product>();
+    const bySepidarId = new Map<string, Product>();
+    const bySepidarCode = new Map<string, Product>();
+    for (const p of db.products || []) {
+      const isCurrent = p.periodId === activePeriodId;
+      if (!byId.has(p.id) || isCurrent) byId.set(p.id, p);
+      if (p.sepidarSourceId && (!bySepidarId.has(p.sepidarSourceId) || isCurrent)) {
+        bySepidarId.set(p.sepidarSourceId, p);
+      }
+      if (p.sepidarSourceCode && (!bySepidarCode.has(p.sepidarSourceCode) || isCurrent)) {
+        bySepidarCode.set(p.sepidarSourceCode, p);
+      }
+    }
+    return { byId, bySepidarId, bySepidarCode };
+  }, [db.products, activePeriodId]);
+
+  const resolveDetailLineProduct = useCallback(
+    (ln: PosInvoiceRecord['lines'][number]): { name: string; code: string } => {
+      const rawName = String(ln.productName || '').trim();
+      const rawCode = String(ln.productCode || '').trim();
+      const isPlaceholder = !rawName || rawName === 'کالای سپیدار' || rawName.startsWith('کالای سپیدار ');
+      if (!isPlaceholder) {
+        return { name: rawName, code: rawCode };
+      }
+      const pid = String(ln.productId || '').trim();
+      const pidMatch = pid.match(/^sep-(?:item|prod)-(.+)$/i);
+      const nameMatch = rawName.match(/^کالای سپیدار\s*#?(\S+)$/);
+      const sepRef = pidMatch?.[1]?.trim() || nameMatch?.[1]?.trim() || '';
+      const matched =
+        (pid ? invoiceProductLookup.byId.get(pid) : undefined) ||
+        (sepRef ? invoiceProductLookup.bySepidarId.get(sepRef) : undefined) ||
+        (rawCode && rawCode !== 'SEP' ? invoiceProductLookup.bySepidarId.get(rawCode) : undefined) ||
+        (rawCode && rawCode !== 'SEP' ? invoiceProductLookup.bySepidarCode.get(rawCode) : undefined);
+      if (matched && matched.name && !matched.name.startsWith('کالای سپیدار')) {
+        return {
+          name: matched.name,
+          code: !rawCode || rawCode === 'SEP' ? matched.accountId || matched.code || rawCode : rawCode,
+        };
+      }
+      return { name: rawName || 'نامشخص', code: rawCode };
+    },
+    [invoiceProductLookup]
+  );
+
   const filteredInvoicesList = useMemo(() => {
     let list = invoices;
     if (invoiceSourceFilter !== 'all') {
-      list = list.filter((inv) => (inv.sourceSystem || 'erp_pos') === invoiceSourceFilter);
+      if (invoiceSourceFilter === 'erp') {
+        list = list.filter((inv) => (inv.sourceSystem || 'erp_pos') !== 'sepidar');
+      } else {
+        list = list.filter((inv) => (inv.sourceSystem || 'erp_pos') === invoiceSourceFilter);
+      }
     }
     if (invoiceStatusFilter !== 'all') {
       list = list.filter((inv) => inv.status === invoiceStatusFilter);
@@ -2223,10 +2272,12 @@ export default function PosManagement({
             {/* Multi-Channel Filter Strip + Unified Rebuild Action */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-400 ml-1">منبع:</span>
                 {([
-                  { id: 'all', label: 'همه کانال‌ها' },
-                  { id: 'erp_pos', label: 'صندوق ERP' },
+                  { id: 'all', label: 'همه' },
+                  { id: 'erp', label: 'ERP' },
                   { id: 'sepidar', label: 'سپیدار' },
+                  { id: 'erp_pos', label: 'صندوق ERP' },
                   { id: 'online_store', label: 'فروشگاه آنلاین' },
                 ] as const).map((ch) => (
                   <button
@@ -3817,19 +3868,22 @@ export default function PosManagement({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                    {detailInvoice.lines.map((ln) => (
-                      <tr key={ln.lineId}>
-                        <td className="p-2 font-mono text-slate-500 dark:text-slate-400">{toPersianDigits(ln.productCode)}</td>
-                        <td className="p-2 font-bold text-slate-900 dark:text-slate-100">{ln.productName}</td>
-                        <td className="p-2 text-center font-mono">
-                          {toPersianDigits(ln.qty)} {ln.unit}
-                        </td>
-                        <td className="p-2 text-left font-mono">{formatWithCommas(ln.unitPrice)}</td>
-                        <td className="p-2 text-left font-mono text-rose-500 dark:text-rose-400">{formatWithCommas(ln.totalLineDiscount ?? ln.lineDiscount)}</td>
-                        <td className="p-2 text-left font-mono text-amber-600 dark:text-amber-300">{formatWithCommas(ln.vatAmount)}</td>
-                        <td className="p-2 text-left font-mono font-bold text-emerald-600 dark:text-emerald-300">{formatWithCommas(ln.lineNet)}</td>
-                      </tr>
-                    ))}
+                    {detailInvoice.lines.map((ln) => {
+                      const resolved = resolveDetailLineProduct(ln);
+                      return (
+                        <tr key={ln.lineId}>
+                          <td className="p-2 font-mono text-slate-500 dark:text-slate-400">{toPersianDigits(resolved.code)}</td>
+                          <td className="p-2 font-bold text-slate-900 dark:text-slate-100">{resolved.name}</td>
+                          <td className="p-2 text-center font-mono">
+                            {toPersianDigits(ln.qty)} {ln.unit}
+                          </td>
+                          <td className="p-2 text-left font-mono">{formatWithCommas(ln.unitPrice)}</td>
+                          <td className="p-2 text-left font-mono text-rose-500 dark:text-rose-400">{formatWithCommas(ln.totalLineDiscount ?? ln.lineDiscount)}</td>
+                          <td className="p-2 text-left font-mono text-amber-600 dark:text-amber-300">{formatWithCommas(ln.vatAmount)}</td>
+                          <td className="p-2 text-left font-mono font-bold text-emerald-600 dark:text-emerald-300">{formatWithCommas(ln.lineNet)}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

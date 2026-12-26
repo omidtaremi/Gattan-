@@ -26,6 +26,7 @@ export interface MigrationHistoryRow {
 }
 
 const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: string }> = [
+  // Note: 001_sepidar_pos_staging.sql is managed separately by sepidarPosRepo (shared/main agent registry + branch staging)
   { version: '002', filename: '002_erp_accounting_core.sql' },
   { version: '003', filename: '003_erp_accounting_stage2.sql' },
   { version: '004', filename: '004_erp_operations_core.sql' },
@@ -42,6 +43,8 @@ const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: stri
   { version: '014', filename: '014_unified_sales_invoices.sql' },
   { version: '015', filename: '015_data_integrity_hardening.sql' },
   { version: '016', filename: '016_purchase_vat_ledger_columns.sql' },
+  { version: '017', filename: '017_cashback_clawback_and_numeric_precision.sql' },
+  { version: '018', filename: '018_collection_period_index.sql' },
 ];
 
 const completedBranchRuns = new Set<string>();
@@ -75,29 +78,39 @@ export async function runTrackedBranchMigrations(pool: Pool, branchId: string): 
   if (inflight) return inflight;
 
   const task = (async () => {
-    await ensureMigrationsRegistryTable(pool);
-    const existingRes = await pool.query(
-      `SELECT version, checksum, status FROM erp_schema_migrations`
-    );
-    const existingMap = new Map<string, { checksum: string; status: string }>();
-    for (const r of existingRes.rows) {
-      existingMap.set(String(r.version), {
-        checksum: String(r.checksum || ''),
-        status: String(r.status || ''),
-      });
-    }
-
-    for (const mig of ORDERED_BRANCH_MIGRATIONS) {
-      const migPath = path.resolve(process.cwd(), 'db', 'migrations', mig.filename);
-      if (!fs.existsSync(migPath)) continue;
-      const sql = fs.readFileSync(migPath, 'utf8');
-      const sum = sha256(sql);
-      const prev = existingMap.get(mig.version);
-
-      // Skip already-applied migrations (even if legacy 005 was previously applied, 007 handles safe upgrades!)
-      if (prev && prev.status === 'applied' && (prev.checksum === sum || mig.version < '007')) {
-        continue;
+    const lockClient = await pool.connect();
+    try {
+      await lockClient.query(`SELECT pg_advisory_lock(hashtext($1))`, [`erp_mig:${branchId}`]);
+      await ensureMigrationsRegistryTable(pool);
+      const existingRes = await pool.query(
+        `SELECT version, checksum, status FROM erp_schema_migrations`
+      );
+      const existingMap = new Map<string, { checksum: string; status: string }>();
+      for (const r of existingRes.rows) {
+        existingMap.set(String(r.version), {
+          checksum: String(r.checksum || ''),
+          status: String(r.status || ''),
+        });
       }
+
+      for (const mig of ORDERED_BRANCH_MIGRATIONS) {
+        const migPath = path.resolve(process.cwd(), 'db', 'migrations', mig.filename);
+        if (!fs.existsSync(migPath)) {
+          throw new Error(`فایل Migration شماره ${mig.version} (${mig.filename}) یافت نشد.`);
+        }
+        const sql = fs.readFileSync(migPath, 'utf8');
+        const sum = sha256(sql);
+        const prev = existingMap.get(mig.version);
+
+        // Skip already-applied migrations (even if legacy 005 was previously applied, 007 handles safe upgrades!)
+        if (prev && prev.status === 'applied') {
+          if (prev.checksum === sum || mig.version < '007') {
+            continue;
+          }
+          throw new Error(
+            `عدم تطابق checksum برای Migration شماره ${mig.version} (${mig.filename})؛ فایل پس از اجرا تغییر کرده است.`
+          );
+        }
 
       const started = Date.now();
       const client = await pool.connect();
@@ -194,7 +207,11 @@ export async function runTrackedBranchMigrations(pool: Pool, branchId: string): 
       }
     }
 
-    completedBranchRuns.add(branchId);
+      completedBranchRuns.add(branchId);
+    } finally {
+      await lockClient.query(`SELECT pg_advisory_unlock(hashtext($1))`, [`erp_mig:${branchId}`]).catch(() => undefined);
+      lockClient.release();
+    }
   })();
 
   inflightBranchRuns.set(branchId, task);

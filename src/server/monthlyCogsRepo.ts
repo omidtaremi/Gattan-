@@ -495,16 +495,28 @@ export async function executeMonthlyCogsCloseout(
     (r) => r.costingStatus !== 'reversed'
   );
 
-  const existingDocIds = new Set(dailyRows.map((d) => `${d.sourceType}:${d.sourceDocId}:${d.itemId}`));
+  const existingDocIds = new Set(
+    dailyRows.map((d, idx) => `${d.sourceType}:${d.sourceDocId}:${d.itemId}:${d.id || idx}`)
+  );
+  const existingDocCounts = new Map<string, number>();
+  for (const d of dailyRows) {
+    const baseKey = `${d.sourceType}:${d.sourceDocId}:${d.itemId}`;
+    existingDocCounts.set(baseKey, (existingDocCounts.get(baseKey) || 0) + 1);
+  }
   for (const inv of monthPosInvoices) {
     const isReturn = Boolean(
       inv.originalInvoiceId || inv.returnType === 'full' || inv.returnType === 'partial'
     );
     const srcType = isReturn ? 'pos_return' : 'pos_sale';
     const sign = isReturn ? -1 : 1;
-    for (const ln of inv.lines || []) {
-      const k = `${srcType}:${inv.id}:${ln.productId}`;
-      if (existingDocIds.has(k)) continue;
+    const seenLineCounts = new Map<string, number>();
+    const invLines = inv.lines || [];
+    for (let lineIdx = 0; lineIdx < invLines.length; lineIdx++) {
+      const ln = invLines[lineIdx];
+      const baseKey = `${srcType}:${inv.id}:${ln.productId}`;
+      const occ = (seenLineCounts.get(baseKey) || 0) + 1;
+      seenLineCounts.set(baseKey, occ);
+      if (occ <= (existingDocCounts.get(baseKey) || 0)) continue;
       const inserted = await recordDailyProvisionalCogsEntry(
         branchId,
         periodId,
@@ -527,7 +539,8 @@ export async function executeMonthlyCogsCloseout(
         actor
       );
       dailyRows.push(inserted);
-      existingDocIds.add(k);
+      existingDocCounts.set(baseKey, occ);
+      existingDocIds.add(`${baseKey}:${lineIdx}`);
     }
   }
 
@@ -535,6 +548,7 @@ export async function executeMonthlyCogsCloseout(
   let totalFinalStandardCogsRial = 0;
   let totalVarianceCogsRial = 0;
   let totalFinalCogsRial = 0;
+  const hasExplicitBreakdown = parentVarianceBreakdown.length > 0 || subItemBreakdown.length > 0;
 
   if (parentVarianceBreakdown.length > 0) {
     for (const row of parentVarianceBreakdown) {
@@ -554,8 +568,8 @@ export async function executeMonthlyCogsCloseout(
     0
   );
 
-  // If no physical breakdown was supplied, fall back to provisional totals
-  if (totalFinalCogsRial === 0 && totalProvisionalCogsRial > 0) {
+  // Only fall back to provisional totals when NO physical breakdown was supplied (preserve explicit zero cost)
+  if (!hasExplicitBreakdown && totalProvisionalCogsRial > 0) {
     totalFinalCogsRial = totalProvisionalCogsRial;
     totalFinalStandardCogsRial = totalProvisionalCogsRial;
     totalVarianceCogsRial = 0;
@@ -574,13 +588,8 @@ export async function executeMonthlyCogsCloseout(
   const netPostedMonthlyGlRial = roundRial(totalFinalCogsRial - legacyAlreadyPostedCogsRial);
 
   const closeId = genId('mcogs');
-  const closeNo = `MCOGS-${jalaliYear}${String(jalaliMonth).padStart(2, '0')}-${String(
-    existingCloseouts.length + 1
-  ).padStart(2, '0')}`;
-
-  // 1) Post ONE Consolidated Monthly COGS Journal Voucher (only net difference over any legacy daily vouchers)
-  let consolidatedVoucherId: string | null = null;
-  let consolidatedVoucherNo: string | null = null;
+  const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+  const { pg, pool } = await getPool(branchId);
 
   const accounts = await ensureAccountsForBranch(branchId, actor);
   const invSettings = await getInventorySettings(branchId, periodId);
@@ -592,92 +601,9 @@ export async function executeMonthlyCogsCloseout(
     ['1301', '1302', '1303']
   );
 
-  if (netPostedMonthlyGlRial !== 0 && cogsAcc && invRawAcc) {
-    const glLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [];
-
-    // Split net posted amount into standard COGS vs variance cleanly so total Debits === total Credits
-    const stdPortion = roundRial(totalFinalStandardCogsRial - legacyAlreadyPostedCogsRial);
-    const varPortion = roundRial(netPostedMonthlyGlRial - stdPortion);
-
-    if (stdPortion > 0) {
-      glLines.push({
-        accountId: cogsAcc.id,
-        debit: stdPortion,
-        credit: 0,
-        description: `بهای تمام‌شده مصرف استاندارد ${monthLabel} (${closeNo})`,
-      });
-    } else if (stdPortion < 0) {
-      glLines.push({
-        accountId: cogsAcc.id,
-        debit: 0,
-        credit: Math.abs(stdPortion),
-        description: `تعدیل کاهشی بهای تمام‌شده استاندارد ${monthLabel} (${closeNo})`,
-      });
-    }
-
-    if (varPortion > 0 && varianceAcc) {
-      glLines.push({
-        accountId: varianceAcc.id,
-        debit: varPortion,
-        credit: 0,
-        description: `مغایرت و انحراف مصرف واقعی مواد ${monthLabel} (${closeNo})`,
-      });
-    } else if (varPortion < 0 && varianceAcc) {
-      glLines.push({
-        accountId: varianceAcc.id,
-        debit: 0,
-        credit: Math.abs(varPortion),
-        description: `تعدیل صرفه‌جویی / اضافه انبارگردانی مواد ${monthLabel} (${closeNo})`,
-      });
-    }
-
-    if (netPostedMonthlyGlRial > 0) {
-      glLines.push({
-        accountId: invRawAcc.id,
-        debit: 0,
-        credit: netPostedMonthlyGlRial,
-        description: `کاهش تجمیعی موجودی مواد و کالای مصرفی ${monthLabel} (${closeNo})`,
-      });
-    } else {
-      glLines.push({
-        accountId: invRawAcc.id,
-        debit: Math.abs(netPostedMonthlyGlRial),
-        credit: 0,
-        description: `تعدیل افزایشی موجودی پایان ماه ${monthLabel} (${closeNo})`,
-      });
-    }
-
-    const { voucher } = await createOrUpdateJournalVoucher(
-      branchId,
-      periodId,
-      {
-        voucherDate: closeDate,
-        effectiveDate: closeDate,
-        voucherType: 'normal',
-        description: `سند تجمیعی بهای تمام‌شده واقعی ماهانه ${monthLabel} (${closeNo})`,
-        referenceNo: closeNo,
-        sourceSystem: 'erp',
-        sourceType: 'monthly_cogs_closeout',
-        sourceDocumentId: closeId,
-        sourceKey: `monthly_cogs_close:${branchId}:${periodId}:${jalaliYear}:${jalaliMonth}:${closeId}`,
-        lines: glLines,
-      },
-      actor
-    );
-    const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-      allowSameUserSystemPost: true,
-    });
-    consolidatedVoucherId = posted.id;
-    consolidatedVoucherNo = String(posted.voucherNo);
-  }
-
-  // 2) Re-value every daily operational COGS record in this month proportionally (or via product final unit cost)
-  // so daily COGS reports retain exact traceability from provisional -> final -> monthly voucher
-  const ratio =
-    totalProvisionalCogsRial > 0
-      ? totalFinalCogsRial / totalProvisionalCogsRial
-      : 1;
-
+  // Re-value daily operational COGS records cleanly:
+  // Explicit productFinalUnitCosts rows are honored first; remaining rows share the residual proportionally
+  // and rounding delta is plugged onto the largest-magnitude positive non-explicit row.
   const productFinalMap = payload.productFinalUnitCosts || {};
   const consumedSubSummary = subItemBreakdown
     .filter((s) => Math.abs(s.actualConsumptionQty) > 0.0001)
@@ -691,7 +617,30 @@ export async function executeMonthlyCogsCloseout(
       totalCostRial: s.actualConsumptionValueRial,
     }));
 
-  let runningAllocated = 0;
+  const explicitFinalByIdx = new Map<number, number>();
+  let explicitSumRial = 0;
+  let nonExplicitProvSumRial = 0;
+  for (let idx = 0; idx < dailyRows.length; idx++) {
+    const row = dailyRows[idx];
+    const absQty = Math.abs(Number(row.qty || 0));
+    const sign = row.qty < 0 ? -1 : 1;
+    const hasExplicitUnitCost =
+      Object.prototype.hasOwnProperty.call(productFinalMap, row.itemId) &&
+      Number.isFinite(Number(productFinalMap[row.itemId])) &&
+      Number(productFinalMap[row.itemId]) >= 0 &&
+      absQty > 0;
+    if (hasExplicitUnitCost) {
+      const explicitTotal = sign * roundRial(absQty * Number(productFinalMap[row.itemId]));
+      explicitFinalByIdx.set(idx, explicitTotal);
+      explicitSumRial += explicitTotal;
+    } else {
+      nonExplicitProvSumRial += roundRial(row.provisionalTotalCogsRial);
+    }
+  }
+
+  const remainingTargetRial = roundRial(totalFinalCogsRial - explicitSumRial);
+  const ratio = nonExplicitProvSumRial !== 0 ? remainingTargetRial / nonExplicitProvSumRial : 1;
+
   const updatedDailyList: Array<{
     id: string;
     finalUnitCostRial: number;
@@ -699,20 +648,27 @@ export async function executeMonthlyCogsCloseout(
     adjustmentDeltaRial: number;
   }> = [];
 
+  let allocatedNonExplicit = 0;
+  let plugCandidateIdx = -1;
+  let plugCandidateMag = -1;
+
   for (let idx = 0; idx < dailyRows.length; idx++) {
     const row = dailyRows[idx];
     const absQty = Math.abs(Number(row.qty || 0));
-    const sign = row.qty < 0 ? -1 : 1;
     let finalTotal: number;
-    if (productFinalMap[row.itemId] && absQty > 0) {
-      finalTotal = sign * roundRial(absQty * productFinalMap[row.itemId]);
-    } else if (idx === dailyRows.length - 1 && totalProvisionalCogsRial > 0) {
-      // Last row absorbs rounding penny so sum(daily.finalTotal) === totalFinalCogsRial exactly
-      finalTotal = roundRial(totalFinalCogsRial - runningAllocated);
-    } else {
+    if (explicitFinalByIdx.has(idx)) {
+      finalTotal = explicitFinalByIdx.get(idx)!;
+    } else if (nonExplicitProvSumRial !== 0) {
       finalTotal = roundRial(row.provisionalTotalCogsRial * ratio);
+      allocatedNonExplicit += finalTotal;
+      if (finalTotal > 0 && finalTotal > plugCandidateMag) {
+        plugCandidateMag = finalTotal;
+        plugCandidateIdx = idx;
+      }
+    } else {
+      finalTotal = roundRial(row.provisionalTotalCogsRial);
+      allocatedNonExplicit += finalTotal;
     }
-    runningAllocated += finalTotal;
     const finalUnit = absQty > 0.0001 ? Math.abs(roundRial(finalTotal / absQty)) : 0;
     const delta = roundRial(finalTotal - row.provisionalTotalCogsRial);
     updatedDailyList.push({
@@ -723,41 +679,147 @@ export async function executeMonthlyCogsCloseout(
     });
   }
 
-  const nowIso = new Date().toISOString();
-  const record: MonthlyCogsCloseoutRecord = {
-    id: closeId,
-    closeNo,
-    branchId,
-    periodId,
-    jalaliYear,
-    jalaliMonth,
-    monthLabel,
-    openingAuditId: payload.openingAuditId || null,
-    closingAuditId: payload.closingAuditId || null,
-    status: 'finalized',
-    totalProvisionalCogsRial,
-    totalFinalStandardCogsRial,
-    totalVarianceCogsRial,
-    totalFinalCogsRial,
-    legacyAlreadyPostedCogsRial,
-    netPostedMonthlyGlRial,
-    adjustedDailyRecordCount: updatedDailyList.length,
-    consolidatedVoucherId,
-    consolidatedVoucherNo,
-    reversalVoucherId: null,
-    reversalVoucherNo: null,
-    reversalReason: null,
-    subItemBreakdown,
-    parentVarianceBreakdown,
-    notes: payload.notes ? clampStr(payload.notes, 500) : null,
-    closedBy: actor.fullName || actor.username || 'system',
-    closedAt: nowIso,
-    reversedBy: null,
-    reversedAt: null,
+  if (nonExplicitProvSumRial !== 0 && plugCandidateIdx >= 0) {
+    const roundingDelta = roundRial(remainingTargetRial - allocatedNonExplicit);
+    if (roundingDelta !== 0) {
+      const targetRow = dailyRows[plugCandidateIdx];
+      const targetAbsQty = Math.abs(Number(targetRow.qty || 0));
+      const adjustedTotal = roundRial(updatedDailyList[plugCandidateIdx].finalTotalCogsRial + roundingDelta);
+      updatedDailyList[plugCandidateIdx].finalTotalCogsRial = adjustedTotal;
+      updatedDailyList[plugCandidateIdx].finalUnitCostRial =
+        targetAbsQty > 0.0001 ? Math.abs(roundRial(adjustedTotal / targetAbsQty)) : 0;
+      updatedDailyList[plugCandidateIdx].adjustmentDeltaRial = roundRial(
+        adjustedTotal - targetRow.provisionalTotalCogsRial
+      );
+    }
+  }
+
+  const buildGlLines = (closeNoValue: string) => {
+    const glLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [];
+    const stdPortion = roundRial(totalFinalStandardCogsRial - legacyAlreadyPostedCogsRial);
+    const varPortion = roundRial(netPostedMonthlyGlRial - stdPortion);
+
+    if (stdPortion > 0 && cogsAcc) {
+      glLines.push({
+        accountId: cogsAcc.id,
+        debit: stdPortion,
+        credit: 0,
+        description: `بهای تمام‌شده مصرف استاندارد ${monthLabel} (${closeNoValue})`,
+      });
+    } else if (stdPortion < 0 && cogsAcc) {
+      glLines.push({
+        accountId: cogsAcc.id,
+        debit: 0,
+        credit: Math.abs(stdPortion),
+        description: `تعدیل کاهشی بهای تمام‌شده استاندارد ${monthLabel} (${closeNoValue})`,
+      });
+    }
+
+    if (varPortion > 0 && varianceAcc) {
+      glLines.push({
+        accountId: varianceAcc.id,
+        debit: varPortion,
+        credit: 0,
+        description: `مغایرت و انحراف مصرف واقعی مواد ${monthLabel} (${closeNoValue})`,
+      });
+    } else if (varPortion < 0 && varianceAcc) {
+      glLines.push({
+        accountId: varianceAcc.id,
+        debit: 0,
+        credit: Math.abs(varPortion),
+        description: `تعدیل صرفه‌جویی / اضافه انبارگردانی مواد ${monthLabel} (${closeNoValue})`,
+      });
+    }
+
+    if (netPostedMonthlyGlRial > 0 && invRawAcc) {
+      glLines.push({
+        accountId: invRawAcc.id,
+        debit: 0,
+        credit: netPostedMonthlyGlRial,
+        description: `کاهش تجمیعی موجودی مواد و کالای مصرفی ${monthLabel} (${closeNoValue})`,
+      });
+    } else if (netPostedMonthlyGlRial < 0 && invRawAcc) {
+      glLines.push({
+        accountId: invRawAcc.id,
+        debit: Math.abs(netPostedMonthlyGlRial),
+        credit: 0,
+        description: `تعدیل افزایشی موجودی پایان ماه ${monthLabel} (${closeNoValue})`,
+      });
+    }
+    return glLines;
   };
 
-  const { pg, pool } = await getPool(branchId);
+  let closeNo = `MCOGS-${jalaliYear}${String(jalaliMonth).padStart(2, '0')}-${String(
+    existingCloseouts.length + 1
+  ).padStart(2, '0')}`;
+  let consolidatedVoucherId: string | null = null;
+  let consolidatedVoucherNo: string | null = null;
+  const nowIso = new Date().toISOString();
+
   if (!pg || !pool) {
+    try {
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout' as any);
+      if (alloc?.docNo) closeNo = alloc.docNo;
+    } catch {
+      // Keep fallback formatted number when sequence type is not configured locally
+    }
+    if (netPostedMonthlyGlRial !== 0 && cogsAcc && invRawAcc) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: closeDate,
+          effectiveDate: closeDate,
+          voucherType: 'normal',
+          description: `سند تجمیعی بهای تمام‌شده واقعی ماهانه ${monthLabel} (${closeNo})`,
+          referenceNo: closeNo,
+          sourceSystem: 'erp',
+          sourceType: 'monthly_cogs_closeout',
+          sourceDocumentId: closeId,
+          sourceKey: `monthly_cogs_close:${branchId}:${periodId}:${jalaliYear}:${jalaliMonth}:${closeId}`,
+          lines: buildGlLines(closeNo),
+        },
+        actor
+      );
+      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      consolidatedVoucherId = posted.id;
+      consolidatedVoucherNo = String(posted.voucherNo);
+    }
+
+    const record: MonthlyCogsCloseoutRecord = {
+      id: closeId,
+      closeNo,
+      branchId,
+      periodId,
+      jalaliYear,
+      jalaliMonth,
+      monthLabel,
+      openingAuditId: payload.openingAuditId || null,
+      closingAuditId: payload.closingAuditId || null,
+      status: 'finalized',
+      totalProvisionalCogsRial,
+      totalFinalStandardCogsRial,
+      totalVarianceCogsRial,
+      totalFinalCogsRial,
+      legacyAlreadyPostedCogsRial,
+      netPostedMonthlyGlRial,
+      adjustedDailyRecordCount: updatedDailyList.length,
+      consolidatedVoucherId,
+      consolidatedVoucherNo,
+      reversalVoucherId: null,
+      reversalVoucherNo: null,
+      reversalReason: null,
+      subItemBreakdown,
+      parentVarianceBreakdown,
+      notes: payload.notes ? clampStr(`${payload.notes} [تاریخ بستن: ${closeDate}]`, 500) : `تاریخ بستن: ${closeDate}`,
+      closedBy: actor.fullName || actor.username || 'system',
+      closedAt: nowIso,
+      reversedBy: null,
+      reversedAt: null,
+    };
+
     for (const u of updatedDailyList) {
       const target = localMonthlyCogsStore.dailyLedger.find((d) => d.id === u.id);
       if (target) {
@@ -779,6 +841,76 @@ export async function executeMonthlyCogsCloseout(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    await client.query('SAVEPOINT sp_mcogs_seq');
+    try {
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout' as any, client);
+      if (alloc?.docNo) closeNo = alloc.docNo;
+      await client.query('RELEASE SAVEPOINT sp_mcogs_seq');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_mcogs_seq');
+      await client.query('RELEASE SAVEPOINT sp_mcogs_seq');
+    }
+
+    if (netPostedMonthlyGlRial !== 0 && cogsAcc && invRawAcc) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: closeDate,
+          effectiveDate: closeDate,
+          voucherType: 'normal',
+          description: `سند تجمیعی بهای تمام‌شده واقعی ماهانه ${monthLabel} (${closeNo})`,
+          referenceNo: closeNo,
+          sourceSystem: 'erp',
+          sourceType: 'monthly_cogs_closeout',
+          sourceDocumentId: closeId,
+          sourceKey: `monthly_cogs_close:${branchId}:${periodId}:${jalaliYear}:${jalaliMonth}:${closeId}`,
+          lines: buildGlLines(closeNo),
+        },
+        actor,
+        { txClient: client }
+      );
+      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+        txClient: client,
+      });
+      consolidatedVoucherId = posted.id;
+      consolidatedVoucherNo = String(posted.voucherNo);
+    }
+
+    const record: MonthlyCogsCloseoutRecord = {
+      id: closeId,
+      closeNo,
+      branchId,
+      periodId,
+      jalaliYear,
+      jalaliMonth,
+      monthLabel,
+      openingAuditId: payload.openingAuditId || null,
+      closingAuditId: payload.closingAuditId || null,
+      status: 'finalized',
+      totalProvisionalCogsRial,
+      totalFinalStandardCogsRial,
+      totalVarianceCogsRial,
+      totalFinalCogsRial,
+      legacyAlreadyPostedCogsRial,
+      netPostedMonthlyGlRial,
+      adjustedDailyRecordCount: updatedDailyList.length,
+      consolidatedVoucherId,
+      consolidatedVoucherNo,
+      reversalVoucherId: null,
+      reversalVoucherNo: null,
+      reversalReason: null,
+      subItemBreakdown,
+      parentVarianceBreakdown,
+      notes: payload.notes ? clampStr(`${payload.notes} [تاریخ بستن: ${closeDate}]`, 500) : `تاریخ بستن: ${closeDate}`,
+      closedBy: actor.fullName || actor.username || 'system',
+      closedAt: nowIso,
+      reversedBy: null,
+      reversedAt: null,
+    };
+
     await client.query(
       `INSERT INTO acc_monthly_cogs_closeouts (
         id, close_no, branch_id, period_id, jalali_year, jalali_month, month_label,
@@ -845,14 +977,13 @@ export async function executeMonthlyCogsCloseout(
     }
 
     await client.query('COMMIT');
+    return record;
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
   } finally {
     client.release();
   }
-
-  return record;
 }
 
 export async function reverseMonthlyCogsCloseout(
@@ -868,6 +999,19 @@ export async function reverseMonthlyCogsCloseout(
   if (rec.status === 'reversed') throw new Error('این بستن ماهانه قبلاً برگشت خورده است.');
 
   const reason = clampStr(reasonInput || 'برگشت بستن ماهانه بهای تمام‌شده جهت اصلاح', 350);
+  const savedDateMatch = rec.notes?.match(/تاریخ بستن:\s*(\d{4}\/\d{2}\/\d{2})/);
+  const defaultMonthEndDay =
+    rec.jalaliMonth <= 6
+      ? 31
+      : rec.jalaliMonth <= 11
+        ? 30
+        : [1, 5, 9, 13, 17, 22, 26, 30].includes(rec.jalaliYear % 33)
+          ? 30
+          : 29;
+  const reversalDate =
+    savedDateMatch?.[1] ||
+    `${rec.jalaliYear}/${String(rec.jalaliMonth).padStart(2, '0')}/${String(defaultMonthEndDay).padStart(2, '0')}`;
+
   let revVoucherId: string | null = null;
   let revVoucherNo: string | null = null;
   if (rec.consolidatedVoucherId) {
@@ -876,7 +1020,7 @@ export async function reverseMonthlyCogsCloseout(
       periodId,
       rec.consolidatedVoucherId,
       `برگشت سند بستن ماهانه ${rec.closeNo}: ${reason}`,
-      `${rec.jalaliYear}/${String(rec.jalaliMonth).padStart(2, '0')}/29`,
+      reversalDate,
       actor
     );
     revVoucherId = rev.reversal.id;

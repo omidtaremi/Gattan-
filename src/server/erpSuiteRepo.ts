@@ -1339,6 +1339,7 @@ export async function reversePurchaseInvoice(
   for (let i = 0; i < inv.lines.length; i++) {
     const ln = inv.lines[i];
     if ((ln.receivedBaseQty || 0) > 0.0005) {
+      const targetWhId = ln.warehouseId || inv.warehouseId;
       await postInventoryMovement(
         branchId,
         periodId,
@@ -1348,8 +1349,8 @@ export async function reversePurchaseInvoice(
           itemId: ln.itemId,
           itemCode: ln.itemCode,
           itemName: ln.itemName,
-          warehouseId: inv.warehouseId,
-          warehouseName: inv.warehouseName,
+          warehouseId: targetWhId,
+          warehouseName: targetWhId === inv.warehouseId ? inv.warehouseName : targetWhId,
           qty: ln.receivedBaseQty,
           unit: ln.baseUnit,
           unitCostRial: ln.landedBaseUnitCostRial,
@@ -1377,6 +1378,19 @@ export async function reversePurchaseInvoice(
     );
     inv.reversalVoucherId = rev.reversal.id;
     inv.reversalVoucherNo = String(rev.reversal.voucherNo);
+  }
+
+  // Void / reverse any purchase VAT ledger snapshot linked to this invoice
+  const { pg: vatPg, pool: vatPool } = await getOpsPool(branchId);
+  if (vatPg && vatPool) {
+    await vatPool.query(
+      `UPDATE acc_purchase_vat_ledger
+       SET status = 'reversed', updated_at = NOW()
+       WHERE branch_id = $1 AND period_id = $2 AND (source_id = $3 OR purchase_doc_id = $3) AND status <> 'reversed'`,
+      [branchId, periodId, inv.id]
+    ).catch((err: any) => {
+      if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+    });
   }
 
   inv.status = 'reversed';
@@ -1505,13 +1519,16 @@ export async function recalculateFifoForItem(
   }> = [];
   const updatedOutMovs: Array<{
     movementId: string;
+    movement: AccInventoryMovement;
     unitCostRial: number;
     totalCostRial: number;
     allocs: NonNullable<AccInventoryMovement['fifoAllocations']>;
   }> = [];
 
+  let lastKnownUnitCostRial = 0;
   for (const m of movs) {
     if (m.qtyDelta > 0) {
+      if (m.unitCostRial > 0) lastKnownUnitCostRial = roundRial(m.unitCostRial);
       simLayers.push({ id: genId('fifolay'), m, remaining: m.qtyDelta });
     } else if (m.qtyDelta < 0) {
       let need = Math.abs(m.qtyDelta);
@@ -1525,6 +1542,7 @@ export async function recalculateFifoForItem(
         l.remaining = roundQtyPrecision(l.remaining - take, 4);
         need = roundQtyPrecision(need - take, 4);
         cost += lineCost;
+        if (l.m.unitCostRial > 0) lastKnownUnitCostRial = roundRial(l.m.unitCostRial);
         allocList.push({
           layerId: l.id,
           sourceDocNo: l.m.movementNo,
@@ -1543,12 +1561,31 @@ export async function recalculateFifoForItem(
         });
       }
       const absOut = Math.abs(m.qtyDelta);
-      const unitCostRial = absOut > 0 ? roundRial(cost / absOut) : 0;
-      updatedOutMovs.push({ movementId: m.id, unitCostRial, totalCostRial: cost, allocs: allocList });
+      const consumed = absOut - Math.max(0, need);
+      const fallbackCost =
+        consumed > 0
+          ? roundRial(cost / consumed)
+          : lastKnownUnitCostRial > 0
+            ? lastKnownUnitCostRial
+            : roundRial(m.unitCostRial || 0);
+      if (need > 0.0001 && fallbackCost > 0) {
+        cost += roundRial(need * fallbackCost);
+      }
+      const unitCostRial = absOut > 0 ? roundRial(cost / absOut) : fallbackCost;
+      updatedOutMovs.push({
+        movementId: m.id,
+        movement: m,
+        unitCostRial,
+        totalCostRial: cost,
+        allocs: allocList,
+      });
     }
   }
 
   const afterTotalOutCostRial = updatedOutMovs.reduce((s, u) => s + u.totalCostRial, 0);
+  const costDeltaRial = afterTotalOutCostRial - beforeTotalOutCostRial;
+  const latestEffDate =
+    movs.length > 0 ? movs[movs.length - 1].effectiveDate : undefined;
   const nowIso = new Date().toISOString();
   const { pg, pool } = await getOpsPool(branchId);
 
@@ -1612,6 +1649,26 @@ export async function recalculateFifoForItem(
         target.totalCostRial = u.totalCostRial;
         target.fifoAllocations = u.allocs;
       }
+      // Propagate rebuilt outbound cost to paired warehouse_transfer_in movement
+      if (u.movement.movementType === 'warehouse_transfer_out' && u.movement.sourceId) {
+        const pairIn = localOps.inventoryMovements.find(
+          (m) =>
+            m.branchId === branchId &&
+            m.periodId === periodId &&
+            m.movementType === 'warehouse_transfer_in' &&
+            m.sourceId === u.movement.sourceId &&
+            m.itemId === u.movement.itemId
+        );
+        if (pairIn) {
+          pairIn.totalCostRial = u.totalCostRial;
+          pairIn.unitCostRial = pairIn.qtyDelta > 0 ? roundRial(u.totalCostRial / pairIn.qtyDelta) : u.unitCostRial;
+          const pairLayer = localOps.fifoLayers.find((l) => l.sourceMovementId === pairIn.id);
+          if (pairLayer) {
+            pairLayer.unitCostRial = pairIn.unitCostRial;
+            pairLayer.totalInitialCostRial = pairIn.totalCostRial;
+          }
+        }
+      }
     }
   } else {
     const client = await pool.connect();
@@ -1637,7 +1694,7 @@ export async function recalculateFifoForItem(
              warehouse_id, warehouse_name, effective_date, source_movement_id, source_type,
              source_id, source_doc_no, initial_qty, remaining_qty, unit, unit_cost_rial,
              total_initial_cost_rial, status, created_at, updated_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),NOW())`,
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::timestamptz,NOW())`,
           [
             l.id,
             branchId,
@@ -1659,6 +1716,7 @@ export async function recalculateFifoForItem(
             l.m.unitCostRial,
             l.m.totalCostRial,
             l.remaining <= 0.00001 ? 'exhausted' : 'open',
+            l.m.createdAt || nowIso,
           ]
         );
       }
@@ -1677,7 +1735,69 @@ export async function recalculateFifoForItem(
            WHERE id = $4 AND branch_id = $5`,
           [u.unitCostRial, u.totalCostRial, JSON.stringify(u.allocs), u.movementId, branchId]
         );
+        if (u.movement.movementType === 'warehouse_transfer_out' && u.movement.sourceId) {
+          const pairRes = await client.query(
+            `UPDATE acc_inventory_movements
+             SET total_cost_rial = $1,
+                 unit_cost_rial = CASE WHEN qty_delta > 0 THEN ROUND($1::numeric / qty_delta::numeric) ELSE $2 END
+             WHERE branch_id = $3 AND period_id = $4 AND movement_type = 'warehouse_transfer_in'
+               AND source_id = $5 AND item_id = $6
+             RETURNING id, unit_cost_rial, total_cost_rial`,
+            [u.totalCostRial, u.unitCostRial, branchId, periodId, u.movement.sourceId, u.movement.itemId]
+          );
+          for (const pr of pairRes.rows) {
+            await client.query(
+              `UPDATE acc_inventory_fifo_layers
+               SET unit_cost_rial = $1, total_initial_cost_rial = $2, updated_at = NOW()
+               WHERE source_movement_id = $3 AND branch_id = $4`,
+              [roundRial(pr.unit_cost_rial), roundRial(pr.total_cost_rial), pr.id, branchId]
+            );
+          }
+        }
       }
+
+      if (costDeltaRial !== 0 && latestEffDate) {
+        const accounts = await ensureAccountsForBranch(branchId, actor);
+        const settings = await getInventorySettings(branchId, periodId);
+        const invAcc = findAccountByCodeOrId(
+          accounts,
+          payload.itemKind === 'item' ? settings.inventoryRawAccountId : settings.inventoryFinishedAccountId,
+          payload.itemKind === 'item' ? ['1301', '1303'] : ['1303', '1301']
+        );
+        const cogsAcc = findAccountByCodeOrId(accounts, settings.cogsAccountId, ['6101', '6102']);
+        if (invAcc && cogsAcc && invAcc.id !== cogsAcc.id) {
+          const absDelta = Math.abs(roundRial(costDeltaRial));
+          const drAcc = costDeltaRial > 0 ? cogsAcc : invAcc;
+          const crAcc = costDeltaRial > 0 ? invAcc : cogsAcc;
+          const desc = `سند تعدیل بازمحاسبه FIFO (${payload.itemId}) — ${cleanReason}`;
+          const { voucher } = await createOrUpdateJournalVoucher(
+            branchId,
+            periodId,
+            {
+              voucherDate: latestEffDate,
+              effectiveDate: latestEffDate,
+              voucherType: 'normal',
+              description: desc,
+              referenceNo: `FIFO-${payload.itemId}`,
+              sourceSystem: 'erp',
+              sourceType: 'fifo_recalculation',
+              sourceDocumentId: `${payload.itemKind}:${payload.itemId}:${payload.warehouseId}`,
+              sourceKey: `fifo_recalc:${branchId}:${periodId}:${payload.itemId}:${Date.now()}`,
+              lines: [
+                { accountId: drAcc.id, warehouseId: payload.warehouseId, itemId: payload.itemId, debit: absDelta, credit: 0, description: desc },
+                { accountId: crAcc.id, warehouseId: payload.warehouseId, itemId: payload.itemId, debit: 0, credit: absDelta, description: desc },
+              ],
+            },
+            actor,
+            { txClient: client }
+          );
+          await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+            allowSameUserSystemPost: true,
+            txClient: client,
+          });
+        }
+      }
+
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1687,7 +1807,6 @@ export async function recalculateFifoForItem(
     }
   }
 
-  const costDeltaRial = afterTotalOutCostRial - beforeTotalOutCostRial;
   await logAccountingAudit({
     branchId,
     periodId,
@@ -2940,6 +3059,40 @@ export async function recordProductionReturn(
     actor
   );
 
+  const settings = await getInventorySettings(branchId, periodId);
+  const retCostRial = roundRial(movRes.movement.totalCostRial || qty * unitCost);
+  if ((settings.productionGlMode || 'per_order') === 'per_order' && retCostRial > 0) {
+    const accounts = await ensureAccountsForBranch(branchId, actor);
+    const wipAcc = findAccountByCodeOrId(accounts, settings.wipAccountId, ['1302', '1303']);
+    const rawAcc = findAccountByCodeOrId(accounts, settings.inventoryRawAccountId, ['1301', '1303']);
+    if (wipAcc && rawAcc && wipAcc.id !== rawAcc.id) {
+      const desc = `برگشت مواد مصرف‌نشده از WIP به انبار — سفارش ${order.orderNo} (${payload.componentName})`;
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: effDate,
+          effectiveDate: effDate,
+          voucherType: 'normal',
+          description: desc,
+          referenceNo: order.orderNo,
+          sourceSystem: 'erp',
+          sourceType: 'production_material_return',
+          sourceDocumentId: order.id,
+          sourceKey: `prd_ret_gl:${order.id}:${tag}`,
+          lines: [
+            { accountId: rawAcc.id, warehouseId: whId, itemId: payload.componentId, debit: retCostRial, credit: 0, description: desc },
+            { accountId: wipAcc.id, warehouseId: order.sourceWarehouseId, itemId: payload.componentId, debit: 0, credit: retCostRial, description: desc },
+          ],
+        },
+        actor
+      );
+      await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
   order.returnedMaterials = [
@@ -3025,6 +3178,9 @@ export async function completeProductionOrder(
   const productionOverheadRial = Math.max(0, roundRial(payload.productionOverheadRial || 0));
 
   const totalProdCost = order.actualMaterialCostRial + directLaborRial + productionOverheadRial;
+  if (byproductValueRial > totalProdCost) {
+    throw new Error('ارزش محصول فرعی نمی‌تواند از کل بهای تمام‌شده سفارش تولید بیشتر باشد.');
+  }
   const totalUnitBase = goodQty + abnormalWasteQty; // Normal waste stays absorbed in good output cost; abnormal waste separated!
   const abnormalWasteCostRial =
     abnormalWasteQty > 0 && totalUnitBase > 0
@@ -3039,7 +3195,7 @@ export async function completeProductionOrder(
     periodId,
     {
       movementType: 'production_receipt',
-      itemKind: order.productKind === 'wip' ? 'product' : 'product',
+      itemKind: 'product',
       itemId: order.productId,
       itemCode: order.productCode,
       itemName: order.productName,
@@ -3058,6 +3214,57 @@ export async function completeProductionOrder(
     },
     actor
   );
+
+  if (byproductQty > 0) {
+    await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'production_receipt',
+        itemKind: 'product',
+        itemId: order.productId,
+        itemCode: order.productCode,
+        itemName: `${order.productName} (محصول فرعی)`,
+        warehouseId: order.destWarehouseId,
+        warehouseName: order.destWarehouseName,
+        qty: byproductQty,
+        unit: order.unit,
+        unitCostRial: roundRial(byproductValueRial / byproductQty),
+        effectiveDate: actualDate,
+        sourceType: 'production_byproduct',
+        sourceId: order.id,
+        sourceKey: `prd_byp:${order.id}`,
+        reason: `رسید محصول فرعی سفارش ${order.orderNo}`,
+        postToGl: false,
+      },
+      actor
+    );
+  }
+  if (usableSurplusQty > 0) {
+    await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'production_receipt',
+        itemKind: 'product',
+        itemId: order.productId,
+        itemCode: order.productCode,
+        itemName: `${order.productName} (مازاد قابل استفاده)`,
+        warehouseId: order.destWarehouseId,
+        warehouseName: order.destWarehouseName,
+        qty: usableSurplusQty,
+        unit: order.unit,
+        unitCostRial: unitProdCostRial,
+        effectiveDate: actualDate,
+        sourceType: 'production_surplus',
+        sourceId: order.id,
+        sourceKey: `prd_surp:${order.id}`,
+        reason: `رسید مازاد قابل استفاده سفارش ${order.orderNo}`,
+        postToGl: false,
+      },
+      actor
+    );
+  }
 
   const settings = await getInventorySettings(branchId, periodId);
   const mode = settings.productionGlMode || 'per_order';
@@ -3097,85 +3304,99 @@ export async function completeProductionOrder(
     const wasteAcc = findAccountByCodeOrId(accounts, settings.wasteLossAccountId, ['6102', '7103', '6101']);
     const bypAcc = findAccountByCodeOrId(accounts, settings.byproductAccountId, ['1303', '1301']);
 
-    if (finAcc && wipAcc) {
-      const glLines: Array<{ accountId: string; warehouseId?: string; debit: number; credit: number; description: string }> = [];
-      const desc = `تکمیل تولید سفارش ${order.orderNo} — ${order.productName} (${goodQty} ${order.unit})`;
-      if (goodOutputTotalCostRial > 0) {
-        glLines.push({ accountId: finAcc.id, warehouseId: order.destWarehouseId, debit: goodOutputTotalCostRial, credit: 0, description: desc });
-      }
-      if (abnormalWasteCostRial > 0 && wasteAcc) {
-        glLines.push({
-          accountId: wasteAcc.id,
-          warehouseId: order.destWarehouseId,
-          debit: abnormalWasteCostRial,
-          credit: 0,
-          description: `ضایعات غیرعادی تولید سفارش ${order.orderNo}`,
-        });
-      }
-      if (byproductValueRial > 0 && bypAcc) {
-        glLines.push({
-          accountId: bypAcc.id,
-          warehouseId: order.destWarehouseId,
-          debit: byproductValueRial,
-          credit: 0,
-          description: `محصول فرعی تولید سفارش ${order.orderNo}`,
-        });
-      }
-      // Credit WIP (for material already debited to WIP) + Applied Direct Labor + Applied Production Overhead
-      if (order.actualMaterialCostRial > 0) {
-        glLines.push({
-          accountId: wipAcc.id,
-          warehouseId: order.sourceWarehouseId,
-          debit: 0,
-          credit: order.actualMaterialCostRial,
-          description: `تسویه WIP مواد سفارش ${order.orderNo}`,
-        });
-      }
-      if (directLaborRial > 0 && laborAppliedAcc) {
-        glLines.push({
-          accountId: laborAppliedAcc.id,
-          debit: 0,
-          credit: directLaborRial,
-          description: `جذب دستمزد مستقیم تولید سفارش ${order.orderNo}`,
-        });
-      }
-      if (productionOverheadRial > 0 && ohAppliedAcc) {
-        glLines.push({
-          accountId: ohAppliedAcc.id,
-          debit: 0,
-          credit: productionOverheadRial,
-          description: `جذب سربار تولید سفارش ${order.orderNo}`,
-        });
-      }
-
-      const sumDr = glLines.reduce((s, l) => s + l.debit, 0);
-      const sumCr = glLines.reduce((s, l) => s + l.credit, 0);
-      if (sumDr > 0 && sumDr === sumCr) {
-        const { voucher } = await createOrUpdateJournalVoucher(
-          branchId,
-          periodId,
-          {
-            voucherDate: actualDate,
-            effectiveDate: actualDate,
-            voucherType: 'normal',
-            description: desc,
-            referenceNo: order.orderNo,
-            sourceSystem: 'erp',
-            sourceType: 'production_completion',
-            sourceDocumentId: order.id,
-            sourceKey: `prd_comp_gl:${order.id}`,
-            lines: glLines,
-          },
-          actor
-        );
-        const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-          allowSameUserSystemPost: true,
-        });
-        order.completionVoucherId = posted.id;
-        order.completionVoucherNo = String(posted.voucherNo);
-        order.glPostingStatus = 'posted_per_order';
-      }
+    if (!finAcc || !wipAcc) {
+      throw new Error('حساب‌های کل موجودی محصول نهایی یا کالای در جریان ساخت (WIP) برای صدور سند تکمیل تولید تنظیم نشده‌اند.');
     }
+    if (abnormalWasteCostRial > 0 && !wasteAcc) {
+      throw new Error('حساب هزینه ضایعات غیرعادی تولید تنظیم نشده است.');
+    }
+    if (byproductValueRial > 0 && !bypAcc) {
+      throw new Error('حساب موجودی محصول فرعی تنظیم نشده است.');
+    }
+    if (directLaborRial > 0 && !laborAppliedAcc) {
+      throw new Error('حساب جذب دستمزد مستقیم تولید تنظیم نشده است.');
+    }
+    if (productionOverheadRial > 0 && !ohAppliedAcc) {
+      throw new Error('حساب جذب سربار تولید تنظیم نشده است.');
+    }
+
+    const glLines: Array<{ accountId: string; warehouseId?: string; debit: number; credit: number; description: string }> = [];
+    const desc = `تکمیل تولید سفارش ${order.orderNo} — ${order.productName} (${goodQty} ${order.unit})`;
+    if (goodOutputTotalCostRial > 0) {
+      glLines.push({ accountId: finAcc.id, warehouseId: order.destWarehouseId, debit: goodOutputTotalCostRial, credit: 0, description: desc });
+    }
+    if (abnormalWasteCostRial > 0 && wasteAcc) {
+      glLines.push({
+        accountId: wasteAcc.id,
+        warehouseId: order.destWarehouseId,
+        debit: abnormalWasteCostRial,
+        credit: 0,
+        description: `ضایعات غیرعادی تولید سفارش ${order.orderNo}`,
+      });
+    }
+    if (byproductValueRial > 0 && bypAcc) {
+      glLines.push({
+        accountId: bypAcc.id,
+        warehouseId: order.destWarehouseId,
+        debit: byproductValueRial,
+        credit: 0,
+        description: `محصول فرعی تولید سفارش ${order.orderNo}`,
+      });
+    }
+    if (order.actualMaterialCostRial > 0) {
+      glLines.push({
+        accountId: wipAcc.id,
+        warehouseId: order.sourceWarehouseId,
+        debit: 0,
+        credit: order.actualMaterialCostRial,
+        description: `تسویه WIP مواد سفارش ${order.orderNo}`,
+      });
+    }
+    if (directLaborRial > 0 && laborAppliedAcc) {
+      glLines.push({
+        accountId: laborAppliedAcc.id,
+        debit: 0,
+        credit: directLaborRial,
+        description: `جذب دستمزد مستقیم تولید سفارش ${order.orderNo}`,
+      });
+    }
+    if (productionOverheadRial > 0 && ohAppliedAcc) {
+      glLines.push({
+        accountId: ohAppliedAcc.id,
+        debit: 0,
+        credit: productionOverheadRial,
+        description: `جذب سربار تولید سفارش ${order.orderNo}`,
+      });
+    }
+
+    const sumDr = glLines.reduce((s, l) => s + l.debit, 0);
+    const sumCr = glLines.reduce((s, l) => s + l.credit, 0);
+    if (sumDr <= 0 || sumDr !== sumCr) {
+      throw new Error(`سند تکمیل تولید سفارش ${order.orderNo} تراز نیست (بدهکار: ${sumDr}، بستانکار: ${sumCr}).`);
+    }
+    const { voucher } = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: actualDate,
+        effectiveDate: actualDate,
+        voucherType: 'normal',
+        description: desc,
+        referenceNo: order.orderNo,
+        sourceSystem: 'erp',
+        sourceType: 'production_completion',
+        sourceDocumentId: order.id,
+        sourceKey: `prd_comp_gl:${order.id}`,
+        lines: glLines,
+      },
+      actor
+    );
+    const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+      allowSameUserSystemPost: true,
+    });
+    order.completionVoucherId = posted.id;
+    order.completionVoucherNo = String(posted.voucherNo);
+    order.glPostingStatus = 'posted_per_order';
   } else {
     order.glPostingStatus = totalProdCost > 0 ? 'pending' : 'not_applicable';
   }
@@ -3740,7 +3961,11 @@ export async function getInventoryGlReconciliation(
 
   const orders = await listProductionOrders(branchId, periodId);
   const pendingOrders = orders.filter((o) => o.status === 'completed' && o.glPostingStatus === 'pending');
-  const pendingVal = pendingOrders.reduce((s, o) => s + o.totalProductionCostRial, 0);
+  // Exclude actualMaterialCostRial already debited to WIP; only non-material pending labor/overhead creates timing delta
+  const pendingVal = pendingOrders.reduce(
+    (s, o) => s + Math.max(0, o.directLaborRial + o.productionOverheadRial),
+    0
+  );
 
   const netDiff = invTotal - glTotal;
   const timingAdjDiff = netDiff - pendingVal;
@@ -4289,50 +4514,122 @@ export async function syncClientDocSequenceLastValue(
 export async function rewindDocSequenceOnDelete(
   branchId: string,
   periodId: string,
-  payload: { docType: ErpDocumentType; remainingMax: number; deletedSeq?: number },
+  payload: { docType: ErpDocumentType; remainingMax?: number; deletedSeq?: number },
   actor: AuthUserLike
 ): Promise<ErpDocSequenceConfig> {
   if (!ALL_DOC_TYPES.includes(payload.docType)) {
     throw new Error('نوع سند معتبر نیست.');
   }
-  const safeRemainingMax = Math.max(0, Math.floor(Number(payload.remainingMax || 0)));
   const configs = await listDocSequenceConfigs(branchId, periodId);
   const cfg = configs.find((c) => c.docType === payload.docType)!;
   const effectivePeriodKey = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
   const seqKey = `doc_${payload.docType}`;
   const { pg, pool } = await getOpsPool(branchId);
 
-  // Security & integrity invariant: deletion rewind can ONLY lower `last_value` down to
-  // `safeRemainingMax` (never arbitrarily inflate a sequence without admin rights).
-  const nextVal = Math.min(cfg.lastValue || 0, safeRemainingMax);
-  const targetVal =
-    typeof payload.deletedSeq === 'number' && payload.deletedSeq > safeRemainingMax
-      ? safeRemainingMax
-      : nextVal;
+  const backingQueryMap: Partial<Record<ErpDocumentType, { sql: string; params: any[] }>> = {
+    journal_voucher: {
+      sql:
+        cfg.scopeMode === 'branch_global'
+          ? `SELECT COALESCE(MAX(voucher_no), 0)::int AS max_num FROM acc_journal_vouchers WHERE branch_id = $1`
+          : `SELECT COALESCE(MAX(voucher_no), 0)::int AS max_num FROM acc_journal_vouchers WHERE branch_id = $1 AND period_id = $2`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    expense_voucher: {
+      sql:
+        cfg.scopeMode === 'branch_global'
+          ? `SELECT COALESCE(MAX(NULLIF(regexp_replace(expense_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM acc_expense_vouchers WHERE branch_id = $1`
+          : `SELECT COALESCE(MAX(NULLIF(regexp_replace(expense_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM acc_expense_vouchers WHERE branch_id = $1 AND period_id = $2`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    purchase_invoice: {
+      sql: `SELECT COALESCE(MAX(NULLIF(regexp_replace(doc_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM erp_purchase_invoices WHERE branch_id = $1${cfg.scopeMode === 'branch_global' ? '' : ' AND period_id = $2'}`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    purchase_receipt: {
+      sql: `SELECT COALESCE(MAX(NULLIF(regexp_replace(doc_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM erp_purchase_receipts WHERE branch_id = $1${cfg.scopeMode === 'branch_global' ? '' : ' AND period_id = $2'}`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    production_order: {
+      sql: `SELECT COALESCE(MAX(NULLIF(regexp_replace(order_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM erp_production_orders WHERE branch_id = $1${cfg.scopeMode === 'branch_global' ? '' : ' AND period_id = $2'}`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    waste_surplus: {
+      sql: `SELECT COALESCE(MAX(NULLIF(regexp_replace(doc_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM acc_waste_surplus_ledger WHERE branch_id = $1${cfg.scopeMode === 'branch_global' ? '' : ' AND period_id = $2'}`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+    sale_invoice: {
+      sql: `SELECT COALESCE(MAX(NULLIF(regexp_replace(invoice_no, '[^0-9]', '', 'g'), '')::bigint), 0)::bigint AS max_num FROM pos_invoices WHERE branch_id = $1${cfg.scopeMode === 'branch_global' ? '' : ' AND period_id = $2'}`,
+      params: cfg.scopeMode === 'branch_global' ? [branchId] : [branchId, periodId],
+    },
+  };
 
   if (!pg || !pool) {
+    const currentLast = localOps.seq.get(`${seqKey}:${branchId}:${effectivePeriodKey}`) ?? (cfg.lastValue || 0);
+    const requestedMax =
+      typeof payload.remainingMax === 'number' && Number.isFinite(payload.remainingMax)
+        ? Math.max(0, Math.floor(payload.remainingMax))
+        : currentLast;
+    // Security invariant: deletion rewind can NEVER inflate last_value upward
+    const targetVal = Math.min(currentLast, requestedMax);
     localOps.seq.set(`${seqKey}:${branchId}:${effectivePeriodKey}`, targetVal);
   } else {
-    await pool.query(
-      `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
-       VALUES ($1, $2, $3, $4, NOW())
-       ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
-         last_value = EXCLUDED.last_value,
-         updated_at = NOW()`,
-      [branchId, effectivePeriodKey, seqKey, targetVal]
-    );
-    if (payload.docType === 'journal_voucher' || payload.docType === 'expense_voucher') {
-      const accSeqKey = payload.docType === 'journal_voucher' ? 'journal' : 'expense';
-      await pool
-        .query(
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const curSeqRes = await client.query(
+        `SELECT last_value FROM erp_doc_sequences
+         WHERE branch_id = $1 AND period_id = $2 AND seq_type = $3
+         FOR UPDATE`,
+        [branchId, effectivePeriodKey, seqKey]
+      );
+      const currentLast = curSeqRes.rowCount ? Math.max(0, Number(curSeqRes.rows[0].last_value || 0)) : Math.max(0, cfg.lastValue || 0);
+
+      let serverMax = currentLast;
+      const backing = backingQueryMap[payload.docType];
+      if (backing) {
+        await client.query('SAVEPOINT sp_seq_max');
+        try {
+          const maxRes = await client.query(backing.sql, backing.params);
+          const rawMax = Number(maxRes.rows[0]?.max_num || 0);
+          serverMax = Number.isFinite(rawMax) && rawMax >= 0 ? Math.floor(rawMax) : currentLast;
+          await client.query('RELEASE SAVEPOINT sp_seq_max');
+        } catch (err: any) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_seq_max');
+          await client.query('RELEASE SAVEPOINT sp_seq_max');
+          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+        }
+      } else if (typeof payload.deletedSeq === 'number' && payload.deletedSeq === currentLast && currentLast > 0) {
+        // For client-only doc types without a PG table, only allow stepping back by 1 when deleting the exact tip
+        serverMax = currentLast - 1;
+      }
+
+      // Never trust client remainingMax to inflate or arbitrarily drop server-backed sequence
+      const targetVal = Math.min(currentLast, serverMax);
+      await client.query(
+        `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
+           last_value = LEAST(erp_doc_sequences.last_value, EXCLUDED.last_value),
+           updated_at = NOW()`,
+        [branchId, effectivePeriodKey, seqKey, targetVal]
+      );
+      if (payload.docType === 'journal_voucher' || payload.docType === 'expense_voucher') {
+        const accSeqKey = payload.docType === 'journal_voucher' ? 'journal' : 'expense';
+        await client.query(
           `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number, updated_at)
            VALUES ($1, $2, $3, $4, NOW())
            ON CONFLICT (branch_id, period_id, seq_key) DO UPDATE SET
-             last_number = EXCLUDED.last_number,
+             last_number = LEAST(acc_voucher_sequences.last_number, EXCLUDED.last_number),
              updated_at = NOW()`,
-          [branchId, periodId, accSeqKey, targetVal]
-        )
-        .catch(() => undefined);
+          [branchId, effectivePeriodKey, accSeqKey, targetVal]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
   }
 

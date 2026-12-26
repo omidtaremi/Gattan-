@@ -11,6 +11,7 @@ import zlib from 'node:zlib';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import compression from 'compression';
+import { isProductionEnv } from './src/server/envMode.ts';
 import {
   initPostgres,
   hasPostgresEnv,
@@ -326,12 +327,7 @@ function requireImageUploadAccess(
   next();
 }
 
-const hasBuiltDist = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
-const isProductionEnv =
-  process.env.NODE_ENV === 'production' ||
-  process.env.APP_ENV === 'production' ||
-  (process.env.npm_lifecycle_event === 'start' && hasBuiltDist) ||
-  (Boolean(process.env.K_SERVICE) && process.env.NODE_ENV !== 'development' && hasBuiltDist);
+// isProductionEnv imported from ./src/server/envMode.ts (fail-closed by default unless ALLOW_DEV_NO_PG=true)
 
 async function requirePrintQueueAccess(
   req: AuthenticatedRequest,
@@ -449,7 +445,7 @@ async function startServer() {
           callback(null, true);
           return;
         }
-        if (allowedCorsOrigins.size === 0 || allowedCorsOrigins.has(origin)) {
+        if (allowedCorsOrigins.has(origin)) {
           callback(null, true);
           return;
         }
@@ -472,9 +468,15 @@ async function startServer() {
     })
   );
 
-  // Safe streaming gzip JSON request decompression (with strict compressed & decompressed size bounds)
-  const MAX_COMPRESSED_BYTES = 50 * 1024 * 1024;
-  const MAX_DECOMPRESSED_BYTES = 150 * 1024 * 1024;
+  // Safe streaming gzip JSON request decompression (2mb default, 150mb only on dedicated bulk/backup paths)
+  const isLargeBodyPath = (p: string): boolean =>
+    p.startsWith('/api/db/sync') ||
+    p.startsWith('/api/db/import') ||
+    p.startsWith('/api/uploads/image') ||
+    p.startsWith('/api/server-backups/upload') ||
+    p.startsWith('/api/saman/') ||
+    p.startsWith('/api/sepidar/');
+
   app.use((req: Request, res: Response, next: NextFunction) => {
     const encoding = String(req.headers['content-encoding'] || '').trim().toLowerCase();
     if (encoding !== 'gzip') {
@@ -482,8 +484,12 @@ async function startServer() {
       return;
     }
 
+    const allowLarge = isLargeBodyPath(req.path || '');
+    const maxCompressed = allowLarge ? 50 * 1024 * 1024 : 1 * 1024 * 1024;
+    const maxDecompressed = allowLarge ? 150 * 1024 * 1024 : 2 * 1024 * 1024;
+
     const declaredLen = Number(req.headers['content-length'] || 0);
-    if (declaredLen > MAX_COMPRESSED_BYTES) {
+    if (declaredLen > maxCompressed) {
       res.status(413).json({ ok: false, error: 'حجم بسته فشرده ارسالی بیش از حد مجاز است.' });
       return;
     }
@@ -492,7 +498,7 @@ async function startServer() {
     let decompressedBytes = 0;
     let settled = false;
     const chunks: Buffer[] = [];
-    const gunzip = zlib.createGunzip();
+    const gunzip = zlib.createGunzip({ maxOutputLength: maxDecompressed });
 
     const fail = (status: number, message: string) => {
       if (settled) return;
@@ -504,7 +510,7 @@ async function startServer() {
 
     req.on('data', (chunk: Buffer) => {
       compressedBytes += chunk.length;
-      if (compressedBytes > MAX_COMPRESSED_BYTES) {
+      if (compressedBytes > maxCompressed) {
         fail(413, 'حجم بسته فشرده ارسالی بیش از حد مجاز است.');
       }
     });
@@ -513,14 +519,14 @@ async function startServer() {
 
     gunzip.on('data', (chunk: Buffer) => {
       decompressedBytes += chunk.length;
-      if (decompressedBytes > MAX_DECOMPRESSED_BYTES) {
+      if (decompressedBytes > maxDecompressed) {
         fail(413, 'حجم داده پس از بازگشایی بیش از حد مجاز است.');
         return;
       }
       chunks.push(chunk);
     });
 
-    gunzip.on('error', () => fail(400, 'بسته فشرده ارسالی نامعتبر است.'));
+    gunzip.on('error', () => fail(400, 'بسته فشرده ارسالی نامعتبر است یا حجم آن بیش از حد مجاز است.'));
 
     gunzip.on('end', () => {
       if (settled) return;
@@ -539,7 +545,15 @@ async function startServer() {
     req.pipe(gunzip);
   });
 
-  app.use(express.json({ limit: '150mb' }));
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  const bulkJsonParser = express.json({ limit: '150mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (isLargeBodyPath(req.path || '')) {
+      bulkJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // Ensure body-parser errors (413 Payload Too Large / malformed JSON) return clean JSON instead of HTML
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
@@ -793,7 +807,7 @@ async function startServer() {
         res.cookie('gatan_token', result.token, {
           httpOnly: true,
           secure: isProductionEnv || https,
-          sameSite: https ? 'none' : 'lax',
+          sameSite: 'lax',
           maxAge: 7 * 24 * 3600 * 1000, // 7 days — aligned with SESSION_TTL_HOURS in PostgreSQL
           path: '/',
         });
@@ -818,7 +832,7 @@ async function startServer() {
     res.clearCookie('gatan_token', {
       httpOnly: true,
       secure: isProductionEnv || https,
-      sameSite: https ? 'none' : 'lax',
+      sameSite: 'lax',
       path: '/',
     });
     res.json({ ok: true });
@@ -1099,12 +1113,17 @@ async function startServer() {
         req.query.afterChunkIndex !== undefined && String(req.query.afterChunkIndex).trim() !== ''
           ? Number(req.query.afterChunkIndex)
           : undefined;
+      const periodId =
+        typeof req.query.periodId === 'string' && req.query.periodId.trim() !== ''
+          ? req.query.periodId.trim()
+          : undefined;
 
       const page = await loadCollectionPageFromPg(req.authUser!, key, req.branchId, {
         limit: Number.isFinite(limit) ? limit : undefined,
         afterSortOrder: Number.isFinite(afterSortOrder) ? afterSortOrder : undefined,
         afterRecordId,
         afterChunkIndex: Number.isFinite(afterChunkIndex) ? afterChunkIndex : undefined,
+        periodId,
       });
       res.json({ ok: true, ...page });
     } catch (err: any) {
@@ -1552,20 +1571,22 @@ async function startServer() {
     }
   });
 
-  app.get('/api/server-backups/schedule', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/server-backups/schedule', requireAuth, requireAdmin, requireBranchAccess, async (_req: AuthenticatedRequest, res: Response) => {
     try {
       res.json({ ok: true, scheduler: getServerBackupSchedulerStatus() });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات زمان‌بندی بکاپ' });
+      console.error('server-backups/schedule GET error:', err);
+      res.status(500).json({ ok: false, error: 'خطا در دریافت تنظیمات زمان‌بندی بکاپ' });
     }
   });
 
-  app.put('/api/server-backups/schedule', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/server-backups/schedule', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const updated = updateServerBackupScheduleConfig(req.body || {});
       res.json({ ok: true, config: updated, scheduler: getServerBackupSchedulerStatus() });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات زمان‌بندی بکاپ' });
+      console.error('server-backups/schedule PUT error:', err);
+      res.status(500).json({ ok: false, error: 'خطا در ذخیره تنظیمات زمان‌بندی بکاپ' });
     }
   });
 
@@ -1731,7 +1752,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/server-backups/prune', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/server-backups/prune', requireAuth, requireAdmin, requireBranchAccess, async (_req: AuthenticatedRequest, res: Response) => {
     try {
       const removed = pruneExpiredServerBackups();
       res.json({
@@ -1741,20 +1762,22 @@ async function startServer() {
         scheduler: getServerBackupSchedulerStatus(),
       });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در پاکسازی پشتیبان‌های منقضی' });
+      console.error('server-backups/prune error:', err);
+      res.status(500).json({ ok: false, error: 'خطا در پاکسازی پشتیبان‌های منقضی' });
     }
   });
 
-  app.delete('/api/server-backups/:filename', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/server-backups/:filename', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       deleteServerBackupFromDisk(req.params.filename || '');
       res.json({ ok: true, message: 'فایل پشتیبان سرور حذف شد.' });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در حذف پشتیبان سرور' });
+      console.error('server-backups DELETE error:', err);
+      res.status(500).json({ ok: false, error: 'خطا در حذف پشتیبان سرور' });
     }
   });
 
-  app.get('/api/server-backups/download/:filename', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/server-backups/download/:filename', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const filePath = resolveServerBackupDownloadPath(req.params.filename || '');
       if (!filePath) {
@@ -1763,7 +1786,8 @@ async function startServer() {
       }
       res.download(filePath, path.basename(filePath));
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دانلود فایل' });
+      console.error('server-backups download error:', err);
+      res.status(500).json({ ok: false, error: 'خطا در دانلود فایل' });
     }
   });
 

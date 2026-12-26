@@ -8,6 +8,7 @@
 
 import type { Express, Request, Response, NextFunction } from 'express';
 import QRCode from 'qrcode';
+import { isProductionEnv } from './envMode.ts';
 import {
   canAccessSubTabOrModule,
   canAccessTab,
@@ -133,8 +134,7 @@ interface AuthReq extends Request {
   branchId?: string;
 }
 
-const isProductionEnv =
-  process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+// isProductionEnv imported from ./envMode.ts (fail-closed by default unless ALLOW_DEV_NO_PG=true)
 
 // Simple in-memory sliding-window Rate Limiter for public & SMS endpoints
 function createRateLimiter(maxRequests: number, windowMs: number, maxBuckets = 5000) {
@@ -177,8 +177,11 @@ function createRateLimiter(maxRequests: number, windowMs: number, maxBuckets = 5
 }
 
 function getRequestOrigin(req: Request): string {
-  const configured = String(process.env.ONLINE_STORE_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  const configured = String(process.env.ONLINE_STORE_PUBLIC_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
+  if (isProductionEnv) {
+    throw new Error('آدرس عمومی سامانه (ONLINE_STORE_PUBLIC_URL یا APP_URL) در محیط عملیاتی تنظیم نشده است.');
+  }
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
   return `${proto}://${host}`;
@@ -226,30 +229,45 @@ function isRequestHttps(req: Request): boolean {
 
 function setCustomerAuthCookie(req: Request, res: Response, rawToken: string): void {
   const maxAgeSec = 30 * 24 * 60 * 60;
-  const secure = isRequestHttps(req);
+  const secure = isProductionEnv || isRequestHttps(req);
   const parts = [
     `${CUSTOMER_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     'HttpOnly',
     'Path=/',
     `Max-Age=${maxAgeSec}`,
+    'SameSite=Lax',
   ];
-  if (secure) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
+  if (secure) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearCustomerAuthCookie(req: Request, res: Response): void {
-  const secure = isRequestHttps(req);
-  const parts = [`${CUSTOMER_COOKIE_NAME}=`, 'HttpOnly', 'Path=/', 'Max-Age=0'];
-  if (secure) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
+  const secure = isProductionEnv || isRequestHttps(req);
+  const parts = [`${CUSTOMER_COOKIE_NAME}=`, 'HttpOnly', 'Path=/', 'Max-Age=0', 'SameSite=Lax'];
+  if (secure) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function getAllowedOriginsSet(): Set<string> {
+  const set = new Set<string>();
+  const rawList = [
+    process.env.CORS_ALLOWED_ORIGINS || '',
+    process.env.ONLINE_STORE_PUBLIC_URL || '',
+    process.env.APP_URL || '',
+  ];
+  for (const chunk of rawList) {
+    for (const part of chunk.split(',')) {
+      const cleaned = part.trim().replace(/\/+$/, '');
+      if (cleaned) {
+        try {
+          set.add(new URL(cleaned).origin);
+        } catch {
+          // ignore malformed origin entry
+        }
+      }
+    }
+  }
+  return set;
 }
 
 function isCsrfSafeForCookieMutation(req: Request): boolean {
@@ -257,10 +275,16 @@ function isCsrfSafeForCookieMutation(req: Request): boolean {
     return true;
   }
   const origin = String(req.headers.origin || '').trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').trim();
-  if (!origin || !host) return false;
+  if (!origin) return false;
   try {
-    return new URL(origin).host === host;
+    const parsedOrigin = new URL(origin);
+    const allowlist = getAllowedOriginsSet();
+    if (allowlist.size > 0) {
+      return allowlist.has(parsedOrigin.origin);
+    }
+    if (isProductionEnv) return false;
+    const host = String(req.get('host') || '').trim();
+    return Boolean(host) && parsedOrigin.host === host;
   } catch {
     return false;
   }
@@ -366,7 +390,7 @@ export function mountOnlineStoreRoutes(
       shopCatalogCache.set(cacheKey, { payload, expiresAt: now + SHOP_CATALOG_CACHE_TTL_MS });
       res.json(payload);
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری فروشگاه آنلاین' });
+      res.status(500).json({ ok: false, error: 'خطا در بارگذاری فروشگاه آنلاین' });
     }
   });
 
@@ -436,7 +460,7 @@ export function mountOnlineStoreRoutes(
       }
       res.json({ ok: true, authenticated: true, customer });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در بررسی نشست کاربری' });
+      res.status(500).json({ ok: false, error: 'خطا در بررسی نشست کاربری' });
     }
   });
 
@@ -526,7 +550,7 @@ export function mountOnlineStoreRoutes(
       const orders = await listCustomerOwnOrders(customer.mobile, branchId);
       res.json({ ok: true, orders });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه سفارش‌ها' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت تاریخچه سفارش‌ها' });
     }
   });
 
@@ -537,7 +561,7 @@ export function mountOnlineStoreRoutes(
       const branches = await listPublicBranchesWithGeo();
       res.json({ ok: true, branches });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت موقعیت شعب' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت موقعیت شعب' });
     }
   });
 
@@ -713,7 +737,7 @@ export function mountOnlineStoreRoutes(
 
       res.json({ ok: true, order });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در پیگیری سفارش' });
+      res.status(500).json({ ok: false, error: 'خطا در پیگیری سفارش' });
     }
   });
 
@@ -774,12 +798,14 @@ export function mountOnlineStoreRoutes(
       });
 
       if (result.ok && result.orderCode) {
-        broadcastBranchUpdate(branchId, {
-          type: 'online_order_updated',
-          keys: ['online_orders'],
-          orderCode: result.orderCode,
-          actorUsername: `gateway:${provider}`,
-        });
+        if (/^[a-zA-Z0-9_-]{1,80}$/.test(branchId)) {
+          broadcastBranchUpdate(branchId, {
+            type: 'online_order_updated',
+            keys: ['online_orders'],
+            orderCode: result.orderCode,
+            actorUsername: `gateway:${provider}`,
+          });
+        }
       }
 
       const qs = new URLSearchParams();
@@ -840,7 +866,7 @@ export function mountOnlineStoreRoutes(
       const settings = await getBranchStoreSettings(req.branchId);
       res.json({ ok: true, settings });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات فروشگاه' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت تنظیمات فروشگاه' });
     }
   });
 
@@ -869,7 +895,7 @@ export function mountOnlineStoreRoutes(
       const items = await listOnlineProductInventory(req.branchId);
       res.json({ ok: true, items });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت موجودی آنلاین' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت موجودی آنلاین' });
     }
   });
 
@@ -897,7 +923,7 @@ export function mountOnlineStoreRoutes(
       );
       res.json({ ok: true, ...result });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در بازنشانی سقف روزانه' });
+      res.status(500).json({ ok: false, error: 'خطا در بازنشانی سقف روزانه' });
     }
   });
 
@@ -911,7 +937,7 @@ export function mountOnlineStoreRoutes(
       });
       res.json({ ok: true, orders });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سفارش‌های آنلاین' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت سفارش‌های آنلاین' });
     }
   });
 
@@ -924,7 +950,7 @@ export function mountOnlineStoreRoutes(
       }
       res.json({ ok: true, order });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات سفارش' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت جزئیات سفارش' });
     }
   });
 
@@ -1093,9 +1119,12 @@ export function mountOnlineStoreRoutes(
         rawKind === 'workshop' ? 'workshop' : rawKind === 'courier' ? 'courier' : 'receipt';
       const mode: 'enqueue' | 'direct' = req.body?.mode === 'direct' ? 'direct' : 'enqueue';
 
-      const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-      const baseOrigin = hostHeader ? `${protoHeader}://${hostHeader}` : '';
+      let baseOrigin = '';
+      try {
+        baseOrigin = getRequestOrigin(req);
+      } catch {
+        baseOrigin = '';
+      }
       const trackingUrl = baseOrigin
         ? `${baseOrigin}/shop?track=${encodeURIComponent(order.publicOrderCode)}`
         : order.publicOrderCode;
@@ -1197,7 +1226,7 @@ export function mountOnlineStoreRoutes(
       ]);
       res.json({ ok: true, gateways, transactions });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات درگاه پرداخت' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت تنظیمات درگاه پرداخت' });
     }
   });
 
@@ -1242,7 +1271,7 @@ export function mountOnlineStoreRoutes(
       const overview = await getCourierFinanceOverview(req.branchId || DEFAULT_BRANCH_ID);
       res.json({ ok: true, ...overview });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش ناوگان پیک‌ها' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت گزارش ناوگان پیک‌ها' });
     }
   });
 
@@ -1396,7 +1425,7 @@ export function mountOnlineStoreRoutes(
       );
       res.json({ ok: true, ...data });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری داده‌های CRM' });
+      res.status(500).json({ ok: false, error: 'خطا در بارگذاری داده‌های CRM' });
     }
   });
 
@@ -1483,7 +1512,7 @@ export function mountOnlineStoreRoutes(
       ]);
       res.json({ ok: true, config, templates, ...history });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری پنل پیامک' });
+      res.status(500).json({ ok: false, error: 'خطا در بارگذاری پنل پیامک' });
     }
   });
 
@@ -1650,7 +1679,7 @@ export function mountOnlineStoreRoutes(
       const productIds = await getCustomerWishlist(resolvedBranchId, authCustomer.id);
       res.json({ ok: true, authenticated: true, productIds });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست علاقه‌مندی‌ها' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت لیست علاقه‌مندی‌ها' });
     }
   });
 
@@ -1744,7 +1773,7 @@ export function mountOnlineStoreRoutes(
       const reviews = await getFeaturedApprovedReviews(resolvedBranchId, Number(req.query.limit || 6));
       res.json({ ok: true, reviews });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های منتخب' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت دیدگاه‌های منتخب' });
     }
   });
 
@@ -1757,7 +1786,7 @@ export function mountOnlineStoreRoutes(
       const data = await getApprovedProductReviews(resolvedBranchId, String(req.params.productId || ''));
       res.json({ ok: true, ...data });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های محصول' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت دیدگاه‌های محصول' });
     }
   });
 
@@ -1806,7 +1835,7 @@ export function mountOnlineStoreRoutes(
       const promoCodes = await listPromoCodesAdmin(req.branchId || DEFAULT_BRANCH_ID);
       res.json({ ok: true, promoCodes });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت کدهای تخفیف' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت کدهای تخفیف' });
     }
   });
 
@@ -1846,7 +1875,7 @@ export function mountOnlineStoreRoutes(
       const reviews = await listReviewsAdmin(req.branchId || DEFAULT_BRANCH_ID, status);
       res.json({ ok: true, reviews });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های مشتریان' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت دیدگاه‌های مشتریان' });
     }
   });
 
@@ -1893,7 +1922,7 @@ export function mountOnlineStoreRoutes(
       const wallet = await getCustomerWalletSummary(resolvedBranchId, authCustomer.mobile);
       res.json({ ok: true, wallet: { ...wallet, customerName: authCustomer.fullName } });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت اطلاعات کیف پول' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت اطلاعات کیف پول' });
     }
   });
 
@@ -1973,7 +2002,7 @@ export function mountOnlineStoreRoutes(
       const overview = await getCashbackAdminOverview(req.branchId || DEFAULT_BRANCH_ID);
       res.json({ ok: true, overview });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت آمار کش‌بک' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت آمار کش‌بک' });
     }
   });
 
@@ -1984,7 +2013,7 @@ export function mountOnlineStoreRoutes(
       const campaigns = await listCashbackCampaigns(req.branchId || DEFAULT_BRANCH_ID, { status, search });
       res.json({ ok: true, campaigns });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست کمپین‌های کش‌بک' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت لیست کمپین‌های کش‌بک' });
     }
   });
 
@@ -2066,7 +2095,7 @@ export function mountOnlineStoreRoutes(
       });
       res.json({ ok: true, grants });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جدول کش‌بک مشتریان' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت جدول کش‌بک مشتریان' });
     }
   });
 
@@ -2149,7 +2178,7 @@ export function mountOnlineStoreRoutes(
       const wallets = await listAdminWalletDirectory(req.branchId || DEFAULT_BRANCH_ID, search);
       res.json({ ok: true, wallets });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست کیف پول مشتریان' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت فهرست کیف پول مشتریان' });
     }
   });
 

@@ -279,6 +279,26 @@ export function saveBase64ImageToDisk(
     return { ok: false, error: 'حجم تصویر بیش از حد مجاز (۱۲ مگابایت) است.' };
   }
 
+  // Magic-byte signature check to prevent disguised non-image uploads from reaching ImageMagick or disk
+  const isValidMagic = (() => {
+    if (buffer.length < 12) return false;
+    if (ext === 'jpg') return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    if (ext === 'png') {
+      return (
+        buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+        buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+      );
+    }
+    if (ext === 'gif') return buffer.subarray(0, 6).toString('ascii') === 'GIF87a' || buffer.subarray(0, 6).toString('ascii') === 'GIF89a';
+    if (ext === 'webp') return buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (ext === 'bmp') return buffer[0] === 0x42 && buffer[1] === 0x4d;
+    if (ext === 'avif' || ext === 'heic') return buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+    return false;
+  })();
+  if (!isValidMagic) {
+    return { ok: false, error: 'امضای باینری فایل تصویری با پسوند اعلام‌شده مطابقت ندارد.' };
+  }
+
   // Server-side safety net: auto-convert non-WebP or oversized WebP into optimal WebP
   if (ext !== 'webp' || buffer.length > SERVER_WEBP_REENCODE_THRESHOLD_BYTES) {
     const optimized = tryConvertBufferToOptimizedWebp(buffer, ext);

@@ -811,6 +811,7 @@ export async function fetchCollectionPageFromPostgres(
     afterSortOrder?: number;
     afterRecordId?: string;
     afterChunkIndex?: number;
+    periodId?: string;
   }
 ): Promise<{
   ok: boolean;
@@ -836,6 +837,7 @@ export async function fetchCollectionPageFromPostgres(
     if (options?.afterSortOrder !== undefined) params.set('afterSortOrder', String(options.afterSortOrder));
     if (options?.afterRecordId) params.set('afterRecordId', options.afterRecordId);
     if (options?.afterChunkIndex !== undefined) params.set('afterChunkIndex', String(options.afterChunkIndex));
+    if (options?.periodId && options.periodId.trim()) params.set('periodId', options.periodId.trim());
 
     const res = await fetchWithTransientRetry(
       `/api/db/collection-page?${params.toString()}`,
@@ -894,6 +896,7 @@ export async function loadDatabaseBatchedFromPostgres(
     includeUsersAndRoles?: boolean;
     deferLargeThresholdItems?: number;
     concurrency?: number;
+    periodId?: string;
     onProgress?: (completed: number, total: number, currentKey?: string) => void;
   }
 ): Promise<{
@@ -911,11 +914,16 @@ export async function loadDatabaseBatchedFromPostgres(
   const versions: Record<string, number> = {};
   const collections: Record<string, unknown> = {};
   const deferredItems: DbCollectionManifestItem[] = [];
+  const scopedPeriodId = typeof options?.periodId === 'string' && options.periodId.trim()
+    ? options.periodId.trim()
+    : undefined;
 
   if (options?.keysToLoad) {
     manifestItems = options.keysToLoad;
-    for (const item of manifestItems) {
-      versions[item.key] = item.version;
+    if (!scopedPeriodId) {
+      for (const item of manifestItems) {
+        versions[item.key] = item.version;
+      }
     }
   } else {
     const manifest = await fetchDatabaseManifestFromPostgres(branchId);
@@ -1046,6 +1054,7 @@ export async function loadDatabaseBatchedFromPostgres(
           const pageRes = await fetchCollectionPageFromPostgres(key, {
             branchId: resolvedBranchId,
             limit: pageLimit,
+            periodId: scopedPeriodId && task.item.isRecordStore ? scopedPeriodId : undefined,
             ...(cursor || {}),
           });
           if (!pageRes.ok) {
@@ -1056,7 +1065,8 @@ export async function loadDatabaseBatchedFromPostgres(
             return;
           }
           if (pageRes.branchId && !resolvedBranchId) resolvedBranchId = pageRes.branchId;
-          if (typeof pageRes.version === 'number') {
+          // Never overwrite the full-collection version when only a period-filtered subset was fetched
+          if (typeof pageRes.version === 'number' && !(scopedPeriodId && task.item.isRecordStore)) {
             versions[key] = pageRes.version;
           }
           if (pageRes.storageType === 'inline') {

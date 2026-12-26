@@ -164,6 +164,7 @@ const RAW_SYNC_MIRROR_TABLES = new Set([
   'saman_staging_records',
   'saman_audit_logs',
   'sepidar_staging_records',
+  'sepidar_imported_documents',
   'sepidar_audit_logs',
   'sepidar_error_logs',
   'sepidar_transfer_history',
@@ -320,9 +321,11 @@ function writeStreamChunk(stream: NodeJS.WritableStream, chunk: string | Buffer)
   });
 }
 
+const MAX_BACKUP_GUNZIP_BYTES = 500 * 1024 * 1024;
+
 function gunzipAsync(buf: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    zlib.gunzip(buf, (err, out) => {
+    zlib.gunzip(buf, { maxOutputLength: MAX_BACKUP_GUNZIP_BYTES }, (err, out) => {
       if (err) reject(err);
       else resolve(out);
     });
@@ -1322,8 +1325,8 @@ export async function restoreServerBackupFromDisk(options: {
       throw new Error('محتوای دیتابیس داخل فایل پشتیبان یافت نشد یا خالی است.');
     }
 
-    // Verify stream SHA-256 checksum for v3.1 backups (zero extra memory)
-    if (indexEntry?.sha256 && !split.header.payloadSha256 && indexEntry.sha256 !== split.sha256) {
+    // Always verify stream SHA-256 checksum when index metadata supplies one
+    if (indexEntry?.sha256 && indexEntry.sha256 !== split.sha256) {
       throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
     }
 

@@ -182,7 +182,9 @@ export default function DatabaseBackupModal({
       const res = await previewDatabaseLighteningApi(daysOverride ?? dbLogRetentionDays);
       if (res.ok && res.preview) {
         setDbPreview(res.preview);
-        setSelectedRuleIds(res.preview.categories.filter((c) => c.eligibleRows > 0).map((c) => c.id));
+        setSelectedRuleIds(
+          res.preview.categories.filter((c) => c.eligibleRows > 0 && !c.optInOnly).map((c) => c.id)
+        );
         if (res.scheduler) setScheduler(res.scheduler);
       } else if (res.error) {
         setStatusBanner({ type: 'error', text: res.error });
@@ -446,9 +448,14 @@ export default function DatabaseBackupModal({
 
   const handleExecuteDbLightening = () => {
     if (!isAdmin || serverMode !== 'postgres') return;
+    const includesSepidarArchive = selectedRuleIds.includes('archive_sepidar_transferred_payloads');
     askConfirm(
       'پاکسازی و سبک‌سازی ایمن دیتابیس VPS',
-      `داده‌های منقضی (لاگ‌های قدیمی‌تر از ${toPersianDigits(dbLogRetentionDays)} روز، تکه‌های منسوخ قدیمی، نشست‌های منقضی و سنگ‌قبرهای قدیمی) بدون قفل‌شدن دیتابیس حذف می‌شوند. تمامی داده‌های خام سپیدار و سامان، حقوق و دستمزد و اسناد حسابداری دست‌نخورده باقی می‌مانند. ادامه می‌دهید؟`,
+      `داده‌های منقضی (لاگ‌های قدیمی‌تر از ${toPersianDigits(dbLogRetentionDays)} روز، تکه‌های منسوخ قدیمی، نشست‌های منقضی و سنگ‌قبرهای قدیمی) بدون قفل‌شدن دیتابیس حذف می‌شوند. ${
+        includesSepidarArchive
+          ? 'هشدار: طبق انتخاب دستی شما، payload_json اسناد منتقل‌شده سپیدار قدیمی‌تر از بازه انتخابی خالی می‌شود (متادیتا، شماره سند، تاریخ، مبلغ، هش و شناسه ERP حفظ می‌شوند). '
+          : 'تمامی داده‌های خام سپیدار و سامان، حقوق و دستمزد و اسناد حسابداری دست‌نخورده باقی می‌مانند. '
+      }ادامه می‌دهید؟`,
       async () => {
         setDbMaintLoading(true);
         setStatusBanner(null);
@@ -1249,11 +1256,16 @@ export default function DatabaseBackupModal({
                               className="mt-1 rounded accent-amber-600"
                             />
                             <div className="min-w-0">
-                              <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                              <div className="font-bold text-slate-800 dark:text-slate-100 flex flex-wrap items-center gap-2">
                                 <span>{cat.label}</span>
                                 <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
                                   {cat.tableName}
                                 </span>
+                                {cat.optInOnly && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold">
+                                    اختیاری / دستی
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400">{cat.description}</div>
                             </div>

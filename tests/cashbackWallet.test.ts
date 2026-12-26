@@ -25,8 +25,8 @@ import {
   parseJalaliDateTimeToIso,
   selectBestCashbackCampaignForOrder,
   type CashbackCampaignRecord,
-} from '../src/shared/cashbackWallet';
-import { matchPersianString } from '../src/utils/persianUtils';
+} from '../src/shared/cashbackWallet.ts';
+import { matchPersianString } from '../src/utils/persianUtils.ts';
 import {
   awardOrderCashbackIfEligible,
   commitWalletReservationForOrder,
@@ -39,7 +39,7 @@ import {
   reserveWalletCreditForOrder,
   resetLocalCashbackStoreForTests,
   upsertCashbackCampaign,
-} from '../src/server/cashbackWalletRepo';
+} from '../src/server/cashbackWalletRepo.ts';
 
 const BRANCH_ID = 'test-branch-cashback';
 const CUSTOMER_MOBILE = '09121234567';

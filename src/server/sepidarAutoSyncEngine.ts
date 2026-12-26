@@ -2154,10 +2154,20 @@ export async function runSepidarAutoSyncForBranch(params: {
 
     const productById = new Map<string, Product>();
     const productBySepidarId = new Map<string, Product>();
+    const productBySepidarIdAnyPeriod = new Map<string, Product>();
+    const stagingItemMetaBySourceId = new Map<
+      string,
+      { title: string; code: string; erpRecordId: string | null; unit: string }
+    >();
     for (const pr of products) {
       productById.set(pr.id, pr);
-      if (pr.periodId === activePeriodId && pr.sepidarSourceId) {
-        productBySepidarId.set(pr.sepidarSourceId, pr);
+      if (pr.sepidarSourceId) {
+        if (!productBySepidarIdAnyPeriod.has(pr.sepidarSourceId) || pr.periodId === activePeriodId) {
+          productBySepidarIdAnyPeriod.set(pr.sepidarSourceId, pr);
+        }
+        if (pr.periodId === activePeriodId) {
+          productBySepidarId.set(pr.sepidarSourceId, pr);
+        }
       }
     }
 
@@ -2841,6 +2851,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             }
             if (prod) {
               productBySepidarId.set(rec.sourceId, prod);
+              productBySepidarIdAnyPeriod.set(rec.sourceId, prod);
               if (res.mutatedProducts) markRecordUpsert('products', prod);
             } else if (res.mutatedProducts) {
               dirtyFullCollections.add('products');
@@ -3273,10 +3284,56 @@ export async function runSepidarAutoSyncForBranch(params: {
         }> = [];
 
         const batchPartyRefs = new Set<string>();
+        const batchMissingItemRefs = new Set<string>();
         for (const rec of batch) {
           if (rec.payload?.PartyRef) batchPartyRefs.add(String(rec.payload.PartyRef).trim());
+          const rawItems = Array.isArray(rec.payload?.Items) ? rec.payload.Items : [];
+          for (const it of rawItems) {
+            const ref = String(it?.ItemRef ?? '').trim();
+            if (!ref) continue;
+            if (!productBySepidarId.has(ref) && !stagingItemMetaBySourceId.has(ref)) {
+              batchMissingItemRefs.add(ref);
+            }
+          }
         }
         await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
+
+        if (batchMissingItemRefs.size > 0) {
+          try {
+            const refArr = Array.from(batchMissingItemRefs);
+            const itemMetaRes = await pool.query<{
+              source_id: string;
+              erp_record_id: string | null;
+              title: string | null;
+              name: string | null;
+              code: string | null;
+              unit_title: string | null;
+            }>(
+              `SELECT
+                 source_id,
+                 erp_record_id,
+                 NULLIF(TRIM(COALESCE(payload_json->>'Title', '')), '') AS title,
+                 NULLIF(TRIM(COALESCE(payload_json->>'Name', '')), '') AS name,
+                 NULLIF(TRIM(COALESCE(payload_json->>'Code', '')), '') AS code,
+                 NULLIF(TRIM(COALESCE(payload_json->>'UnitTitle', '')), '') AS unit_title
+               FROM sepidar_staging_records
+               WHERE branch_id = $1 AND entity_type = 'item' AND source_id = ANY($2::text[])`,
+              [branchId, refArr]
+            );
+            for (const r of itemMetaRes.rows) {
+              const sid = String(r.source_id || '').trim();
+              if (!sid) continue;
+              stagingItemMetaBySourceId.set(sid, {
+                title: String(r.title || r.name || '').trim(),
+                code: String(r.code || '').trim(),
+                erpRecordId: r.erp_record_id ? String(r.erp_record_id).trim() : null,
+                unit: String(r.unit_title || '').trim(),
+              });
+            }
+          } catch (itemMetaErr: any) {
+            console.warn('[SepidarAutoSync] Non-fatal item metadata lookup warning:', itemMetaErr?.message || itemMetaErr);
+          }
+        }
 
         for (let idxSale = 0; idxSale < batch.length; idxSale++) {
           if (idxSale > 0 && idxSale % 200 === 0) await yieldToEventLoop();
@@ -3377,7 +3434,18 @@ export async function runSepidarAutoSyncForBranch(params: {
           for (let idx = 0; idx < itemsArr.length; idx++) {
             const it = itemsArr[idx];
             const itemRef = String(it?.ItemRef ?? '').trim();
-            const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
+            const stagingItem = itemRef ? stagingItemMetaBySourceId.get(itemRef) : undefined;
+            const prod =
+              (itemRef ? productBySepidarId.get(itemRef) : undefined) ||
+              (stagingItem?.erpRecordId ? productById.get(stagingItem.erpRecordId) : undefined) ||
+              (itemRef ? productBySepidarIdAnyPeriod.get(itemRef) : undefined);
+            const inlineTitle = String(it?.ItemTitle || it?.ItemName || it?.Title || '').trim();
+            const cleanProdName = prod?.name && !prod.name.startsWith('کالای سپیدار') ? prod.name : '';
+            const resolvedProductName =
+              cleanProdName || inlineTitle || stagingItem?.title || prod?.name || `کالای سپیدار ${itemRef}`;
+            const resolvedProductCode =
+              prod?.accountId || prod?.code || String(it?.ItemCode || '').trim() || stagingItem?.code || itemRef || 'SEP';
+            const resolvedUnit = prod?.unit || String(it?.UnitTitle || '').trim() || stagingItem?.unit || 'عدد';
             const rawQty = Math.abs(Number(it?.Quantity ?? it?.ScaleQuantity ?? 0));
             const qty = Math.round(rawQty * 10000) / 10000;
             const unitPrice = toRialInteger(it?.Fee || 0);
@@ -3394,11 +3462,11 @@ export async function runSepidarAutoSyncForBranch(params: {
 
             posLines.push({
               lineId: `sep-ln-${it?.SaleInvoiceItemID ?? idx + 1}`,
-              productId: prod?.id || `sep-item-${itemRef || idx + 1}`,
-              productCode: prod?.accountId || prod?.code || itemRef || 'SEP',
-              productName: prod?.name || `کالای سپیدار ${itemRef}`,
+              productId: prod?.id || stagingItem?.erpRecordId || `sep-item-${itemRef || idx + 1}`,
+              productCode: resolvedProductCode,
+              productName: resolvedProductName,
               saleMode: 'unit',
-              unit: prod?.unit || 'عدد',
+              unit: resolvedUnit,
               qty,
               baseStockQty: qty,
               unitPrice,
@@ -3673,7 +3741,9 @@ export async function runSepidarAutoSyncForBranch(params: {
             totalAmount: Math.max(0, toRialInteger(rec.netAmountRial || rec.totalAmountRial || 0)),
             items: itemsArr.map((it: any) => {
               const itemRef = String(it?.ItemRef ?? '').trim();
-              const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
+              const prod =
+                (itemRef ? productBySepidarId.get(itemRef) : undefined) ||
+                (itemRef ? productBySepidarIdAnyPeriod.get(itemRef) : undefined);
               return {
                 itemId: prod?.id || `sep-prod-${itemRef}`,
                 qty: Math.abs(Number(it?.Quantity || 0)),

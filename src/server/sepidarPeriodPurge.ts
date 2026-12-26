@@ -1242,12 +1242,44 @@ export async function executeSepidarPeriodPurge(params: {
         plan.counts.importedDocuments = delImp.rowCount || 0;
       }
       if (plan.sqlTablesPresent.transferHistory) {
-        const delHist = await client.query(
-          `DELETE FROM sepidar_transfer_history
-           WHERE branch_id = $1 AND transfer_scope = 'document'`,
-          [branchId]
-        );
-        plan.counts.transferHistory = delHist.rowCount || 0;
+        await client.query('SAVEPOINT sp_del_trf_hist');
+        let delHistCount = 0;
+        try {
+          const delHist = await client.query(
+            `DELETE FROM sepidar_transfer_history
+             WHERE branch_id = $1
+               AND transfer_scope = 'document'
+               AND (
+                 COALESCE(payload->>'periodId', '') = $2
+                 OR (
+                   $3::text IS NOT NULL
+                   AND (
+                     COALESCE(payload->>'jalaliYearMonth', '') LIKE ($3::text || '-%')
+                     OR COALESCE(payload->>'jalaliYearMonth', '') LIKE ($3::text || '/%')
+                   )
+                 )
+               )`,
+            [branchId, plan.periodId, plan.periodYearHint]
+          );
+          delHistCount = delHist.rowCount || 0;
+          await client.query('RELEASE SAVEPOINT sp_del_trf_hist');
+        } catch (err: any) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_del_trf_hist');
+          await client.query('RELEASE SAVEPOINT sp_del_trf_hist');
+          if (err?.code !== '42703') throw err;
+          // Schema fallback when transfer_history lacks payload JSONB: filter by details/created_at year hint only
+          const delHistFallback = await client.query(
+            `DELETE FROM sepidar_transfer_history
+             WHERE branch_id = $1
+               AND transfer_scope = 'document'
+               AND (
+                 source_id = ANY($2::text[])
+               )`,
+            [branchId, plan.accountingDraftVoucherIds]
+          );
+          delHistCount = delHistFallback.rowCount || 0;
+        }
+        plan.counts.transferHistory = delHistCount;
       }
       if (plan.sqlTablesPresent.stagingRecords && !plan.options.purgeStagingAndCheckpoints) {
         const resetDocs = await client.query(
@@ -1309,10 +1341,6 @@ export async function executeSepidarPeriodPurge(params: {
         plan.counts.accountingPostLinks = delLinks.rowCount || 0;
       }
       if (plan.accountingDraftVoucherIds.length > 0) {
-        await client.query(
-          `DELETE FROM acc_journal_lines WHERE voucher_id = ANY($1::text[])`,
-          [plan.accountingDraftVoucherIds]
-        );
         const delVouchers = await client.query(
           `DELETE FROM acc_journal_vouchers
            WHERE branch_id = $1
@@ -1366,6 +1394,29 @@ export async function executeSepidarPeriodPurge(params: {
       plan.counts.docSequencesReset = updatedSeqCount;
     }
 
+    // 2) Apply ERP collection record patches atomically inside the same PG transaction
+    const patchKeysPre = Object.keys(plan.recordPatches);
+    var purgePatchVersions: Record<string, number> = {};
+    if (patchKeysPre.length > 0) {
+      const baseVersions: Record<string, number> = {};
+      for (const k of patchKeysPre) {
+        baseVersions[k] = Number(plan.versions[k] || 0);
+      }
+      const syncRes = await syncCollectionsDeltaToPg(
+        params.actor,
+        {},
+        baseVersions,
+        params.ipAddress,
+        plan.recordPatches,
+        branchId,
+        { txClient: client }
+      );
+      if (!syncRes.ok) {
+        throw new Error(syncRes.error || 'خطا در اعمال پاک‌سازی روی کالکشن‌های ERP');
+      }
+      purgePatchVersions = syncRes.versions || {};
+    }
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -1374,7 +1425,7 @@ export async function executeSepidarPeriodPurge(params: {
     client.release();
   }
 
-  // 2) Apply ERP collection record patches (deletes + master tag unlinks) & broadcast realtime update
+  // Broadcast realtime updates only after atomic COMMIT succeeds
   const touchedCollections: string[] = [];
   if (salesTxNewVersion !== null) {
     touchedCollections.push('salesTransactions');
@@ -1388,26 +1439,11 @@ export async function executeSepidarPeriodPurge(params: {
 
   const patchKeys = Object.keys(plan.recordPatches);
   if (patchKeys.length > 0) {
-    const baseVersions: Record<string, number> = {};
-    for (const k of patchKeys) {
-      baseVersions[k] = Number(plan.versions[k] || 0);
-    }
-    const syncRes = await syncCollectionsDeltaToPg(
-      params.actor,
-      {},
-      baseVersions,
-      params.ipAddress,
-      plan.recordPatches,
-      branchId
-    );
-    if (!syncRes.ok) {
-      throw new Error(syncRes.error || 'خطا در اعمال پاک‌سازی روی کالکشن‌های ERP');
-    }
     touchedCollections.push(...patchKeys);
     broadcastBranchUpdate(branchId, {
       type: 'db_update',
       keys: patchKeys,
-      versions: syncRes.versions || {},
+      versions: purgePatchVersions,
       actorUsername: params.actor.username || 'system',
     });
   }

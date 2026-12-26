@@ -200,7 +200,7 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
     }
   });
 
-  app.post('/api/accounting/accounts/seed-default', deps.requireAuth, deps.requireBranchAccess, requireAccountingRead, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/accounting/accounts/seed-default', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const result = await seedDefaultChartOfAccounts(branchOf(req), req.authUser!);
       const accounts = await listAccounts(branchOf(req));

@@ -849,21 +849,29 @@ HTML_DASHBOARD = """
 
   <script>
     let globalLogs = [];
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
     async function checkStatus() {
       const ip = document.getElementById('devIp').value;
       const port = document.getElementById('devPort').value;
       const el = document.getElementById('statusResult');
       el.innerHTML = '<span style="color: #38bdf8;">درحال بررسی و اتصال به پلتفرم ZMM510...</span>';
       try {
-        const res = await fetch('/status?ip=' + ip + '&port=' + port);
+        const res = await fetch('/status?ip=' + encodeURIComponent(ip) + '&port=' + encodeURIComponent(port));
         const data = await res.json();
         if (data.status === 'online') {
-          el.innerHTML = '<span style="color: #34d399;">✔ اتصال با موفقیت برقرار شد! سریال: ' + data.serialNumber + ' | نسخه فریمور: ' + data.firmware + ' | کاربران: ' + data.userCount + '</span>';
+          el.innerHTML = '<span style="color: #34d399;">✔ اتصال با موفقیت برقرار شد! سریال: ' + escapeHtml(data.serialNumber) + ' | نسخه فریمور: ' + escapeHtml(data.firmware) + ' | کاربران: ' + escapeHtml(data.userCount) + '</span>';
         } else {
-          el.innerHTML = '<span style="color: #f87171;">✖ خطای اتصال: ' + (data.error || 'عدم پاسخ دستگاه') + '</span>';
+          el.innerHTML = '<span style="color: #f87171;">✖ خطای اتصال: ' + escapeHtml(data.error || 'عدم پاسخ دستگاه') + '</span>';
         }
       } catch (err) {
-        el.innerHTML = '<span style="color: #f87171;">✖ خطا در ارتباط با سرور محلی: ' + err.message + '</span>';
+        el.innerHTML = '<span style="color: #f87171;">✖ خطا در ارتباط با سرور محلی: ' + escapeHtml(err && err.message ? err.message : err) + '</span>';
       }
     }
 
@@ -873,7 +881,7 @@ HTML_DASHBOARD = """
       const tbody = document.getElementById('tableBody');
       tbody.innerHTML = '<tr><td colspan="6" style="color: #38bdf8;">درحال تخلیه رکوردها از حافظه دستگاه XFace 60 N...</td></tr>';
       try {
-        const res = await fetch('/logs?ip=' + ip + '&port=' + port);
+        const res = await fetch('/logs?ip=' + encodeURIComponent(ip) + '&port=' + encodeURIComponent(port));
         const data = await res.json();
         if (data.logs && Array.isArray(data.logs)) {
           globalLogs = data.logs;
@@ -882,25 +890,25 @@ HTML_DASHBOARD = """
           data.logs.forEach((log, idx) => {
             const tr = document.createElement('tr');
             tr.innerHTML = '<td>' + (idx + 1) + '</td>' +
-              '<td style="font-weight: bold; color: #38bdf8;">' + log.userId + '</td>' +
-              '<td>' + log.jalaliDate + '</td>' +
-              '<td style="color: #f43f5e; font-weight: bold;">' + log.time + '</td>' +
+              '<td style="font-weight: bold; color: #38bdf8;">' + escapeHtml(log.userId) + '</td>' +
+              '<td>' + escapeHtml(log.jalaliDate) + '</td>' +
+              '<td style="color: #f43f5e; font-weight: bold;">' + escapeHtml(log.time) + '</td>' +
               '<td><span class="badge ' + (log.status === 0 ? 'badge-in' : 'badge-out') + '">' + (log.status === 0 ? 'ورود' : 'خروج') + '</span></td>' +
               '<td>تشخیص چهره XFace 60 N</td>';
             tbody.appendChild(tr);
           });
         } else {
-          tbody.innerHTML = '<tr><td colspan="6" style="color: #f87171;">خطا: ' + (data.error || 'ترددی دریافت نشد') + '</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" style="color: #f87171;">خطا: ' + escapeHtml(data.error || 'ترددی دریافت نشد') + '</td></tr>';
         }
       } catch (err) {
-        tbody.innerHTML = '<tr><td colspan="6" style="color: #f87171;">خطا: ' + err.message + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="color: #f87171;">خطا: ' + escapeHtml(err && err.message ? err.message : err) + '</td></tr>';
       }
     }
 
     function downloadDat() {
       const ip = document.getElementById('devIp').value;
       const port = document.getElementById('devPort').value;
-      window.open('/download_dat?ip=' + ip + '&port=' + port, '_blank');
+      window.open('/download_dat?ip=' + encodeURIComponent(ip) + '&port=' + encodeURIComponent(port), '_blank');
     }
 
     function copyJsonLogs() {

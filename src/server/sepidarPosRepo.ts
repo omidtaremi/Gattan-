@@ -28,7 +28,7 @@ import {
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { getSepidarAgentReleaseManifest } from './sepidarAgentRelease.ts';
-import { evaluateAndAwardSepidarSaleInvoiceCashback } from './cashbackWalletRepo.ts';
+import { clawbackCashbackForReturn, evaluateAndAwardSepidarSaleInvoiceCashback } from './cashbackWalletRepo.ts';
 import {
   getSepidarAutoSyncConfig,
   saveSepidarAutoSyncConfig,
@@ -11219,6 +11219,28 @@ async function triggerSepidarSalesCashbackBestEffort(
         if (netLine > 0) {
           lines.push({ productId: erpProductId, netLineRial: netLine });
         }
+      }
+
+      if (isReturn) {
+        const origRefRaw =
+          p.ReturnFromSaleInvoiceRef ??
+          p.BaseSaleInvoiceRef ??
+          p.BaseInvoiceRef ??
+          p.SaleInvoiceRef ??
+          null;
+        const origRef = origRefRaw !== null && origRefRaw !== undefined ? String(origRefRaw).trim() : '';
+        if (origRef && origRef !== '0' && origRef !== String(row.source_id).trim()) {
+          await clawbackCashbackForReturn({
+            branchId,
+            sourceOrderId: `sepidar:${origRef}`,
+            clawbackKey: `sepidar_ret:${String(row.source_id).trim()}`,
+            returnRatio: 1,
+            channel: 'pos_sepidar',
+            actorName,
+            reason: `بازپس‌گیری کش‌بک بابت فاکتور مرجوعی سپیدار ${String(row.doc_number || row.source_id)}`,
+          });
+        }
+        continue;
       }
 
       if (lines.length === 0 || !customerMobile) continue;

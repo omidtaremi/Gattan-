@@ -135,20 +135,31 @@ export function createSalesProjectionContext(params: {
   const productByNormCode = new Map<string, ProjectionProductLite>();
   const productByNormName = new Map<string, ProjectionProductLite>();
   const productBySepidarId = new Map<string, ProjectionProductLite>();
+  const ambiguousNormCodes = new Set<string>();
+  const registerNormCode = (key: string, p: ProjectionProductLite) => {
+    if (!key) return;
+    if (ambiguousNormCodes.has(key)) return;
+    const prev = productByNormCode.get(key);
+    if (prev && prev.id !== p.id) {
+      productByNormCode.delete(key);
+      ambiguousNormCodes.add(key);
+      return;
+    }
+    productByNormCode.set(key, p);
+  };
+
   for (const p of products || []) {
     if (!p?.id) continue;
     productById.set(p.id, p);
     if (p.code) {
       const c = String(p.code).trim();
       productByCode.set(c, p);
-      const nc = normalizeProductCodeKey(c);
-      if (nc && !productByNormCode.has(nc)) productByNormCode.set(nc, p);
+      registerNormCode(normalizeProductCodeKey(c), p);
     }
     if (p.accountId) {
       const ac = String(p.accountId).trim();
-      productByCode.set(ac, p);
-      const nac = normalizeProductCodeKey(ac);
-      if (nac && !productByNormCode.has(nac)) productByNormCode.set(nac, p);
+      if (!productByCode.has(ac)) productByCode.set(ac, p);
+      registerNormCode(normalizeProductCodeKey(ac), p);
     }
     if (p.sepidarSourceId) {
       const sepId = String(p.sepidarSourceId).trim();

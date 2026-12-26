@@ -1042,10 +1042,11 @@ export async function previewSepidarDocumentsForPosting(
 
     if (debitAcc && creditAcc && netAmt > 0) {
       if (docKind === 'sepidar_sales') {
+        const effectiveTaxAmt = terAcc && taxAmt > 0 ? Math.min(taxAmt, netAmt) : 0;
         if (r.isReturn) {
           // Return: Debit Return Account + Debit VAT Output (proportional reversal), Credit Receivable
           const retAcc = secAcc || creditAcc;
-          const retNet = taxAmt > 0 && terAcc ? Math.max(0, netAmt - taxAmt) : netAmt;
+          const retNet = effectiveTaxAmt > 0 ? netAmt - effectiveTaxAmt : netAmt;
           if (retNet > 0) {
             previewLines.push({
               accountId: retAcc.id,
@@ -1056,12 +1057,12 @@ export async function previewSepidarDocumentsForPosting(
               description: `برگشت از فروش سپیدار شماره ${r.docNumber || r.sourceId}`,
             });
           }
-          if (taxAmt > 0 && terAcc) {
+          if (effectiveTaxAmt > 0 && terAcc) {
             previewLines.push({
               accountId: terAcc.id,
               accountCode: terAcc.code,
               accountTitle: terAcc.title,
-              debit: taxAmt,
+              debit: effectiveTaxAmt,
               credit: 0,
               description: `برگشت مالیات فروش بابت مرجوعی سپیدار ${r.docNumber || r.sourceId}`,
             });
@@ -1076,7 +1077,7 @@ export async function previewSepidarDocumentsForPosting(
           });
         } else {
           // Sale: Debit Receivable, Credit Revenue (+ optional VAT Output)
-          const revNet = taxAmt > 0 && terAcc ? Math.max(0, netAmt - taxAmt) : netAmt;
+          const revNet = effectiveTaxAmt > 0 ? netAmt - effectiveTaxAmt : netAmt;
           previewLines.push({
             accountId: debitAcc.id,
             accountCode: debitAcc.code,
@@ -1095,13 +1096,13 @@ export async function previewSepidarDocumentsForPosting(
               description: `درآمد فروش سپیدار شماره ${r.docNumber || r.sourceId}`,
             });
           }
-          if (taxAmt > 0 && terAcc) {
+          if (effectiveTaxAmt > 0 && terAcc) {
             previewLines.push({
               accountId: terAcc.id,
               accountCode: terAcc.code,
               accountTitle: terAcc.title,
               debit: 0,
-              credit: taxAmt,
+              credit: effectiveTaxAmt,
               description: `مالیات و عوارض فروش سپیدار ${r.docNumber || r.sourceId}`,
             });
           }
@@ -1200,23 +1201,68 @@ export async function previewSepidarDocumentsForPosting(
           });
         }
       } else {
-        // Purchase invoice
-        previewLines.push({
-          accountId: debitAcc.id,
-          accountCode: debitAcc.code,
-          accountTitle: debitAcc.title,
-          debit: netAmt,
-          credit: 0,
-          description: `خرید سپیدار شماره ${r.docNumber || r.sourceId}`,
-        });
-        previewLines.push({
-          accountId: creditAcc.id,
-          accountCode: creditAcc.code,
-          accountTitle: creditAcc.title,
-          debit: 0,
-          credit: netAmt,
-          description: `بستانکاری تأمین‌کننده — خرید سپیدار ${r.docNumber || r.sourceId}`,
-        });
+        // Purchase invoice (supports return reversal and optional VAT Input via terAcc)
+        const effectivePurchaseVat = terAcc && taxAmt > 0 ? Math.min(taxAmt, netAmt) : 0;
+        const purchaseNetExclVat = effectivePurchaseVat > 0 ? netAmt - effectivePurchaseVat : netAmt;
+        if (r.isReturn) {
+          previewLines.push({
+            accountId: creditAcc.id,
+            accountCode: creditAcc.code,
+            accountTitle: creditAcc.title,
+            debit: netAmt,
+            credit: 0,
+            description: `برگشت از خرید سپیدار شماره ${r.docNumber || r.sourceId}`,
+          });
+          if (purchaseNetExclVat > 0) {
+            previewLines.push({
+              accountId: debitAcc.id,
+              accountCode: debitAcc.code,
+              accountTitle: debitAcc.title,
+              debit: 0,
+              credit: purchaseNetExclVat,
+              description: `کاهش موجودی/هزینه بابت برگشت خرید سپیدار ${r.docNumber || r.sourceId}`,
+            });
+          }
+          if (effectivePurchaseVat > 0 && terAcc) {
+            previewLines.push({
+              accountId: terAcc.id,
+              accountCode: terAcc.code,
+              accountTitle: terAcc.title,
+              debit: 0,
+              credit: effectivePurchaseVat,
+              description: `برگشت مالیات خرید سپیدار ${r.docNumber || r.sourceId}`,
+            });
+          }
+        } else {
+          if (purchaseNetExclVat > 0) {
+            previewLines.push({
+              accountId: debitAcc.id,
+              accountCode: debitAcc.code,
+              accountTitle: debitAcc.title,
+              debit: purchaseNetExclVat,
+              credit: 0,
+              description: `خرید سپیدار شماره ${r.docNumber || r.sourceId}`,
+            });
+          }
+          if (effectivePurchaseVat > 0 && terAcc) {
+            previewLines.push({
+              accountId: terAcc.id,
+              accountCode: terAcc.code,
+              accountTitle: terAcc.title,
+              debit: effectivePurchaseVat,
+              credit: 0,
+              description: `مالیات و عوارض خرید سپیدار ${r.docNumber || r.sourceId}`,
+            });
+          }
+          previewLines.push({
+            accountId: creditAcc.id,
+            accountCode: creditAcc.code,
+            accountTitle: creditAcc.title,
+            debit: 0,
+            credit: netAmt,
+            description: `بستانکاری تأمین‌کننده — خرید سپیدار ${r.docNumber || r.sourceId}`,
+          });
+        }
       }
     }
 
@@ -1616,14 +1662,16 @@ export async function previewErpSubsystemBridge(
         (taxSettings.payrollTaxAccountId ? accById.get(taxSettings.payrollTaxAccountId) : undefined) ||
         terAcc;
       const otherDedAcc =
-        (taxSettings.otherDeductionsPayableAccountId ? accById.get(taxSettings.otherDeductionsPayableAccountId) : undefined) ||
-        creditAcc;
+        taxSettings.otherDeductionsPayableAccountId
+          ? accById.get(taxSettings.otherDeductionsPayableAccountId)
+          : undefined;
 
       const missingAccReasons: string[] = [];
       if (secAmt > 0 && !workerInsAcc) missingAccReasons.push('حساب بیمه سهم کارگر ۷٪ (پرداختنی)');
       if (quatAmt > 0 && !empInsExpAcc) missingAccReasons.push('حساب هزینه بیمه سهم کارفرما ۲۳٪');
       if (quatAmt > 0 && !empInsPayAcc) missingAccReasons.push('حساب بیمه سهم کارفرما ۲۳٪ (پرداختنی)');
       if (terAmt > 0 && !pTaxAcc) missingAccReasons.push('حساب مالیات حقوق پرداختنی');
+      if (otherDedAmt > 0 && !otherDedAcc) missingAccReasons.push('حساب سایر کسورات حقوق پرداختنی');
 
       const grossExpected = amount + secAmt + terAmt + otherDedAmt;
       const grossProvided = r.grossAmount !== undefined ? roundRial(r.grossAmount) : grossExpected;
@@ -2011,6 +2059,9 @@ export async function saveFixedAsset(
   const acqDate = normalizeAccountingJalaliDate(payload.acquisitionDate) || payload.acquisitionDate;
 
   if (!code || !title) throw new Error('کد و عنوان دارایی ثابت الزامی است.');
+  if (!acqDate || !/^\d{4}\/\d{2}\/\d{2}$/.test(acqDate)) {
+    throw new Error('تاریخ تحصیل دارایی ثابت باید به فرمت معتبر شمسی (YYYY/MM/DD) باشد.');
+  }
   if (cost <= 0) throw new Error('بهای تمام‌شده دارایی باید بزرگ‌تر از صفر باشد.');
   if (salvage >= cost) throw new Error('ارزش اسقاط باید کمتر از بهای تمام‌شده باشد.');
   if (!payload.assetAccountId || !payload.accumulatedDepAccountId || !payload.depExpenseAccountId) {
@@ -2024,6 +2075,9 @@ export async function saveFixedAsset(
   const id = existing?.id || uid('fa');
   const accumulated = existing?.accumulatedDepreciation || 0;
   const depreciableBase = cost - salvage;
+  if (accumulated > depreciableBase) {
+    throw new Error('بهای تمام‌شده منهای ارزش اسقاط نمی‌تواند از استهلاک انباشته ثبت‌شده کمتر باشد.');
+  }
   const status: AccFixedAsset['status'] =
     existing?.status === 'disposed'
       ? 'disposed'
@@ -2201,7 +2255,11 @@ export async function postMonthlyDepreciation(
   voucherDate: string,
   actor: Stage2Actor
 ): Promise<{ postedAssets: number; totalAmount: number; journalVoucherId: string; journalVoucherNo: string }> {
-  const month = Math.min(12, Math.max(1, Math.round(Number(jalaliMonth || 1))));
+  const rawMonth = Number(jalaliMonth);
+  if (!Number.isInteger(rawMonth) || rawMonth < 1 || rawMonth > 12) {
+    throw new Error('ماه شمسی برای ثبت استهلاک باید عددی صحیح بین ۱ تا ۱۲ باشد.');
+  }
+  const month = rawMonth;
   const preview = await previewMonthlyDepreciation(branchId, periodId, month);
   const eligible = preview.filter((p) => !p.alreadyPosted && p.monthlyAmount > 0);
   if (eligible.length === 0) {
@@ -2237,49 +2295,104 @@ export async function postMonthlyDepreciation(
 
   const normalizedDate = normalizeAccountingJalaliDate(voucherDate) || voucherDate;
   const sourceKey = `erp::depreciation::${branchId}::${periodId}::m${month}::${eligible.map((e) => e.assetId).sort().join(',')}`;
-
-  const saved = await createOrUpdateJournalVoucher(
-    branchId,
-    periodId,
-    {
-      voucherDate: normalizedDate,
-      effectiveDate: normalizedDate,
-      voucherType: 'depreciation',
-      description: `سند استهلاک ماه ${month} (${eligible.length} قلم دارایی ثابت)`,
-      sourceSystem: 'erp',
-      sourceType: 'depreciation_run',
-      sourceDocumentId: `m${month}`,
-      sourceKey,
-      submitForApproval: true,
-      lines,
-    },
-    toBridgeMakerUser('depreciation')
-  );
-
-  const posted = await approveAndPostVoucher(branchId, periodId, saved.voucher.id, toAuthUser(actor));
-  const voucherNoStr = String(posted.voucherNo);
-
   const pool = await getStage2Pool(branchId);
   const now = new Date().toISOString();
 
-  for (const item of eligible) {
-    const runRec: AccDepreciationRun = {
-      id: uid('deprun'),
+  if (!pool) {
+    const saved = await createOrUpdateJournalVoucher(
       branchId,
       periodId,
-      assetId: item.assetId,
-      assetCode: item.assetCode,
-      assetTitle: item.assetTitle,
-      jalaliMonth: month,
-      depreciationAmount: item.monthlyAmount,
+      {
+        voucherDate: normalizedDate,
+        effectiveDate: normalizedDate,
+        voucherType: 'depreciation',
+        description: `سند استهلاک ماه ${month} (${eligible.length} قلم دارایی ثابت)`,
+        sourceSystem: 'erp',
+        sourceType: 'depreciation_run',
+        sourceDocumentId: `m${month}`,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('depreciation')
+    );
+    const posted = await approveAndPostVoucher(branchId, periodId, saved.voucher.id, toAuthUser(actor));
+    const voucherNoStr = String(posted.voucherNo);
+    for (const item of eligible) {
+      localStage2Store.depreciationRuns.push({
+        id: uid('deprun'),
+        branchId,
+        periodId,
+        assetId: item.assetId,
+        assetCode: item.assetCode,
+        assetTitle: item.assetTitle,
+        jalaliMonth: month,
+        depreciationAmount: item.monthlyAmount,
+        journalVoucherId: posted.id,
+        journalVoucherNo: voucherNoStr,
+        postedBy: actor.name,
+        postedAt: now,
+      });
+      const asset = localStage2Store.fixedAssets.find((a) => a.id === item.assetId);
+      if (asset) {
+        asset.accumulatedDepreciation += item.monthlyAmount;
+        if (asset.accumulatedDepreciation >= asset.acquisitionCost - asset.salvageValue) {
+          asset.status = 'fully_depreciated';
+        }
+        asset.updatedAt = now;
+      }
+    }
+    return {
+      postedAssets: eligible.length,
+      totalAmount,
       journalVoucherId: posted.id,
       journalVoucherNo: voucherNoStr,
-      postedBy: actor.name,
-      postedAt: now,
     };
+  }
 
-    if (pool) {
-      await pool.query(
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const saved = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: normalizedDate,
+        effectiveDate: normalizedDate,
+        voucherType: 'depreciation',
+        description: `سند استهلاک ماه ${month} (${eligible.length} قلم دارایی ثابت)`,
+        sourceSystem: 'erp',
+        sourceType: 'depreciation_run',
+        sourceDocumentId: `m${month}`,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('depreciation'),
+      { txClient: client }
+    );
+
+    const posted = await approveAndPostVoucher(branchId, periodId, saved.voucher.id, toAuthUser(actor), {
+      txClient: client,
+    });
+    const voucherNoStr = String(posted.voucherNo);
+
+    for (const item of eligible) {
+      const runRec: AccDepreciationRun = {
+        id: uid('deprun'),
+        branchId,
+        periodId,
+        assetId: item.assetId,
+        assetCode: item.assetCode,
+        assetTitle: item.assetTitle,
+        jalaliMonth: month,
+        depreciationAmount: item.monthlyAmount,
+        journalVoucherId: posted.id,
+        journalVoucherNo: voucherNoStr,
+        postedBy: actor.name,
+        postedAt: now,
+      };
+      await client.query(
         `INSERT INTO acc_depreciation_runs (
            id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_month,
            depreciation_amount, journal_voucher_id, journal_voucher_no, posted_by, posted_at
@@ -2299,33 +2412,29 @@ export async function postMonthlyDepreciation(
           runRec.postedAt,
         ]
       );
-      await pool.query(
+      await client.query(
         `UPDATE acc_fixed_assets
          SET accumulated_depreciation = accumulated_depreciation + $1,
              status = CASE WHEN (accumulated_depreciation + $1) >= (acquisition_cost - salvage_value) THEN 'fully_depreciated' ELSE status END,
              updated_at = NOW()
-         WHERE id = $2 AND branch_id = $3`,
+         WHERE id = $2 AND branch_id = $3 AND (accumulated_depreciation + $1) <= (acquisition_cost - salvage_value)`,
         [item.monthlyAmount, item.assetId, branchId]
       );
-    } else {
-      localStage2Store.depreciationRuns.push(runRec);
-      const asset = localStage2Store.fixedAssets.find((a) => a.id === item.assetId);
-      if (asset) {
-        asset.accumulatedDepreciation += item.monthlyAmount;
-        if (asset.accumulatedDepreciation >= asset.acquisitionCost - asset.salvageValue) {
-          asset.status = 'fully_depreciated';
-        }
-        asset.updatedAt = now;
-      }
     }
-  }
 
-  return {
-    postedAssets: eligible.length,
-    totalAmount,
-    journalVoucherId: posted.id,
-    journalVoucherNo: voucherNoStr,
-  };
+    await client.query('COMMIT');
+    return {
+      postedAssets: eligible.length,
+      totalAmount,
+      journalVoucherId: posted.id,
+      journalVoucherNo: voucherNoStr,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function getTaxSettings(branchId: string, periodId: string): Promise<AccTaxSettings> {
@@ -2557,7 +2666,7 @@ export async function getTaxSummaryReport(branchId: string, periodId: string) {
   const netVatPayable = vatOutputTotal - vatInputTotal;
   const payrollAndWithholdingPayable = payrollTaxRow ? payrollTaxRow.endingCredit - payrollTaxRow.endingDebit : 0;
   const expenseTaxRecorded = expenses
-    .filter((e) => e.status !== 'rejected' && e.status !== 'voided')
+    .filter((e) => e.status === 'approved' || e.status === 'partially_paid' || e.status === 'settled')
     .reduce((sum, e) => sum + roundRial(e.taxTotal || 0), 0);
 
   return {

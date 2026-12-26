@@ -85,6 +85,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | CustomerChannelSource>('all');
+  const [originFilter, setOriginFilter] = useState<'all' | 'erp' | 'sepidar'>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'code' | 'name' | 'creditLimit' | 'discount'>('code');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
@@ -243,6 +244,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
     const onlineOnlyCount = customers.filter(c => resolveCustomerSource(c) === 'online_store').length;
     const inStoreOnlyCount = customers.filter(c => resolveCustomerSource(c) === 'in_store').length;
     const bothChannelsCount = customers.filter(c => resolveCustomerSource(c) === 'both').length;
+    const sepidarCount = customers.filter(c => isSepidarTaggedRecord(c)).length;
+    const erpCount = total - sepidarCount;
 
     return {
       total,
@@ -256,6 +259,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
       bothChannelsCount,
       totalOnlineCount: onlineOnlyCount + bothChannelsCount,
       totalInStoreCount: inStoreOnlyCount + bothChannelsCount,
+      sepidarCount,
+      erpCount,
     };
   }, [customers]);
 
@@ -306,6 +311,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
           if (sourceFilter === 'both' && src !== 'both') return false;
         }
 
+        // System Origin Filter (ERP vs Sepidar)
+        if (originFilter !== 'all') {
+          const isSep = isSepidarTaggedRecord(c);
+          if (originFilter === 'sepidar' && !isSep) return false;
+          if (originFilter === 'erp' && isSep) return false;
+        }
+
         // Status Filter
         if (statusFilter !== 'all') {
           if (statusFilter === 'active' && (!c.isActive || c.status === 'blocked')) return false;
@@ -328,7 +340,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
         if (valA > valB) return sortOrder === 'asc' ? 1 : -1;
         return 0;
       });
-  }, [customers, searchQuery, categoryFilter, typeFilter, sourceFilter, statusFilter, sortBy, sortOrder]);
+  }, [customers, searchQuery, categoryFilter, typeFilter, sourceFilter, originFilter, statusFilter, sortBy, sortOrder]);
 
   useEffect(() => {
     void loadDocNumberingConfigsCached(activePeriodId);
@@ -1399,12 +1411,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
               searchValue={searchQuery}
               onSearchChange={setSearchQuery}
               searchPlaceholder="جستجو در نام مشتری، کد، موبایل، کد ملی یا شهر..."
-              hasActiveFilters={Boolean(searchQuery || categoryFilter !== 'all' || typeFilter !== 'all' || sourceFilter !== 'all' || statusFilter !== 'all')}
+              hasActiveFilters={Boolean(searchQuery || categoryFilter !== 'all' || typeFilter !== 'all' || sourceFilter !== 'all' || originFilter !== 'all' || statusFilter !== 'all')}
               onResetFilters={() => {
                 setSearchQuery('');
                 setCategoryFilter('all');
                 setTypeFilter('all');
                 setSourceFilter('all');
+                setOriginFilter('all');
                 setStatusFilter('all');
               }}
               onDownloadTemplate={downloadSampleCustomersCSV}
@@ -1418,7 +1431,21 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
             <div className="bg-slate-900/90 p-3.5 rounded-2xl border border-slate-800">
 
             {/* FILTERS ROW */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              {/* System Origin Filter (ERP vs Sepidar) */}
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">منبع ثبت</label>
+                <select
+                  value={originFilter}
+                  onChange={(e) => setOriginFilter(e.target.value as 'all' | 'erp' | 'sepidar')}
+                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-200 text-xs font-bold focus:outline-none focus:border-cyan-500 cursor-pointer"
+                >
+                  <option value="all">همه منابع ({toPersianDigits(customers.length)})</option>
+                  <option value="erp">ERP ({toPersianDigits(stats.erpCount)})</option>
+                  <option value="sepidar">سپیدار ({toPersianDigits(stats.sepidarCount)})</option>
+                </select>
+              </div>
+
               {/* Channel Source Filter */}
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">کانال مشتری</label>

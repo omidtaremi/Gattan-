@@ -227,6 +227,7 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
     '/api/erp-suite/doc-sequences/rewind-on-delete',
     deps.requireAuth,
     deps.requireBranchAccess,
+    requireApproverOrAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const config = await rewindDocSequenceOnDelete(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
@@ -271,6 +272,14 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
     '/api/erp-suite/doc-sequences/next',
     deps.requireAuth,
     deps.requireBranchAccess,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const user = req.authUser;
+      if (!user || !user.isActive || (!user.permissions?.length)) {
+        res.status(403).json({ ok: false, error: 'دسترسی به تخصیص شماره سند مجاز نیست.' });
+        return;
+      }
+      next();
+    },
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const docType = String(req.body?.docType || '').trim();
@@ -901,7 +910,13 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
     '/api/erp-suite/periods/:periodId/purge',
     deps.requireAuth,
     deps.requireBranchAccess,
-    requireApproverOrAdmin,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      if (!req.authUser || !isAdminUser(req.authUser)) {
+        res.status(403).json({ ok: false, error: 'پاکسازی کامل دوره مالی فقط برای مدیر سیستم مجاز است.' });
+        return;
+      }
+      next();
+    },
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const result = await purgeFiscalPeriodData(branchOf(req), req.params.periodId, req.authUser!);
@@ -935,7 +950,7 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
     '/api/erp-suite/customers/duplicate-merge/execute',
     deps.requireAuth,
     deps.requireBranchAccess,
-    requireCounterpartyAccess,
+    requireApproverOrAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const result = await executeCustomerMergeCascade(

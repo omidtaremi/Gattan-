@@ -13,6 +13,7 @@
 import type { Express, NextFunction, Request, Response } from 'express';
 import { canAccessAccountingModule, canAccessTab, canManageSamanDisabledDocs, isAdminUser } from '../shared/rbac.ts';
 import type { PgUserPublic } from './pgDb.ts';
+import { isProductionEnv } from './envMode.ts';
 import {
   SAMAN_REF_CATEGORIES,
   SAMAN_SOURCE_ID,
@@ -108,32 +109,19 @@ const VALID_DATE_HINTS = new Set<SamanDateFormatHint>([
 ]);
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim().slice(0, 64);
-  }
-  return String(req.socket?.remoteAddress || req.ip || '').slice(0, 64);
+  return String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
 }
 
 function isLocalhostRequest(req: Request): boolean {
-  const host = String(req.hostname || req.headers.host || '').toLowerCase();
-  const ip = String(req.socket?.remoteAddress || req.ip || '');
-  return (
-    host === 'localhost' ||
-    host.startsWith('localhost:') ||
-    host === '127.0.0.1' ||
-    host.startsWith('127.0.0.1:') ||
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip === '::ffff:127.0.0.1'
-  );
+  const ip = String(req.socket?.remoteAddress || '').trim();
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
 function isSecureTransport(req: Request): boolean {
   if (req.secure) return true;
-  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
-  if (proto.split(',')[0].trim() === 'https') return true;
-  return isLocalhostRequest(req);
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  return !isProductionEnv && isLocalhostRequest(req);
 }
 
 function extractSamanApiKey(req: Request): string {
@@ -153,6 +141,19 @@ function requireSamanModuleAccess(req: AuthenticatedRequest, res: Response, next
   }
   if (!isAdminUser(user) && !canAccessTab(user, 'saman_accounting')) {
     res.status(403).json({ ok: false, error: 'دسترسی به ماژول مدیریت اطلاعات Saman برای این کاربر فعال نیست.' });
+    return;
+  }
+  next();
+}
+
+function requireSamanAdminAccess(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'احراز هویت الزامی است.' });
+    return;
+  }
+  if (!isAdminUser(user)) {
+    res.status(403).json({ ok: false, error: 'مدیریت نصب و کلیدهای عامل Saman فقط برای مدیر سیستم مجاز است.' });
     return;
   }
   next();
@@ -213,7 +214,7 @@ async function requireSamanAgentAuth(
     req.samanAgent = agent;
     next();
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || 'خطا در احراز هویت عامل Saman.' });
+    res.status(500).json({ ok: false, error: 'خطا در احراز هویت عامل Saman.' });
   }
 }
 
@@ -274,7 +275,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         },
       });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت heartbeat عامل Saman.' });
+      res.status(500).json({ ok: false, error: 'خطا در ثبت heartbeat عامل Saman.' });
     }
   });
 
@@ -301,7 +302,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         branches,
       });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست شعب و دوره‌های ERP.' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت لیست شعب و دوره‌های ERP.' });
     }
   });
 
@@ -375,7 +376,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         checkpoints,
       });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت checkpoint عامل Saman.' });
+      res.status(500).json({ ok: false, error: 'خطا در دریافت checkpoint عامل Saman.' });
     }
   });
 
@@ -468,7 +469,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const serverAgentRelease = getSamanAgentReleaseManifest();
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data, serverAgentRelease });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت وضعیت Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت وضعیت Saman.' });
       }
     }
   );
@@ -484,7 +485,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const agents = await listSamanAgents(branchId);
         res.json({ ok: true, agents });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست عوامل Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت لیست عوامل Saman.' });
       }
     }
   );
@@ -493,7 +494,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     '/api/saman/admin/agents',
     requireAuth,
     requireBranchAccess,
-    requireSamanModuleAccess,
+    requireSamanAdminAccess,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -517,7 +518,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           notice: 'کلید API فقط همین یک بار نمایش داده می‌شود. آن را با ابزار set-api-key.bat در DPAPI ویندوز ذخیره کنید.',
         });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در ایجاد نصب جدید Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در ایجاد نصب جدید Saman.' });
       }
     }
   );
@@ -526,7 +527,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     '/api/saman/admin/agents/:installationId/rotate-key',
     requireAuth,
     requireBranchAccess,
-    requireSamanModuleAccess,
+    requireSamanAdminAccess,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const installationId = String(req.params.installationId || '').trim();
@@ -551,7 +552,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     '/api/saman/admin/agents/:installationId/binding',
     requireAuth,
     requireBranchAccess,
-    requireSamanModuleAccess,
+    requireSamanAdminAccess,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const installationId = String(req.params.installationId || '').trim();
@@ -740,7 +741,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, rows });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت داده‌های staging Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت داده‌های staging Saman.' });
       }
     }
   );
@@ -795,7 +796,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, dashboard });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت داده‌های داشبورد تحلیلی Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت داده‌های داشبورد تحلیلی Saman.' });
       }
     }
   );
@@ -967,7 +968,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, proposals });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تولید پیش‌نمایش تغییر قیمت.' });
+        res.status(500).json({ ok: false, error: 'خطا در تولید پیش‌نمایش تغییر قیمت.' });
       }
     }
   );
@@ -992,7 +993,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, ...result });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در اجرای تطبیق مجدد Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در اجرای تطبیق مجدد Saman.' });
       }
     }
   );
@@ -1047,7 +1048,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const preview = await getSamanTransferReadinessPreview(branchId, periodId);
         res.json({ ok: true, preview });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در آماده‌سازی پیش‌نمایش انتقال.' });
+        res.status(500).json({ ok: false, error: 'خطا در آماده‌سازی پیش‌نمایش انتقال.' });
       }
     }
   );
@@ -1064,7 +1065,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const accounts = await listSamanDiscoveredAccounts(branchId, periodId);
         res.json({ ok: true, source: SAMAN_SOURCE_ID, accounts });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در استخراج لیست حساب‌های مشاهده‌شده در سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در استخراج لیست حساب‌های مشاهده‌شده در سامان.' });
       }
     }
   );
@@ -1140,7 +1141,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش اسناد حسابداری سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت گزارش اسناد حسابداری سامان.' });
       }
     }
   );
@@ -1174,7 +1175,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         }
         res.json({ ok: true, source: SAMAN_SOURCE_ID, document: detail });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات سند حسابداری سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت جزئیات سند حسابداری سامان.' });
       }
     }
   );
@@ -1223,7 +1224,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const data = await getSamanAccountTreeReport({ branchId });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش درختی سرفصل‌های سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت گزارش درختی سرفصل‌های سامان.' });
       }
     }
   );
@@ -1239,7 +1240,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const mappings = await listSamanKolGroupMappings(branchId);
         res.json({ ok: true, source: SAMAN_SOURCE_ID, mappings });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت نگاشت کل سامان به گروه ERP.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت نگاشت کل سامان به گروه ERP.' });
       }
     }
   );
@@ -1319,7 +1320,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش پرسنل سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت گزارش پرسنل سامان.' });
       }
     }
   );
@@ -1341,7 +1342,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const data = await getSamanRefMappings({ branchId, periodId, includeAllPeriods });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات نگاشت اسناد سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تنظیمات نگاشت اسناد سامان.' });
       }
     }
   );
@@ -1379,7 +1380,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const data = await getSamanKolRoleMappings({ branchId });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت نگاشت سرفصل‌های کل سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت نگاشت سرفصل‌های کل سامان.' });
       }
     }
   );
@@ -1444,7 +1445,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در تولید گزارش مالی یکپارچه سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در تولید گزارش مالی یکپارچه سامان.' });
       }
     }
   );
@@ -1468,7 +1469,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست کالاها و پیش‌نمایش قیمت سامان.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت لیست کالاها و پیش‌نمایش قیمت سامان.' });
       }
     }
   );
@@ -1525,7 +1526,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در اجرای تطبیق مجدد کالاهای سامان با ERP.' });
+        res.status(500).json({ ok: false, error: 'خطا در اجرای تطبیق مجدد کالاهای سامان با ERP.' });
       }
     }
   );
@@ -1542,7 +1543,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const logs = await listSamanAuditLogs(branchId, limit);
         res.json({ ok: true, logs });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه لاگ Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تاریخچه لاگ Saman.' });
       }
     }
   );
@@ -1584,7 +1585,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.status(200).end(pkg.buffer);
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در ساخت بسته دانلود عامل Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در ساخت بسته دانلود عامل Saman.' });
       }
     }
   );
@@ -1619,7 +1620,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, history });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه قیمت خرید Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در دریافت تاریخچه قیمت خرید Saman.' });
       }
     }
   );
@@ -1662,7 +1663,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           prices,
         });
       } catch (err: any) {
-        res.status(500).json({ ok: false, error: err?.message || 'خطا در محاسبه میانگین وزنی قیمت ماهانه Saman.' });
+        res.status(500).json({ ok: false, error: 'خطا در محاسبه میانگین وزنی قیمت ماهانه Saman.' });
       }
     }
   );

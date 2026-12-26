@@ -1027,7 +1027,10 @@ function ErpApplication({
       if (isStaleHydration() || itemsToStream.length === 0) return;
       const remainingFailed: DbCollectionManifestItem[] = [];
 
-      for (const item of itemsToStream) {
+      const orderedItems = [...itemsToStream].sort(
+        (a, b) => (Number(a.itemCount) || 0) - (Number(b.itemCount) || 0)
+      );
+      for (const item of orderedItems) {
         if (isStaleHydration()) return;
         const bgRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
           keysToLoad: [item],
@@ -1068,6 +1071,8 @@ function ErpApplication({
           [item.key]: loadedVer,
         };
         deferredLoadingKeysRef.current.delete(item.key);
+        // Yield briefly between deferred collections so the workspace remains responsive
+        await new Promise((resolve) => setTimeout(resolve, 16));
       }
 
       if (isStaleHydration()) return;
@@ -1268,7 +1273,7 @@ function ErpApplication({
       );
 
       const res = await loadDatabaseBatchedFromPostgres(targetBranchId, {
-        deferLargeThresholdItems: 25_000,
+        deferLargeThresholdItems: 2_000,
         onProgress: (done, total) => {
           const pct = 60 + Math.round((done / Math.max(1, total)) * 28);
           options?.onStage?.(

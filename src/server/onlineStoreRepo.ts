@@ -31,6 +31,7 @@ import {
 } from './storefrontEngagementRepo.ts';
 import {
   awardOrderCashbackIfEligible,
+  clawbackCashbackForReturn,
   commitWalletReservationForOrder,
   ensureCashbackWalletSchema,
   registerCashbackNotificationHandler,
@@ -120,9 +121,7 @@ import {
   sendSmsViaProvider,
   type ResolvedSmsCredentials,
 } from './smsProviders.ts';
-
-const isProductionEnv =
-  process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+import { isProductionEnv } from './envMode.ts';
 
 const ensuredBranchSchemas = new Set<string>();
 
@@ -481,7 +480,6 @@ CREATE TABLE IF NOT EXISTS online_customer_sessions (
 );
 
 ALTER TABLE online_customer_sessions DROP CONSTRAINT IF EXISTS online_customer_sessions_customer_id_fkey;
-DROP TABLE IF EXISTS online_customer_accounts CASCADE;
 
 CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_customer
   ON online_customer_sessions (customer_id);
@@ -499,7 +497,7 @@ CREATE TABLE IF NOT EXISTS online_couriers (
   employment_type TEXT NOT NULL DEFAULT 'inhouse_commission',
   pay_model TEXT NOT NULL DEFAULT 'percent_of_fee',
   fixed_trip_wage_rial BIGINT NOT NULL DEFAULT 300000,
-  commission_percent DOUBLE PRECISION NOT NULL DEFAULT 80,
+  commission_percent NUMERIC(6, 2) NOT NULL DEFAULT 80,
   per_km_wage_rial BIGINT NOT NULL DEFAULT 80000,
   base_monthly_salary_rial BIGINT NOT NULL DEFAULT 0,
   bank_name TEXT NOT NULL DEFAULT '',
@@ -4351,6 +4349,7 @@ export async function handleGatewayCallback(params: {
       publicOrderCode: order.publicOrderCode,
       amountRial: txRow.amountRial,
       authority,
+      gatewayCurrency: txRow.gatewayCurrency,
     });
 
     if (!verifyRes.ok || !verifyRes.verified) {
@@ -4546,13 +4545,9 @@ async function markGatewayTxFailed(
   reason: string
 ): Promise<void> {
   const { pool, branchId: safeBranch } = await getReadyPool(branchId);
-  // Release any wallet credit reserved for this failed/cancelled payment immediately
-  await releaseWalletReservationForOrder({
-    branchId: safeBranch,
-    orderId,
-    actorName: 'gateway',
-    reason: reason || 'آزادسازی اعتبار رزروشده به دلیل ناموفق بودن پرداخت',
-  }).catch(() => {});
+  // Keep reserved wallet credit locked while the order remains pending_payment
+  // so gateway retries cannot double-spend wallet credit. Reservations are released
+  // only when the order is cancelled or expires.
 
   if (!pool) {
     const store = getLocalStore(safeBranch);
@@ -5066,6 +5061,30 @@ export async function updateOnlineOrderStatus(
       if (nextStatus === 'cancelled' && existing.stockReserved) {
         await releaseOrderStockInTx(client, safeBranch, orderId);
       }
+      if (nextStatus === 'cancelled' && existing.paymentStatus !== 'paid') {
+        await client.query('SAVEPOINT sp_cancel_promo_release');
+        try {
+          const delRed = await client.query(
+            `DELETE FROM online_promo_redemptions
+             WHERE branch_id = $1 AND order_id = $2
+             RETURNING promo_id`,
+            [safeBranch, orderId]
+          );
+          for (const rr of delRed.rows) {
+            await client.query(
+              `UPDATE online_promo_codes
+               SET used_count = GREATEST(0, used_count - 1), updated_at = NOW()
+               WHERE id = $1 AND branch_id = $2`,
+              [rr.promo_id, safeBranch]
+            );
+          }
+          await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
+        } catch (err: any) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_cancel_promo_release');
+          await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
+          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+        }
+      }
       await client.query(
         `UPDATE online_orders
          SET order_status = $2,
@@ -5126,6 +5145,16 @@ export async function updateOnlineOrderStatus(
       orderId,
       actorName,
       reason: `آزادسازی اعتبار رزروشده به دلیل لغو سفارش ${existing.publicOrderCode}`,
+    }).catch(() => {});
+  } else if (nextStatus === 'cancelled' && existing.paymentStatus === 'paid') {
+    await clawbackCashbackForReturn({
+      branchId: safeBranch,
+      sourceOrderId: orderId,
+      clawbackKey: `online_cancel:${orderId}`,
+      returnRatio: 1,
+      channel: 'online',
+      actorName,
+      reason: `بازپس‌گیری کش‌بک بابت لغو سفارش پرداخت‌شده ${existing.publicOrderCode}`,
     }).catch(() => {});
   }
 
