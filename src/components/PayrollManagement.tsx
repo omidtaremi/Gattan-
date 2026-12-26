@@ -954,7 +954,8 @@ export function findMatchingContractForDate(
   employeeCode: string,
   year?: number | string,
   month?: number | string,
-  periodId?: string
+  periodId?: string,
+  preferredContractId?: string
 ): any | undefined {
   if (!contracts || contracts.length === 0 || !employeeCode) return undefined;
   
@@ -966,6 +967,11 @@ export function findMatchingContractForDate(
   });
   if (empContracts.length === 0) return undefined;
 
+  if (preferredContractId) {
+    const exactId = empContracts.find(c => c.id === preferredContractId);
+    if (exactId) return exactId;
+  }
+
   const yNum = Number(year) || 1403;
   const mNum = Number(month) || 1;
   const targetPeriodId = periodId || `${yNum}-${String(mNum).padStart(2, '0')}`;
@@ -974,54 +980,55 @@ export function findMatchingContractForDate(
   const monthStartDate = `${yNum}/${String(mNum).padStart(2, '0')}/01`;
   const monthEndDate = `${yNum}/${String(mNum).padStart(2, '0')}/${String(daysInTargetMonth).padStart(2, '0')}`;
 
-  // Helper to sort contracts latest first:
-  // 1) contractStartDate descending
-  // 2) periodId descending
-  // Helper to sort contracts latest first:
-  // 0) isActive === true prioritized
-  // 1) contractStartDate descending
-  // 2) periodId descending
-  // 3) createdAt / id descending
+  const normalizeContractDate = (raw?: string): string => {
+    const ymd = normalizeRateDateYMD(raw);
+    if (ymd) return ymd;
+    return toEnglishDigits(String(raw || '')).replace(/-/g, '/').trim();
+  };
+
   const sortedEmpContracts = [...empContracts].sort((a, b) => {
-    const actA = a.isActive === true ? 1 : 0;
-    const actB = b.isActive === true ? 1 : 0;
-    if (actB !== actA) return actB - actA;
-    const startA = toEnglishDigits(String(a.contractStartDate || '')).replace(/-/g, '/').trim();
-    const startB = toEnglishDigits(String(b.contractStartDate || '')).replace(/-/g, '/').trim();
+    const startA = normalizeContractDate(a.contractStartDate);
+    const startB = normalizeContractDate(b.contractStartDate);
     if (startB !== startA) return startB.localeCompare(startA);
+    const endA = normalizeContractDate(a.contractEndDate);
+    const endB = normalizeContractDate(b.contractEndDate);
+    if (endB !== endA) return endB.localeCompare(endA);
     const pA = String(a.periodId || '');
     const pB = String(b.periodId || '');
     if (pB !== pA) return pB.localeCompare(pA);
     const createdA = String(a.createdAt || a.id || '');
     const createdB = String(b.createdAt || b.id || '');
-    return createdB.localeCompare(createdA);
+    if (createdB !== createdA) return createdB.localeCompare(createdA);
+    const actA = a.isActive === true ? 1 : 0;
+    const actB = b.isActive === true ? 1 : 0;
+    return actB - actA;
   });
 
-  // 1. Exact periodId match (latest contract specifically registered for this period)
-  const exactPeriod = sortedEmpContracts.find(c => c.periodId === targetPeriodId);
-  if (exactPeriod) return exactPeriod;
-
-  // 2. Active date range match: contract active during target payroll month (latest active contract covering this month)
+  // 1. Date range match: contract covering target payroll month (latest effective contract overlapping this month)
   const inRange = sortedEmpContracts.find(c => {
     if (!c.contractStartDate) return false;
-    const start = toEnglishDigits(String(c.contractStartDate)).replace(/-/g, '/').trim();
-    const end = c.contractEndDate ? toEnglishDigits(String(c.contractEndDate)).replace(/-/g, '/').trim() : '9999/99/99';
+    const start = normalizeContractDate(c.contractStartDate);
+    const end = c.contractEndDate ? normalizeContractDate(c.contractEndDate) : '9999/99/99';
     return start <= monthEndDate && end >= monthStartDate;
   });
   if (inRange) return inRange;
 
-  // 3. Latest contract whose start date is on or before this month (startDate <= monthEndDate)
+  // 2. Latest contract whose start date is on or before this month (startDate <= monthEndDate)
   const pastContracts = sortedEmpContracts.find(c => {
     if (!c.contractStartDate) return false;
-    const start = toEnglishDigits(String(c.contractStartDate)).replace(/-/g, '/').trim();
+    const start = normalizeContractDate(c.contractStartDate);
     return start <= monthEndDate;
   });
   if (pastContracts) return pastContracts;
 
+  // 3. Exact periodId match (fallback when contracts lack valid start dates)
+  const exactPeriod = sortedEmpContracts.find(c => c.periodId === targetPeriodId);
+  if (exactPeriod) return exactPeriod;
+
   // 4. Same fiscal year match: latest contract in the same year
   const sameYear = sortedEmpContracts.find(c => {
     if (c.periodId && String(c.periodId).startsWith(targetYearStr)) return true;
-    if (c.contractStartDate && toEnglishDigits(String(c.contractStartDate)).startsWith(targetYearStr)) return true;
+    if (c.contractStartDate && normalizeContractDate(c.contractStartDate).startsWith(targetYearStr)) return true;
     return false;
   });
   if (sameYear) return sameYear;
@@ -4958,7 +4965,13 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         contractMarriageAllowanceValue,
         rawFridayHours,
         fridayWorkHourlyRate: fridayWorkHourlyRateVal,
-        staticReferenceAllowancesTax
+        staticReferenceAllowancesTax,
+        // Matched contract snapshot metadata (read-only; does not affect calculations)
+        contractId: empContract?.id,
+        contractStartDate: empContract?.contractStartDate,
+        contractEndDate: empContract?.contractEndDate,
+        contractRole: empContract?.role,
+        contractSalaryBaseRateId: empContract?.salaryBaseRateId || empContract?.contract?.salaryBaseRateId
       };
     });
 
@@ -5397,6 +5410,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         userInsuranceDaysCount,
         contractDailyBaseSalary: b.contractDailyBaseSalary,
         contractDailyInsuranceSalary: b.contractDailyInsuranceSalary,
+        contractId: b.contractId,
+        contractStartDate: b.contractStartDate,
+        contractEndDate: b.contractEndDate,
+        contractRole: b.contractRole,
+        contractSalaryBaseRateId: b.contractSalaryBaseRateId,
         overtimeHourlyRateVal: b.overtimeHourlyRateVal,
         fridayWorkHourlyRateVal: b.fridayWorkHourlyRateVal,
         holidayWorkHourlyRateVal: b.holidayWorkHourlyRateVal,
@@ -8721,7 +8739,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const alloc = allocMap[item.employeeCode];
       const dept = alloc ? (departmentNameMap[alloc.departmentCategoryId] || 'کارگاه تولیدی') : 'کارگاه تولیدی';
       const empContracts = contractsByEmpCode.get(toEnglishDigits(String(item.employeeCode || '')).trim()) || [];
-      const contract = findMatchingContractForDate(empContracts, item.employeeCode, calcYear, calcMonth, activePeriodId);
+      const contract = findMatchingContractForDate(empContracts, item.employeeCode, calcYear, calcMonth, activePeriodId, item.contractId);
       const slipNumber = `PAY-${calcYear}-${String(calcMonth).padStart(2, '0')}-${String(item.employeeCode).padStart(4, '0')}`;
       const netWords = numberToWordsPersian(item.payableAmount || 0);
 
@@ -13653,7 +13671,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         insuranceMonthlyBaseSalary: r.insuranceMonthlyBaseSalary || 0,
         insuranceMonthlyBenefits: r.insuranceMonthlyBenefits || 0,
         taxableBase: r.computedTaxBaseUser || 0,
-        totalInsurance30: r.totalInsurance30 || 0
+        totalInsurance30: r.totalInsurance30 || 0,
+        contractId: r.contractId,
+        contractStartDate: r.contractStartDate,
+        contractEndDate: r.contractEndDate,
+        contractRole: r.contractRole,
+        salaryBaseRateId: r.contractSalaryBaseRateId
       }));
     } else if (activePayrollItemsForAllocation && activePayrollItemsForAllocation.length > 0) {
       totalEmployees = activePayrollItemsForAllocation.length;

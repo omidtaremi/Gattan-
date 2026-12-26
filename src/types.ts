@@ -710,6 +710,12 @@ export interface PayrollItem {
   insuranceMonthlyBenefits?: number;
   taxableBase?: number;
   totalInsurance30?: number;
+  // Contract snapshot captured at payroll registration/lock time
+  contractId?: string;
+  contractStartDate?: string;
+  contractEndDate?: string;
+  contractRole?: string;
+  salaryBaseRateId?: string;
 }
 
 export interface SalaryBaseRate {
