@@ -1001,6 +1001,8 @@ export interface PosInvoiceRecord {
   cashierName: string;
   warehouseId: string;
   lines: PosInvoiceLine[];
+  lineCount?: number; // populated when fetched with summaryOnly=true
+  isSummary?: boolean; // true when heavy JSONB payloads (lines, returnedQtyMap, childReturnIds) were omitted
   payments: PosPaymentEntry[];
   grossTotal: number;
   invoiceDiscountRial?: number;

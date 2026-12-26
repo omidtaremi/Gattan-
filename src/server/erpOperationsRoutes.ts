@@ -32,6 +32,7 @@ import {
   getFullVatReport,
   getInventoryBalances,
   getInventorySettings,
+  getPosInvoiceById,
   getPosReports,
   getProductionSalesWasteReconciliation,
   getProjectedSalesTransactionsFromPosInvoices,
@@ -665,10 +666,13 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         month: req.query.month ? String(req.query.month) : undefined,
+        year: req.query.year ? String(req.query.year) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
         page: req.query.page ? Number(req.query.page) : 1,
         pageSize: req.query.pageSize ? Number(req.query.pageSize) : 100,
         unlimited: !hasPagination && req.query.unlimited === 'true',
+        summaryOnly: req.query.summaryOnly === 'true' || req.query.summaryOnly === '1',
+        skipCount: req.query.skipCount === 'true' || req.query.skipCount === '1',
       });
       res.json({
         ok: true,
@@ -679,6 +683,19 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت فاکتورهای فروش' });
+    }
+  });
+
+  app.get('/api/erp-ops/pos/invoices/:id', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const invoice = await getPosInvoiceById(branchOf(req), periodOf(req), String(req.params.id));
+      if (!invoice) {
+        res.status(404).json({ ok: false, error: 'فاکتور فروش یافت نشد.' });
+        return;
+      }
+      res.json({ ok: true, invoice });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات فاکتور فروش' });
     }
   });
 

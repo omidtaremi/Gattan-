@@ -19,8 +19,32 @@ import {
   FileSpreadsheet, Upload, AlertCircle, AlertTriangle, Info, BarChart3, PieChart, 
   Clock, Calendar, Sparkles, TrendingUp, HelpCircle, Check, 
   Download, Filter, RefreshCw, Layers, Award, ShieldAlert, Grid, Flame,
-  Plus, Trash2, Edit3, Search, ChevronLeft, ChevronRight, ChevronDown, Users
+  Plus, Trash2, Edit3, Search, ChevronLeft, ChevronRight, ChevronDown, Users, X
 } from 'lucide-react';
+import {
+  calcMomDelta,
+  computeAbcClassification,
+  computeChannelBreakdown,
+  computeMarketBasketPairs,
+  exportSalesWorkbook,
+  type SalesExportType,
+} from './sales/salesAnalyticsHelpers';
+import {
+  AbcAndSlowMovingPanel,
+  ChannelBreakdownCard,
+  EmptySalesState,
+  MarketBasketCard,
+  MomDeltaBadge,
+} from './sales/SalesAnalyticsPanels';
+
+function useDebouncedValue<T>(value: T, delayMs = 200): T {
+  const [debounced, setDebounced] = useState<T>(value);
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
 
 // Persian days mapping
 const FA_WEEKDAYS = [
@@ -79,6 +103,9 @@ interface SalesTransaction {
   salesAmount: number;
   month?: number;
   year?: number;
+  isReturn?: boolean;
+  sourceSystem?: string;
+  sourceLabel?: string;
 }
 
 // Jalali-to-Gregorian converter to find day of week
@@ -444,19 +471,24 @@ export default function SalesAnalysisDashboard({
     if (onMonthChange) onMonthChange(m);
   };
 
-  const defaultMockData = useMemo(() => {
-    // Only generate mock transactions for the initial/default period '1405-01'
-    if (activePeriodId === '1405-01') {
-      return generateMockSalesTransactions(products, categories);
-    }
-    return [];
-  }, [products, categories, activePeriodId]);
-
   const [transactions, setTransactions] = useState<SalesTransaction[]>([]);
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const exportMenuRef = React.useRef<HTMLDivElement>(null);
   const [livePosTxs, setLivePosTxs] = useState<SalesTransaction[] | null>(null);
   const [livePosInvoiceCount, setLivePosInvoiceCount] = useState<number>(0);
   const [livePosFetched, setLivePosFetched] = useState<boolean>(false);
   const [liveMonthlySales, setLiveMonthlySales] = useState<ProductSale[]>([]);
+
+  React.useEffect(() => {
+    function handleExportOutside(event: MouseEvent) {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleExportOutside);
+    return () => document.removeEventListener('mousedown', handleExportOutside);
+  }, []);
 
   // Fetch live monthly summaries (12 months) from `pos_invoices`
   React.useEffect(() => {
@@ -465,17 +497,20 @@ export default function SalesAnalysisDashboard({
       return;
     }
     let cancelled = false;
-    fetchPosProductSalesProjection(activePeriodId, activeBranchId)
+    const controller = new AbortController();
+    fetchPosProductSalesProjection(activePeriodId, activeBranchId, { signal: controller.signal })
       .then((res) => {
         if (!cancelled) {
           setLiveMonthlySales(Array.isArray(res?.productSales) ? res.productSales : []);
         }
       })
-      .catch(() => {
-        if (!cancelled) setLiveMonthlySales([]);
+      .catch((err: any) => {
+        if (cancelled || err?.name === 'AbortError' || controller.signal.aborted) return;
+        setLiveMonthlySales([]);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activePeriodId, activeBranchId]);
 
@@ -488,11 +523,17 @@ export default function SalesAnalysisDashboard({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setLivePosFetched(false);
-    fetchPosSalesTransactionsProjection(activePeriodId, activeBranchId, {
-      year: activeYear,
-      month: activeMonth,
-    })
+    fetchPosSalesTransactionsProjection(
+      activePeriodId,
+      activeBranchId,
+      {
+        year: activeYear,
+        month: activeMonth,
+      },
+      { signal: controller.signal }
+    )
       .then((res) => {
         if (cancelled) return;
         const rows = Array.isArray(res?.salesTransactions) ? (res.salesTransactions as unknown as SalesTransaction[]) : [];
@@ -500,15 +541,15 @@ export default function SalesAnalysisDashboard({
         setLivePosInvoiceCount(Number(res?.invoiceCount || 0));
         setLivePosFetched(true);
       })
-      .catch(() => {
-        if (!cancelled) {
-          setLivePosTxs(null);
-          setLivePosInvoiceCount(0);
-          setLivePosFetched(true);
-        }
+      .catch((err: any) => {
+        if (cancelled || err?.name === 'AbortError' || controller.signal.aborted) return;
+        setLivePosTxs(null);
+        setLivePosInvoiceCount(0);
+        setLivePosFetched(true);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activePeriodId, activeBranchId, activeYear, activeMonth]);
 
@@ -624,15 +665,17 @@ export default function SalesAnalysisDashboard({
     return stats;
   }, [transactions, liveMonthlySales, activePeriodId, activeYear]);
 
-  // Load & Sync Transactions: prefer live `pos_invoices` projection, then `db.salesTransactions`,
-  // and only fall back to mock data when zero real invoices exist in the period.
+  // Load & Sync Transactions: prefer live `pos_invoices` projection, then `db.salesTransactions`.
+  // Never silently inject mock data — demo data is loaded only on explicit user opt-in.
   React.useEffect(() => {
     if (livePosTxs && livePosTxs.length > 0) {
+      setIsDemoMode(false);
       setTransactions(livePosTxs);
       return;
     }
     const existing = db.salesTransactions?.filter(tx => tx.periodId === activePeriodId) || [];
     if (existing.length > 0) {
+      setIsDemoMode(false);
       const isDifferent = transactions.length !== existing.length ||
                           transactions.some((tx, idx) => tx.id !== existing[idx]?.id || tx.salesAmount !== existing[idx]?.salesAmount);
       if (isDifferent) {
@@ -640,16 +683,28 @@ export default function SalesAnalysisDashboard({
       }
       return;
     }
-    if (livePosFetched && livePosInvoiceCount === 0 && liveMonthlySales.length === 0) {
-      const isDifferent = transactions.length !== defaultMockData.length ||
-                          transactions.some((tx, idx) => tx.id !== defaultMockData[idx]?.id);
-      if (isDifferent) {
-        setTransactions(defaultMockData);
-      }
-    } else if (livePosFetched) {
+    if (isDemoMode) {
+      return;
+    }
+    if (livePosFetched) {
       setTransactions([]);
     }
-  }, [activePeriodId, db.salesTransactions, defaultMockData, livePosTxs, livePosFetched, livePosInvoiceCount, liveMonthlySales.length]);
+  }, [activePeriodId, db.salesTransactions, livePosTxs, livePosFetched, isDemoMode]);
+
+  const handleLoadDemoData = React.useCallback(() => {
+    const demo = generateMockSalesTransactions(products, categories);
+    setIsDemoMode(true);
+    setTransactions(demo);
+    // Jump to Khordad (month 3) only if user is on an empty month so they see the demo rows immediately
+    if (activeMonth !== 'ALL' && activeMonth !== 3) {
+      handleMonthSelect(3);
+    }
+  }, [products, categories, activeMonth]);
+
+  const handleDismissDemoData = React.useCallback(() => {
+    setIsDemoMode(false);
+    setTransactions([]);
+  }, []);
 
   // Unified callback to update transactions locally and propagate to parent DB
   const updateTransactions = (newTxs: SalesTransaction[]) => {
@@ -667,25 +722,26 @@ export default function SalesAnalysisDashboard({
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('ALL');
   const [selectedProductIdFilter, setSelectedProductIdFilter] = useState<string>('ALL');
 
-  // Searchable product selection state
+  // Searchable product selection state (debounced for large catalogs)
   const [productDropdownOpen, setProductDropdownOpen] = useState(false);
   const [productSearchQuery, setProductSearchQuery] = useState('');
+  const debouncedProductSearchQuery = useDebouncedValue(productSearchQuery, 200);
 
   const productDropdownOptions = useMemo(() => {
     const list = [
       { id: 'ALL', name: 'همه محصولات' },
       ...products
     ];
-    if (!productSearchQuery) return list;
+    if (!debouncedProductSearchQuery) return list;
     
-    const query = normalizePersianString(productSearchQuery.trim().toLowerCase());
+    const query = normalizePersianString(debouncedProductSearchQuery.trim().toLowerCase());
     return list.filter(p => {
       const normalizedName = normalizePersianString(p.name.toLowerCase());
       const rawCode = (p as any).code;
       const normalizedCode = rawCode ? normalizePersianString(rawCode.toLowerCase()) : '';
       return normalizedName.includes(query) || normalizedCode.includes(query);
     });
-  }, [products, productSearchQuery]);
+  }, [products, debouncedProductSearchQuery]);
 
   const selectedProductLabel = useMemo(() => {
     if (selectedProductIdFilter === 'ALL') return 'همه محصولات';
@@ -705,8 +761,9 @@ export default function SalesAnalysisDashboard({
     };
   }, []);
 
-  // Transaction manager state variables
+  // Transaction manager state variables (debounced search for responsiveness)
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 200);
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 15;
 
@@ -715,7 +772,7 @@ export default function SalesAnalysisDashboard({
   const [newInvoiceNumber, setNewInvoiceNumber] = useState('');
   const [newCustomerName, setNewCustomerName] = useState('مشتری عمومی');
   const [newProductId, setNewProductId] = useState(products[0]?.id || '');
-  const [newDateStr, setNewDateStr] = useState('1405/03/15');
+  const [newDateStr, setNewDateStr] = useState(() => getTodayJalali());
   const [newHour, setNewHour] = useState(12);
   const [newQty, setNewQty] = useState(1);
   const [newAmount, setNewAmount] = useState(0);
@@ -748,40 +805,25 @@ export default function SalesAnalysisDashboard({
   const [editQty, setEditQty] = useState(1);
   const [editAmount, setEditAmount] = useState(0);
 
-  // Export transactions as Excel matching input structure
-  const handleExportExcel = async () => {
+  // Context-aware RTL Persian Excel export
+  const handleExportExcel = async (type: SalesExportType) => {
     try {
-      const XLSX = await import('xlsx');
-      const exportData = periodTransactions.map(tx => {
-        const prod = products.find(p => p.id === tx.productId);
-        const pCode = prod?.code || 'P100';
-        return {
-          'شماره فاکتور': tx.invoiceNumber || `F-${tx.dayOfMonth}-${tx.hour}`,
-          'مشتری/ تامین کننده': tx.customerName || 'مشتری عمومی',
-          'کد کالا': pCode,
-          'تاریخ': tx.dateStr,
-          'نام کالا': tx.productName,
-          'گروه کالا': tx.categoryName,
-          'ساعت': String(tx.hour),
-          'تعداد فروش': tx.qtySold,
-          'مبلغ فروش': tx.salesAmount
-        };
+      setExportMenuOpen(false);
+      const productCodeMap: Record<string, string> = {};
+      products.forEach(p => {
+        if (p.id && p.code) productCodeMap[p.id] = p.code;
       });
-
-      const ws = XLSX.utils.json_to_sheet(exportData);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'SalesData');
-      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer', compression: true });
-      const bytes = wbout instanceof Uint8Array ? wbout : new Uint8Array(wbout);
-      const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/octet-stream' });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `دفتر_ثبت_فروش_ماهانه_${activePeriodId}.xlsx`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
+      const monthLabel = activeMonth === 'ALL' ? 'کل_سال' : (PERSIAN_MONTHS[activeMonth - 1] || String(activeMonth));
+      await exportSalesWorkbook(type, {
+        periodId: activePeriodId,
+        monthLabel,
+        transactions: periodTransactions,
+        productCodeMap,
+        productRows: productPerformance.ranked,
+        categoryRows: categorySummary,
+        weekdaysOrdered: FA_WEEKDAYS_ORDERED,
+        weekdayHourHeatmap,
+      });
     } catch (err) {
       console.error('Error exporting Excel', err);
     }
@@ -814,8 +856,7 @@ export default function SalesAnalysisDashboard({
       if (t.id === id) {
         const parts = editDateStr.split('/');
         const dayOfMonth = parts.length === 3 ? (parseInt(parts[2], 10) || t.dayOfMonth) : t.dayOfMonth;
-        const weekdayIndex = dayOfMonth % 7;
-        const weekday = FA_WEEKDAYS_ORDERED[weekdayIndex] || FA_WEEKDAYS_ORDERED[0];
+        const weekday = getPersianWeekdayOfDate(editDateStr);
 
         return {
           ...t,
@@ -841,7 +882,7 @@ export default function SalesAnalysisDashboard({
       return;
     }
 
-    const prod = products.find(p => p.id === newProductId);
+    const prod = prodByIdMap[newProductId];
     if (!prod) {
       alert('کالا یافت نشد.');
       return;
@@ -849,8 +890,7 @@ export default function SalesAnalysisDashboard({
 
     const parts = newDateStr.split('/');
     const dayOfMonth = parts.length === 3 ? (parseInt(parts[2], 10) || 15) : 15;
-    const weekdayIndex = dayOfMonth % 7;
-    const weekday = FA_WEEKDAYS_ORDERED[weekdayIndex] || FA_WEEKDAYS_ORDERED[0];
+    const weekday = getPersianWeekdayOfDate(newDateStr);
 
     const newTx: SalesTransaction = {
       id: Math.random().toString(36).substring(2, 9),
@@ -887,22 +927,23 @@ export default function SalesAnalysisDashboard({
   }>({ type: 'idle', message: '' });
 
   const handleResetToMock = () => {
-    updateTransactions(defaultMockData);
+    handleLoadDemoData();
     setUploadStatus({
       type: 'success',
-      message: 'داده‌های شبیه‌سازی شده تراکنش‌های روزانه کارگاه بارگذاری و مجدداً جایگزین گردید.'
+      message: 'داده‌های نمونه برای پیش‌نمایش بارگذاری شدند (بدون تغییر در داده‌های واقعی).'
     });
   };
 
   const handleDownloadTemplate = async () => {
     try {
       const XLSX = await import('xlsx');
+      const todayStr = getTodayJalali();
       const templateData = [
         {
           'شماره فاکتور': 'INV-1001',
           'مشتری/ تامین کننده': 'پک پخش گاتان',
           'کد کالا': products[0]?.code || 'P101',
-          'تاریخ': '1405/03/15',
+          'تاریخ': todayStr,
           'نام کالا': products[0]?.name || 'محصول نمونه ۱',
           'گروه کالا': categories.find(c => c.id === products[0]?.categoryId)?.name || 'دسته عمومی',
           'ساعت': '12',
@@ -913,7 +954,7 @@ export default function SalesAnalysisDashboard({
           'شماره فاکتور': 'INV-1001', // کالا دوم فاکتور اول
           'مشتری/ تامین کننده': 'پک پخش گاتان',
           'کد کالا': products[1]?.code || 'P102',
-          'تاریخ': '1405/03/15',
+          'تاریخ': todayStr,
           'نام کالا': products[1]?.name || 'محصول نمونه ۲',
           'گروه کالا': categories.find(c => c.id === products[1]?.categoryId)?.name || 'دسته عمومی',
           'ساعت': '12',
@@ -924,7 +965,7 @@ export default function SalesAnalysisDashboard({
           'شماره فاکتور': `INV-100${idx + 2}`,
           'مشتری/ تامین کننده': MOCK_CUSTOMERS[idx % MOCK_CUSTOMERS.length],
           'کد کالا': p.code || `P10${idx + 3}`,
-          'تاریخ': '1405/03/25',
+          'تاریخ': todayStr,
           'نام کالا': p.name,
           'گروه کالا': categories.find(c => c.id === p.categoryId)?.name || 'دسته عمومی',
           'ساعت': String(15 + idx),
@@ -934,6 +975,7 @@ export default function SalesAnalysisDashboard({
       ];
 
       const ws = XLSX.utils.json_to_sheet(templateData);
+      ws['!views'] = [{ rightToLeft: true }];
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'SalesData');
       const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
@@ -1047,13 +1089,13 @@ export default function SalesAnalysisDashboard({
 
           if (!matched) unmappedCount++;
 
-          let cleanDate = rawDate || '1405/03/15';
+          let cleanDate = rawDate || getTodayJalali();
           cleanDate = cleanDate.replace(/-/g, '/');
 
-          let dayOfM = 15;
+          let dayOfM = 1;
           const parts = cleanDate.split('/');
           if (parts.length === 3) {
-            dayOfM = parseInt(parts[2], 10) || 15;
+            dayOfM = parseInt(parts[2], 10) || 1;
           }
 
           parsedTxs.push({
@@ -1375,11 +1417,11 @@ export default function SalesAnalysisDashboard({
     return result.sort((a, b) => b.amount - a.amount);
   }, [periodTransactions, products, resolveTxDepartment, resolveProductDepartment]);
 
-  // BEST & WORST SELLING PRODUCTS (پرفروشترین و کمفروشترین محصولات)
+  // BEST & WORST SELLING PRODUCTS + ABC / PARETO & SLOW-MOVING CLASSIFICATION
   const productPerformance = useMemo(() => {
-    const prodMap: Record<string, { id: string; name: string; code: string; categoryName: string; amount: number; qty: number; unit: string }> = {};
+    const prodMap: Record<string, { id: string; name: string; code: string; categoryName: string; amount: number; qty: number; unit: string; invoices: Set<string> }> = {};
     
-    // Seed with all catalog products to handle products with ZERO sales as low performer correctly
+    // Seed with all catalog products to handle products with ZERO sales as slow-moving correctly
     products.forEach(p => {
       const dept = resolveProductDepartment(p);
       prodMap[p.id] = {
@@ -1389,36 +1431,79 @@ export default function SalesAnalysisDashboard({
         categoryName: dept.isUnassigned ? 'تخصیص‌نیافته' : dept.name,
         amount: 0,
         qty: 0,
-        unit: p.unit === 'کیلو' ? 'کیلو' : 'عدد'
+        unit: p.unit === 'کیلو' ? 'کیلو' : 'عدد',
+        invoices: new Set<string>(),
       };
     });
 
     periodTransactions.forEach(tx => {
       if (!prodMap[tx.productId]) {
-        const matchingProd = products.find(p => p.id === tx.productId);
+        const matchingProd = prodByIdMap[tx.productId];
         const txDept = resolveTxDepartment(tx);
         prodMap[tx.productId] = {
           id: tx.productId,
           name: tx.productName,
-          code: 'ـ',
+          code: matchingProd?.code || tx.productCode || 'ـ',
           categoryName: txDept.isUnassigned ? 'تخصیص‌نیافته' : txDept.name,
           amount: 0,
           qty: 0,
-          unit: matchingProd ? (matchingProd.unit === 'کیلو' ? 'کیلو' : 'عدد') : 'عدد'
+          unit: matchingProd ? (matchingProd.unit === 'کیلو' ? 'کیلو' : 'عدد') : 'عدد',
+          invoices: new Set<string>(),
         };
       }
       prodMap[tx.productId].amount += tx.salesAmount;
       prodMap[tx.productId].qty += tx.qtySold;
+      if (!tx.isReturn && tx.salesAmount >= 0) {
+        const cleanInv = getCleanInvoiceNumber(tx.invoiceNumber);
+        const invKey = cleanInv ? cleanInv.toLowerCase() : `fb-${tx.dateStr}-${tx.hour}-${(tx.customerName || '').trim()}`;
+        prodMap[tx.productId].invoices.add(invKey);
+      }
     });
 
-    const list = Object.values(prodMap);
-    const sortedByRevenue = [...list].sort((a, b) => b.amount - a.amount);
+    const rows = Object.values(prodMap).map(item => ({
+      id: item.id,
+      name: item.name,
+      code: item.code,
+      categoryName: item.categoryName,
+      amount: item.amount,
+      qty: item.qty,
+      unit: item.unit,
+      invoiceCount: item.invoices.size,
+    }));
 
-    const bestSellers = sortedByRevenue.filter(p => p.amount > 0).slice(0, 10);
-    const worstSellers = sortedByRevenue.slice().reverse().slice(0, 10);
+    return computeAbcClassification(rows);
+  }, [periodTransactions, products, prodByIdMap, resolveProductDepartment, resolveTxDepartment]);
 
-    return { bestSellers, worstSellers };
-  }, [periodTransactions, products, resolveProductDepartment, resolveTxDepartment]);
+  // Period-over-Period Comparison (MoM %Δ) using monthlyDashboardStats
+  const momComparison = useMemo(() => {
+    if (activeMonth === 'ALL' || Number(activeMonth) <= 1) return null;
+    const prevMonth = Number(activeMonth) - 1;
+    const prev = monthlyDashboardStats[prevMonth];
+    if (!prev) return null;
+
+    const prevHasInvoices = prev.invoiceCount > 0;
+    const prevAov = prevHasInvoices ? prev.totalAmount / prev.invoiceCount : 0;
+
+    return {
+      prevMonthName: PERSIAN_MONTHS[prevMonth - 1],
+      revenue: calcMomDelta(stats.revenue, prev.totalAmount),
+      volume: calcMomDelta(stats.volume, prev.totalQty),
+      invoiceCount: prevHasInvoices ? calcMomDelta(stats.invoiceCount, prev.invoiceCount) : null,
+      averageInvoiceVal: prevHasInvoices ? calcMomDelta(stats.averageInvoiceVal, prevAov) : null,
+    };
+  }, [activeMonth, monthlyDashboardStats, stats.revenue, stats.volume, stats.invoiceCount, stats.averageInvoiceVal]);
+
+  // Market Basket / Frequently Bought Together (Cross-Sell)
+  const marketBasketData = useMemo(
+    () => computeMarketBasketPairs(periodTransactions, getCleanInvoiceNumber, 12),
+    [periodTransactions]
+  );
+
+  // Unified Channel, Discount & Return Breakdown (strictly from real fields)
+  const channelBreakdown = useMemo(
+    () => computeChannelBreakdown(periodTransactions, getCleanInvoiceNumber),
+    [periodTransactions]
+  );
 
   // CUSTOMER PERFORMANCE ANALYSIS (آنالیز مشتریان و خریداران برتر)
   const customerPerformance = useMemo(() => {
@@ -1629,22 +1714,31 @@ export default function SalesAnalysisDashboard({
     return { categories: peaksByCategory, products: peaksByProduct };
   }, [periodTransactions, resolveTxDepartment]);
 
-  // Process 31 Days line view sums
+  // Process 31 Days view sums (amount, qty, unique invoice count)
   const dailyChartData = useMemo(() => {
-    const rawSums: Record<number, number> = {};
-    for (let d = 1; d <= 31; d++) rawSums[d] = 0;
+    const rawSums: Record<number, { amount: number; qty: number; invoices: Set<string> }> = {};
+    for (let d = 1; d <= 31; d++) rawSums[d] = { amount: 0, qty: 0, invoices: new Set<string>() };
 
     periodTransactions.forEach(tx => {
       const matchesProduct = selectedProductIdFilter === 'ALL' || tx.productId === selectedProductIdFilter;
       const matchesCategory = selectedCategoryFilter === 'ALL' || resolveTxDepartment(tx).id === selectedCategoryFilter;
-      if (matchesProduct && matchesCategory) {
-        rawSums[tx.dayOfMonth] += tx.salesAmount;
+      if (matchesProduct && matchesCategory && rawSums[tx.dayOfMonth]) {
+        rawSums[tx.dayOfMonth].amount += tx.salesAmount;
+        rawSums[tx.dayOfMonth].qty += tx.qtySold;
+        const cleanInv = getCleanInvoiceNumber(tx.invoiceNumber);
+        const invKey = cleanInv ? cleanInv.toLowerCase() : `fb-${tx.dateStr}-${tx.hour}-${(tx.customerName || '').trim()}`;
+        rawSums[tx.dayOfMonth].invoices.add(invKey);
       }
     });
-    return Object.keys(rawSums).map(k => ({
-      day: parseInt(k, 10),
-      amount: rawSums[parseInt(k, 10)]
-    }));
+    return Object.keys(rawSums).map(k => {
+      const dayNum = parseInt(k, 10);
+      return {
+        day: dayNum,
+        amount: roundMax2(rawSums[dayNum].amount),
+        qty: roundMax2(rawSums[dayNum].qty),
+        invoiceCount: rawSums[dayNum].invoices.size,
+      };
+    });
   }, [periodTransactions, selectedProductIdFilter, selectedCategoryFilter, resolveTxDepartment]);
 
   const maxDailyAmount = useMemo(() => {
@@ -1714,24 +1808,25 @@ export default function SalesAnalysisDashboard({
     return { totals, grandTotalAmount, grandTotalQty };
   }, [productWeeklyMatrix]);
 
-  // Combined filters and searching for transaction ledger
+  // Combined filters and debounced searching for transaction ledger (uses O(1) prodByIdMap)
   const filteredTransactions = useMemo(() => {
+    const searchLower = debouncedSearchTerm.toLowerCase().trim();
     return periodTransactions.filter(tx => {
       const matchesCategory = selectedCategoryFilter === 'ALL' || resolveTxDepartment(tx).id === selectedCategoryFilter;
+      if (!matchesCategory) return false;
       const matchesProduct = selectedProductIdFilter === 'ALL' || tx.productId === selectedProductIdFilter;
-      
-      const searchLower = searchTerm.toLowerCase().trim();
-      if (!searchLower) return matchesCategory && matchesProduct;
+      if (!matchesProduct) return false;
+      if (!searchLower) return true;
 
-      const pCode = products.find(p => p.id === tx.productId)?.code || '';
-      return matchesCategory && matchesProduct && (
+      const pCode = prodByIdMap[tx.productId]?.code || tx.productCode || '';
+      return (
         tx.invoiceNumber?.toLowerCase().includes(searchLower) ||
         tx.productName.toLowerCase().includes(searchLower) ||
         pCode.toLowerCase().includes(searchLower) ||
         tx.dateStr.includes(searchLower)
       );
     });
-  }, [periodTransactions, selectedCategoryFilter, selectedProductIdFilter, searchTerm, products, resolveTxDepartment]);
+  }, [periodTransactions, selectedCategoryFilter, selectedProductIdFilter, debouncedSearchTerm, prodByIdMap, resolveTxDepartment]);
 
   // Paginated chunk selection
   const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage) || 1;
@@ -2116,63 +2211,125 @@ export default function SalesAnalysisDashboard({
   return (
     <div className="space-y-6 text-slate-100" dir="rtl">
 
-      {/* Header element matches design philosophy with custom background and gold details */}
-      <div className="bg-gradient-to-l from-slate-900 via-rose-950/20 to-slate-900 border border-rose-500/15 p-6 rounded-3xl relative overflow-hidden shadow-xl">
-        <div className="absolute right-0 top-0 w-80 h-80 bg-rose-500/5 rounded-full blur-3xl -z-10" />
-        <div className="absolute left-10 top-5 text-rose-500/10 -z-10 select-none">
-          <TrendingUp className="h-44 w-44" />
-        </div>
-
+      {/* Header */}
+      <div className="bg-slate-950/70 border border-slate-800 p-5 sm:p-6 rounded-2xl">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
-            <div className="bg-rose-500/10 text-rose-400 p-3 rounded-2xl border border-rose-500/20">
-              <BarChart3 className="h-6 w-6" />
+            <div className="bg-rose-500/10 text-rose-400 p-2.5 rounded-xl border border-rose-500/20 shrink-0">
+              <BarChart3 className="h-5 w-5" />
             </div>
             <div>
-              <span className="px-2 py-0.5 bg-rose-500/10 text-rose-400 border border-rose-500/20 text-[9px] rounded-md font-black tracking-widest block w-fit mb-1">EXECUTIVE SALES INTELLIGENCE</span>
-              <h1 className="text-xl font-black text-white tracking-tight">
-                داشبورد پیشرفته رفتار مصرف‌کننده، زمان‌بندی و پایش فروش
+              <h1 className="text-lg sm:text-xl font-bold text-slate-100 tracking-tight">
+                گزارش و تحلیل رفتار فروش
               </h1>
-              <p className="text-[11px] text-slate-450 mt-1 leading-relaxed max-w-2xl">
-                تحلیل جامع تراکنش‌های فروش همروند با برقراری اتصالات هیت‌مپ روز/ساعت، ارزیابی پرفروش‌ترین و کم‌فروش‌ترین کالاها و استخراج ساعات پیک تقاضای هفتگی کالاها.
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed max-w-2xl">
+                تحلیل روندهای روزانه، هفتگی و ساعتی، هیت‌مپ تقاضا، طبقه‌بندی ABC و کالاهای هم‌خرید بر اساس تراکنش‌های ثبت‌شده.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Context-aware RTL Excel export menu */}
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen(prev => !prev)}
+                disabled={periodTransactions.length === 0}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600/15 hover:bg-emerald-600/25 disabled:opacity-40 disabled:cursor-not-allowed text-emerald-300 border border-emerald-500/30 rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileSpreadsheet className="h-4 w-4 shrink-0" />
+                <span>خروجی اکسل</span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              </button>
+              {exportMenuOpen && (
+                <div className="absolute left-0 mt-1.5 w-56 rounded-xl bg-slate-950 border border-slate-800 shadow-2xl z-50 overflow-hidden py-1">
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcel('transactions')}
+                    className="w-full text-right px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-900 hover:text-emerald-300 transition-colors cursor-pointer"
+                  >
+                    تراکنش‌های خام دوره
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcel('products')}
+                    className="w-full text-right px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-900 hover:text-emerald-300 transition-colors cursor-pointer"
+                  >
+                    عملکرد کالاها و ABC
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcel('categories')}
+                    className="w-full text-right px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-900 hover:text-emerald-300 transition-colors cursor-pointer"
+                  >
+                    خلاصه دپارتمان‌ها
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportExcel('heatmap')}
+                    className="w-full text-right px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-900 hover:text-emerald-300 transition-colors cursor-pointer"
+                  >
+                    هیت‌مپ ساعت × روز هفته
+                  </button>
+                </div>
+              )}
+            </div>
+
             <button
+              type="button"
               onClick={handlePrintDashboard}
-              className="flex items-center gap-1.5 px-4 py-2 bg-slate-950 hover:bg-slate-850 text-slate-300 border border-slate-800 rounded-xl text-xs font-black transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Download className="h-4 w-4 text-rose-400" />
-              خروجی گزارش چاپی مدیریتی
+              <Download className="h-4 w-4 text-rose-400 shrink-0" />
+              خروجی چاپی مدیریتی
             </button>
             <button
+              type="button"
               onClick={handleDownloadTemplate}
-              className="flex items-center gap-1.5 px-4 py-2 bg-slate-950 hover:bg-slate-850 text-slate-300 border border-slate-800 rounded-xl text-xs font-black transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
-              دریافت نمونه فایل ورود تراکنش
+              <FileSpreadsheet className="h-4 w-4 text-sky-400 shrink-0" />
+              نمونه فایل ورود تراکنش
             </button>
           </div>
         </div>
       </div>
 
+      {/* Explicit Demo Mode Notice Banner */}
+      {isDemoMode && (
+        <div className="bg-amber-950/30 border border-amber-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-amber-200">
+            <Info className="h-4 w-4 text-amber-400 shrink-0" />
+            <span>
+              در حال نمایش <strong>داده‌های نمونه</strong> هستید — این ارقام در دیتابیس ذخیره نمی‌شوند.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleDismissDemoData}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-amber-200 border border-amber-500/30 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+            خروج از حالت نمونه
+          </button>
+        </div>
+      )}
+
       {/* MONTH SELECTION RIBBON (SLIM SYNCED BAR WHEN CONTROLLED BY PARENT HEADER, FULL GRID IF STANDALONE) */}
       {propSelectedMonth !== undefined ? (
-        <div className="bg-slate-950/80 border border-slate-850 rounded-2xl p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3" dir="rtl">
+        <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3" dir="rtl">
           <div className="flex items-center gap-3">
-            <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${activeMonth === 'ALL' ? 'bg-amber-400' : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`} />
+            <div className={`w-2 h-2 rounded-full shrink-0 ${activeMonth === 'ALL' ? 'bg-amber-400' : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? 'bg-emerald-400' : 'bg-slate-600'}`} />
             <div className="text-xs font-bold text-slate-200">
               محدوده تحلیلی فعال ({activeMonth === 'ALL' ? 'کل سال' : `ماه ${PERSIAN_MONTHS[activeMonth - 1]}`} {toPersianDigits(activeYear)}):{' '}
               {activeMonth === 'ALL' ? (
-                <span className="text-amber-400 font-black">نمایش تجمیعی کلیه ماه‌های سال ({toPersianDigits(periodTransactions.length)} تراکنش)</span>
+                <span className="text-amber-400 font-bold">نمایش تجمیعی کلیه ماه‌های سال ({toPersianDigits(periodTransactions.length)} تراکنش)</span>
               ) : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? (
-                <span className="text-emerald-400 font-black">
-                  {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش ({toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور) — {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
+                <span className="text-emerald-400 font-bold font-mono tabular-nums">
+                  {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش · {toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور · {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
                 </span>
               ) : (
-                <span className="text-slate-400 font-normal">هیچ تراکنشی برای این ماه ثبت نشده است (هماهنگ با انتخاب ماه سربرگ).</span>
+                <span className="text-slate-400 font-normal">هیچ تراکنشی برای این ماه ثبت نشده است.</span>
               )}
             </div>
           </div>
@@ -2181,7 +2338,7 @@ export default function SalesAnalysisDashboard({
               <button
                 type="button"
                 onClick={() => setViewAllYear(false)}
-                className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-rose-300 border border-rose-500/30 cursor-pointer transition-all"
+                className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-rose-300 border border-rose-500/30 cursor-pointer transition-all whitespace-nowrap shrink-0"
               >
                 بازگشت به ماه {PERSIAN_MONTHS[(Number(propSelectedMonth) || 1) - 1]}
               </button>
@@ -2189,7 +2346,7 @@ export default function SalesAnalysisDashboard({
               <button
                 type="button"
                 onClick={() => handleMonthSelect('ALL')}
-                className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-950 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 cursor-pointer transition-all"
+                className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 cursor-pointer transition-all whitespace-nowrap shrink-0"
               >
                 نمایش تجمیعی کل سال
               </button>
@@ -2197,10 +2354,10 @@ export default function SalesAnalysisDashboard({
           </div>
         </div>
       ) : (
-      <div className="bg-slate-950 border border-slate-850 rounded-3xl p-5 shadow-xl space-y-4" dir="rtl">
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-850/80 pb-4">
+      <div className="bg-slate-950 border border-slate-800 rounded-2xl p-5 space-y-4" dir="rtl">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-2xl shrink-0">
+            <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-xl shrink-0">
               <Calendar className="h-5 w-5" />
             </div>
             <div className="space-y-0.5 text-right">
@@ -2248,7 +2405,7 @@ export default function SalesAnalysisDashboard({
                     ? 'bg-rose-950/50 border-rose-500 shadow-md shadow-rose-950/30 ring-2 ring-rose-500/50'
                     : hasSales
                       ? 'bg-slate-900/80 border-emerald-500/30 hover:border-emerald-500/60 hover:bg-slate-900'
-                      : 'bg-slate-900/40 border-slate-850 hover:border-slate-750 hover:bg-slate-900'
+                      : 'bg-slate-900/40 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
                 }`}
               >
                 <div className="flex items-center justify-between w-full">
@@ -2256,20 +2413,20 @@ export default function SalesAnalysisDashboard({
                     {toPersianDigits(monthNum)}
                   </span>
                   {hasSales ? (
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-xs shadow-emerald-500/50" title="دارای تراکنش"></span>
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" title="دارای تراکنش"></span>
                   ) : (
                     <span className="w-1.5 h-1.5 rounded-full bg-slate-700"></span>
                   )}
                 </div>
 
                 <div className="space-y-0.5">
-                  <div className={`text-xs font-black truncate ${isSelected ? 'text-white' : 'text-slate-200'}`}>
+                  <div className={`text-xs font-bold truncate ${isSelected ? 'text-white' : 'text-slate-200'}`}>
                     {mName}
                   </div>
 
                   {hasSales ? (
                     <div className="text-[9.5px] text-emerald-400 font-bold truncate">
-                      ✓ {toPersianDigits(mStats.count)} تراکنش
+                      {toPersianDigits(mStats.count)} تراکنش
                     </div>
                   ) : (
                     <div className="text-[9.5px] text-slate-500 font-medium">
@@ -2286,7 +2443,7 @@ export default function SalesAnalysisDashboard({
         <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className={`w-3 h-3 rounded-full ${activeMonth === 'ALL' ? 'bg-amber-400' : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}></div>
+              <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${activeMonth === 'ALL' ? 'bg-amber-400' : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? 'bg-emerald-400' : 'bg-slate-600'}`}></div>
               <div className="text-xs font-bold text-slate-200">
                 وضعیت داده‌های تحلیلی {activeMonth === 'ALL' ? 'کل سال' : `ماه ${PERSIAN_MONTHS[activeMonth - 1]}`}: {' '}
                 {activeMonth === 'ALL' ? (
@@ -2346,147 +2503,154 @@ export default function SalesAnalysisDashboard({
         </div>
       )}
 
-      {/* RENDER DYNAMIC NEW EXECUTIVE KPI STRIP (Today, Month, Invoices count, Average, Golden week day) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      {/* Empty State when no real transactions exist in selected period/month */}
+      {livePosFetched && periodTransactions.length === 0 && (
+        <EmptySalesState
+          periodLabel={activeMonth === 'ALL' ? `سال ${toPersianDigits(activeYear)}` : `${PERSIAN_MONTHS[activeMonth - 1]} ${toPersianDigits(activeYear)}`}
+          canSwitchToAllYear={activeMonth !== 'ALL'}
+          hasCatalogProducts={products.length > 0}
+          onSwitchToAllYear={() => handleMonthSelect('ALL')}
+          onLoadDemo={handleLoadDemoData}
+        />
+      )}
+
+      {/* KPI STRIP with MoM %Δ */}
+      {periodTransactions.length > 0 && (
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-4">
         
-        {/* DAILY SALES AVERAGE KEY CARD */}
-        <div className="bg-gradient-to-b from-rose-950/20 to-slate-950/80 border border-rose-500/20 p-4 rounded-2xl flex flex-col justify-between relative overflow-hidden min-h-[110px]">
-          <div className="absolute top-2 left-2 bg-rose-500/10 text-rose-400 p-1 rounded-lg">
-            <Calendar className="h-4 w-4" />
+        {/* DAILY SALES AVERAGE */}
+        <div className="bg-slate-950/50 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-h-[112px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 font-bold">میانگین فروش روز</span>
+            <Calendar className="h-4 w-4 text-rose-400 shrink-0" />
           </div>
-          <div>
-            <span className="text-[10px] text-slate-400 font-extrabold flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 block" />
-              میانگین فروش روز
+          <div className="mt-3 text-right min-w-0">
+            <span className="text-sm font-bold text-rose-400 font-mono tabular-nums block break-words">
+              {formatMax2(stats.avgDailyRevenue)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
-            <span className="text-slate-300 text-[9px] block font-semibold mt-0.5">
-              میانگین فروش ماه به ازاء روز ({toPersianDigits(stats.uniqueDaysCount)} روز معامله)
-            </span>
-          </div>
-          <div className="mt-2 text-right min-w-0">
-            <span className="text-xs sm:text-sm font-black text-rose-400 font-mono tabular-nums tracking-tight block break-words">
-              {formatMax2(stats.avgDailyRevenue)} <span className="text-[9.5px] text-slate-450 font-sans">ریال</span>
-            </span>
-            <p className="text-[9px] text-slate-500 mt-1">میانگین فاکتور فروش در روز: {formatDec2(stats.avgDailyInvoices)} عدد</p>
+            <p className="text-[10px] text-slate-500 mt-1 font-mono tabular-nums">
+              {toPersianDigits(stats.uniqueDaysCount)} روز فعال · {formatDec2(stats.avgDailyInvoices)} فاکتور/روز
+            </p>
           </div>
         </div>
 
-        {/* MONTHLY GROSS CARD (فروش ماه جاری) */}
-        <div className="bg-slate-950/50 border border-slate-800/80 p-4 rounded-2xl flex flex-col justify-between relative overflow-hidden min-h-[110px]">
-          <div className="absolute top-3 left-3 bg-emerald-500/10 text-emerald-450 p-1.5 rounded-lg text-xs">
-            <BarChart3 className="h-4 w-4 text-emerald-400" />
+        {/* MONTHLY GROSS SALES */}
+        <div className="bg-slate-950/50 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-h-[112px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 font-bold">فروش کل بازه</span>
+            <BarChart3 className="h-4 w-4 text-emerald-400 shrink-0" />
           </div>
-          <span className="text-[10.5px] text-slate-400 font-bold flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 block" />
-            فروش کل ماه جاری
-          </span>
-          <div className="mt-4 text-right min-w-0">
-            <span className="text-xs sm:text-sm font-black text-emerald-400 font-mono tabular-nums tracking-tight block break-words">
-              {formatMax2(stats.revenue)} <span className="text-[9.5px] text-slate-450 font-sans">ریال</span>
+          <div className="mt-3 text-right min-w-0">
+            <span className="text-sm font-bold text-emerald-400 font-mono tabular-nums block break-words">
+              {formatMax2(stats.revenue)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
-            <p className="text-[9px] text-slate-500 mt-1">کل حجم فیزیکی: {formatDec2(stats.volume)} عدد</p>
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <span className="text-[10px] text-slate-500 font-mono tabular-nums">
+                حجم: {formatDec2(stats.volume)}
+              </span>
+              {momComparison && <MomDeltaBadge delta={momComparison.revenue} label={`فروش ${momComparison.prevMonthName}`} />}
+            </div>
           </div>
         </div>
 
-        {/* TOTAL INVOICES IN PERIOD (تعداد فاکتور) */}
-        <div className="bg-slate-950/50 border border-slate-800/80 p-4 rounded-2xl flex flex-col justify-between relative overflow-hidden min-h-[110px]">
-          <div className="absolute top-3 left-3 bg-indigo-500/10 text-indigo-400 p-1.5 rounded-lg text-xs">
-            <Layers className="h-4 w-4" />
+        {/* TOTAL INVOICES */}
+        <div className="bg-slate-950/50 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-h-[112px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 font-bold">تعداد کل فاکتورها</span>
+            <Layers className="h-4 w-4 text-indigo-400 shrink-0" />
           </div>
-          <span className="text-[10.5px] text-slate-400 font-bold flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 block" />
-            تعداد کل فاکتورها
-          </span>
-          <div className="mt-4 text-right min-w-0">
-            <span className="text-xs sm:text-sm font-black text-indigo-300 font-mono tabular-nums tracking-tight block">
-              {toPersianDigits(stats.invoiceCount)} <span className="text-[9.5px] text-slate-450 font-sans">عدد فاکتور</span>
+          <div className="mt-3 text-right min-w-0">
+            <span className="text-sm font-bold text-indigo-300 font-mono tabular-nums block">
+              {toPersianDigits(stats.invoiceCount)} <span className="text-[10px] text-slate-400 font-sans">فاکتور</span>
             </span>
-            <p className="text-[9px] text-slate-500 mt-1">بر مبنای ترکیب منحصر بفرد روز × ساعت</p>
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <span className="text-[10px] text-slate-500 font-mono tabular-nums">
+                {toPersianDigits(stats.txCount)} ردیف کالا
+              </span>
+              {momComparison?.invoiceCount && <MomDeltaBadge delta={momComparison.invoiceCount} label={`فاکتور ${momComparison.prevMonthName}`} />}
+            </div>
           </div>
         </div>
 
-        {/* AVERAGE ORDER VALUE (میانگین فاکتور) */}
-        <div className="bg-slate-950/50 border border-slate-800/80 p-4 rounded-2xl flex flex-col justify-between relative overflow-hidden min-h-[110px]">
-          <div className="absolute top-3 left-3 bg-amber-500/10 text-amber-450 p-1.5 rounded-lg text-xs">
-            <TrendingUp className="h-4 w-4 text-amber-500" />
+        {/* AVERAGE ORDER VALUE (AOV) */}
+        <div className="bg-slate-950/50 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-h-[112px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 font-bold">میانگین ارزش فاکتور</span>
+            <TrendingUp className="h-4 w-4 text-amber-400 shrink-0" />
           </div>
-          <span className="text-[10.5px] text-slate-400 font-bold flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 block" />
-            میانگین ارزش فاکتور
-          </span>
-          <div className="mt-4 text-right min-w-0">
-            <span className="text-xs sm:text-sm font-black text-amber-400 font-mono tabular-nums tracking-tight block break-words">
-              {formatMax2(stats.averageInvoiceVal)} <span className="text-[9.5px] text-slate-450 font-sans">ریال</span>
+          <div className="mt-3 text-right min-w-0">
+            <span className="text-sm font-bold text-amber-400 font-mono tabular-nums block break-words">
+              {formatMax2(stats.averageInvoiceVal)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
-            <p className="text-[9px] text-slate-500 mt-1">متوسط سبد خرید نقدی معاملات</p>
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <span className="text-[10px] text-slate-500">متوسط سبد خرید</span>
+              {momComparison?.averageInvoiceVal && <MomDeltaBadge delta={momComparison.averageInvoiceVal} label={`AOV ${momComparison.prevMonthName}`} />}
+            </div>
           </div>
         </div>
 
         {/* PEAK TIME & DAY SUMMARY */}
-        <div className="bg-slate-950/50 border border-slate-800/80 p-4 rounded-2xl flex flex-col justify-between relative overflow-hidden min-h-[110px]">
-          <div className="absolute top-3 left-3 bg-sky-500/10 text-sky-450 p-1.5 rounded-lg text-xs">
-            <Clock className="h-4 w-4 text-sky-400" />
+        <div className="bg-slate-950/50 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-h-[112px] sm:col-span-2 lg:col-span-4 xl:col-span-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 font-bold">ساعت اوج و روز طلایی</span>
+            <Clock className="h-4 w-4 text-sky-400 shrink-0" />
           </div>
-          <span className="text-[10.5px] text-slate-400 font-bold flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 block" />
-            ساعت اوج و روز طلایی هفته
-          </span>
-          <div className="mt-4 text-right">
-            <span className="text-[14px] font-black text-slate-100 block">
-              ساعت {toPersianDigits(stats.peakHour)}:۰۰ <span className="text-[9px] text-slate-500">| {stats.peakDayStr}</span>
+          <div className="mt-3 text-right">
+            <span className="text-sm font-bold text-slate-100 font-mono tabular-nums block">
+              ساعت {toPersianDigits(stats.peakHour)}:۰۰ <span className="text-[10px] text-slate-400 font-sans">· {stats.peakDayStr}</span>
             </span>
-            <p className="text-[9px] text-sky-400 mt-1 font-bold">بیشترین حجم گسیل مراجعات</p>
+            <p className="text-[10px] text-sky-400 mt-1 font-semibold">بیشترین تمرکز فروش</p>
           </div>
         </div>
       </div>
+      )}
 
+      {periodTransactions.length > 0 && (
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
 
         {/* COLUMN 1: CONTROLS, EXCEL LOADER & CATEGORY GROUP SHARES */}
         <div className="space-y-6">
 
-          {/* DYNAMIC PROGRESS BAR - SALES OF EACH PRODUCT GROUP (فروش هر گروه کالا) */}
-          <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg">
-            <h3 className="text-xs font-black text-slate-200 pb-3 border-b border-slate-800/60 flex items-center gap-1.5 mb-4">
-              <PieChart className="h-4.5 w-4.5 text-orange-400" />
+          {/* DYNAMIC PROGRESS BAR - SALES OF EACH PRODUCT GROUP */}
+          <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl">
+            <h3 className="text-xs font-bold text-slate-200 pb-3 border-b border-slate-800 flex items-center gap-1.5 mb-4">
+              <PieChart className="h-4 w-4 text-orange-400" />
               سهم فروش هر دپارتمان تولیدی از کل تقاضا
             </h3>
 
             {categorySummary.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-500">داده‌های دسته‌بندی یافت نشد.</div>
+              <div className="py-12 text-center text-xs text-slate-400">داده‌های دسته‌بندی یافت نشد.</div>
             ) : (
               <div className="space-y-4">
-                
-                {/* Custom modern visual progress bar chart */}
                 <div className="space-y-3.5">
                   {categorySummary.map((cat, idx) => {
                     const colors = [
-                      'bg-rose-500 text-rose-400 dark:bg-rose-600',
-                      'bg-orange-500 text-orange-400 dark:bg-orange-600',
-                      'bg-amber-500 text-amber-400 dark:bg-amber-600',
-                      'bg-emerald-500 text-emerald-400 dark:bg-emerald-600',
-                      'bg-indigo-500 text-indigo-400 dark:bg-indigo-600'
+                      'bg-rose-500',
+                      'bg-orange-500',
+                      'bg-amber-500',
+                      'bg-emerald-500',
+                      'bg-indigo-500'
                     ];
                     const colorClass = colors[idx % colors.length];
 
                     return (
                       <div key={`${cat.id}-${cat.groupKey}`} className="space-y-1 group">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="font-extrabold text-slate-250 flex items-center gap-1.5">
-                            <span className={`w-2 h-2 rounded-full inline-block ${colorClass.split(' ')[0]}`} />
-                            {cat.name}
+                        <div className="flex items-center justify-between text-[11px] gap-2">
+                          <span className="font-bold text-slate-200 flex items-center gap-1.5 truncate">
+                            <span className={`w-2 h-2 rounded-full inline-block shrink-0 ${colorClass}`} />
+                            <span className="truncate">{cat.name}</span>
                           </span>
-                          <span className="font-mono text-slate-400 text-[10px]">
-                            {formatDec2(cat.percentage)}% ({formatDec2(cat.qty)} {cat.unit})
+                          <span className="font-mono tabular-nums text-slate-400 text-[10px] shrink-0">
+                            {formatDec2(cat.percentage)}٪ ({formatDec2(cat.qty)} {cat.unit})
                           </span>
                         </div>
-                        <div className="h-2 w-full bg-slate-900 rounded-lg overflow-hidden border border-slate-800/40">
+                        <div className="h-2 w-full bg-slate-900 rounded-lg overflow-hidden border border-slate-800">
                           <div 
-                            style={{ width: `${cat.percentage}%` }}
-                            className={`h-full rounded-lg transition-all duration-500 ${colorClass.split(' ')[0]}`}
+                            style={{ width: `${Math.min(100, Math.max(0, cat.percentage))}%` }}
+                            className={`h-full rounded-lg transition-all duration-300 ${colorClass}`}
                           />
                         </div>
-                        <div className="text-[10px] text-left font-mono text-slate-500 group-hover:text-slate-350 transition-colors">
+                        <div className="text-[10px] text-left font-mono tabular-nums text-slate-400 group-hover:text-slate-200 transition-colors">
                           {formatMax2(cat.amount)} ریال
                         </div>
                       </div>
@@ -2497,57 +2661,54 @@ export default function SalesAnalysisDashboard({
             )}
           </div>
 
-          {/* DYNAMIC LIST OF BEST & WORST SELLING PRODUCTS */}
-          <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg space-y-5">
-            
-            {/* Best selling */}
+          {/* BEST & WORST SELLING PRODUCTS */}
+          <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl space-y-5">
             <div>
-              <h3 className="text-xs font-black text-emerald-400 pb-2.5 border-b border-slate-800/60 flex items-center gap-1.5 mb-3">
-                <Award className="h-4.5 w-4.5" />
+              <h3 className="text-xs font-bold text-emerald-400 pb-2.5 border-b border-slate-800 flex items-center gap-1.5 mb-3">
+                <Award className="h-4 w-4 shrink-0" />
                 پرفروش‌ترین کالاها (Top 10 ریالی)
               </h3>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {productPerformance.bestSellers.map((p, idx) => (
-                  <div key={p.id} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/50 rounded-xl transition-all border border-transparent hover:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center font-bold font-mono text-[10px]">
+                  <div key={p.id} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/60 rounded-xl transition-colors gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-5 h-5 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center font-bold font-mono text-[10px] shrink-0">
                         {toPersianDigits(idx + 1)}
                       </span>
-                      <div className="text-right">
-                        <span className="font-bold text-slate-205 block max-w-[140px] truncate">{p.name}</span>
-                        <span className="text-[9px] text-slate-500">{p.categoryName}</span>
+                      <div className="text-right min-w-0">
+                        <span className="font-bold text-slate-200 block truncate">{p.name}</span>
+                        <span className="text-[10px] text-slate-500">{p.categoryName} · {p.abcClass}</span>
                       </div>
                     </div>
-                    <div className="text-left font-mono">
+                    <div className="text-left font-mono tabular-nums shrink-0">
                       <span className="text-slate-200 block text-[10px]">{formatMax2(p.amount)} ریال</span>
-                      <span className="text-[9px] text-slate-500">حجم: {formatDec2(p.qty)} {p.unit}</span>
+                      <span className="text-[10px] text-slate-500">{formatDec2(p.qty)} {p.unit}</span>
                     </div>
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* Worst selling */}
             <div>
-              <h3 className="text-xs font-black text-rose-400 pb-2.5 border-b border-slate-800/60 flex items-center gap-1.5 mb-3">
-                <ShieldAlert className="h-4.5 w-4.5" />
+              <h3 className="text-xs font-bold text-rose-400 pb-2.5 border-b border-slate-800 flex items-center gap-1.5 mb-3">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
                 کم‌فروش‌ترین کالاها (Bottom 10 ریالی)
               </h3>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {productPerformance.worstSellers.map((p, idx) => (
-                  <div key={p.id} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/50 rounded-xl transition-all border border-transparent hover:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-lg bg-rose-500/10 text-rose-450 flex items-center justify-center font-bold font-mono text-[10px]">
+                  <div key={p.id} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/60 rounded-xl transition-colors gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-5 h-5 rounded-lg bg-rose-500/10 text-rose-400 flex items-center justify-center font-bold font-mono text-[10px] shrink-0">
                         {toPersianDigits(idx + 1)}
                       </span>
-                      <div className="text-right">
-                        <span className="font-bold text-slate-350 block max-w-[140px] truncate">{p.name}</span>
-                        <span className="text-[9px] text-slate-500">{p.categoryName}</span>
+                      <div className="text-right min-w-0">
+                        <span className="font-bold text-slate-300 block truncate">{p.name}</span>
+                        <span className="text-[10px] text-slate-500">{p.categoryName}</span>
                       </div>
                     </div>
-                    <div className="text-left font-mono">
+                    <div className="text-left font-mono tabular-nums shrink-0">
                       <span className="text-slate-300 block text-[10px]">{formatMax2(p.amount)} ریال</span>
-                      <span className="text-[9px] text-slate-550">حجم: {formatDec2(p.qty)} {p.unit}</span>
+                      <span className="text-[10px] text-slate-500">{formatDec2(p.qty)} {p.unit}</span>
                     </div>
                   </div>
                 ))}
@@ -2555,30 +2716,30 @@ export default function SalesAnalysisDashboard({
             </div>
           </div>
 
-          {/* DYNAMIC LIST OF TOP CUSTOMERS / SUPPLIERS */}
-          <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg space-y-4">
-            <h3 className="text-xs font-black text-slate-205 pb-3 border-b border-slate-800/60 flex items-center gap-1.5">
-              <Users className="h-4.5 w-4.5 text-indigo-400" />
-              مشتریان و خریداران برتر کل ماه
+          {/* TOP CUSTOMERS */}
+          <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl space-y-4">
+            <h3 className="text-xs font-bold text-slate-200 pb-3 border-b border-slate-800 flex items-center gap-1.5">
+              <Users className="h-4 w-4 text-indigo-400 shrink-0" />
+              مشتریان و خریداران برتر بازه
             </h3>
             {customerPerformance.length === 0 ? (
-              <div className="py-8 text-center text-xs text-slate-500">داده‌های مشتریان یافت نشد.</div>
+              <div className="py-8 text-center text-xs text-slate-400">داده‌های مشتریان یافت نشد.</div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {customerPerformance.slice(0, 5).map((cust, idx) => (
-                  <div key={idx} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/50 rounded-xl transition-all border border-transparent hover:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center font-bold font-mono text-[10px]">
+                  <div key={idx} className="flex items-center justify-between text-[11px] p-2 hover:bg-slate-900/60 rounded-xl transition-colors gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-5 h-5 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center font-bold font-mono text-[10px] shrink-0">
                         {toPersianDigits(idx + 1)}
                       </span>
-                      <div className="text-right">
-                        <span className="font-bold text-slate-200 block max-w-[140px] truncate">{cust.name}</span>
-                        <span className="text-[9px] text-slate-500 font-mono">{toPersianDigits(cust.invoicesCount)} فاکتور خرید</span>
+                      <div className="text-right min-w-0">
+                        <span className="font-bold text-slate-200 block truncate">{cust.name}</span>
+                        <span className="text-[10px] text-slate-500 font-mono tabular-nums">{toPersianDigits(cust.invoicesCount)} فاکتور</span>
                       </div>
                     </div>
-                    <div className="text-left font-mono">
-                      <span className="text-emerald-450 block text-[10px] font-black">{formatMax2(cust.amount)} ریال</span>
-                      <span className="text-[9px] text-slate-500">تعداد: {formatDec2(cust.qty)} • سهم: {formatDec2(cust.percentage)}٪</span>
+                    <div className="text-left font-mono tabular-nums shrink-0">
+                      <span className="text-emerald-400 block text-[10px] font-bold">{formatMax2(cust.amount)} ریال</span>
+                      <span className="text-[10px] text-slate-500">{formatDec2(cust.qty)} واحد · {formatDec2(cust.percentage)}٪</span>
                     </div>
                   </div>
                 ))}
@@ -2690,40 +2851,29 @@ export default function SalesAnalysisDashboard({
               </div>
             </div>
 
-            {/* Main view option selector - includes HEATMAP and PEAK HOURS */}
-            <div className="flex flex-wrap bg-slate-900 border border-slate-850 p-0.5 rounded-xl overflow-x-auto w-full">
-              <button
-                onClick={() => setActiveAnalysisTab('overview')}
-                className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer whitespace-nowrap ${
-                  activeAnalysisTab === 'overview' ? 'bg-rose-600/20 text-rose-400' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                نمای کلی و روند
-              </button>
-              <button
-                onClick={() => setActiveAnalysisTab('heatmap')}
-                className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer whitespace-nowrap ${
-                  activeAnalysisTab === 'heatmap' ? 'bg-rose-600/20 text-rose-400' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                هیت‌مپ روز × ساعت
-              </button>
-              <button
-                onClick={() => setActiveAnalysisTab('peakHours')}
-                className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer whitespace-nowrap ${
-                  activeAnalysisTab === 'peakHours' ? 'bg-rose-600/20 text-rose-400' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                ساعات پیک تفکیکی
-              </button>
-              <button
-                onClick={() => setActiveAnalysisTab('daily')}
-                className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer whitespace-nowrap ${
-                  activeAnalysisTab === 'daily' ? 'bg-rose-600/20 text-rose-400' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                ماتریس روزهای هفته
-              </button>
+            {/* All 6 analysis tabs */}
+            <div className="flex flex-wrap gap-1 bg-slate-900 border border-slate-800 p-1 rounded-xl w-full">
+              {([
+                { id: 'overview', label: 'نمای کلی و روند' },
+                { id: 'daily', label: 'تحلیل روزانه' },
+                { id: 'weekly', label: 'ماتریس روزهای هفته' },
+                { id: 'hourly', label: 'تحلیل ساعتی' },
+                { id: 'heatmap', label: 'هیت‌مپ روز × ساعت' },
+                { id: 'peakHours', label: 'ساعات پیک تفکیکی' },
+              ] as const).map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveAnalysisTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeAnalysisTab === tab.id
+                      ? 'bg-rose-600/20 text-rose-300'
+                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/70'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -2743,10 +2893,10 @@ export default function SalesAnalysisDashboard({
                 const hasAnyDailyRevenue = peakDayObj && peakDayObj.amount > 0;
 
                 return (
-                  <div className="bg-slate-950/40 border border-slate-800/85 p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl shadow-lg">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-3 mb-3">
-                      <h3 className="text-xs font-black text-slate-100 flex items-center gap-1.5 leading-relaxed">
-                        <Calendar className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-rose-500 shrink-0" />
+                  <div className="bg-slate-950/50 border border-slate-800 p-3.5 sm:p-5 rounded-2xl">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3 mb-3">
+                      <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5 leading-relaxed">
+                        <Calendar className="h-4 w-4 text-rose-400 shrink-0" />
                         <span>روند توزیع و تغییرات درآمد روزانه در ۳۱ روز ماه جاری</span>
                       </h3>
                       <div className="flex items-center justify-between sm:justify-end gap-2">
@@ -2886,10 +3036,10 @@ export default function SalesAnalysisDashboard({
                 };
 
                 return (
-                  <div className="bg-slate-950/40 border border-slate-800/85 p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl shadow-lg">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-800/60 pb-3 mb-3">
-                      <h3 className="text-xs font-black text-slate-150 flex items-center gap-1.5 leading-relaxed">
-                        <Clock className="h-4 w-4 sm:h-4.5 sm:w-4.5 text-sky-400 shrink-0" />
+                  <div className="bg-slate-950/50 border border-slate-800 p-3.5 sm:p-5 rounded-2xl">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-800 pb-3 mb-3">
+                      <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5 leading-relaxed">
+                        <Clock className="h-4 w-4 text-sky-400 shrink-0" />
                         <span>نمودار توزیع زمانی فروش بر حسب ساعت تراکنش (ساعات ۰ الی ۲۳)</span>
                       </h3>
                       <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
@@ -3058,74 +3208,278 @@ export default function SalesAnalysisDashboard({
                 );
               })()}
 
+              {/* Phase 2 Read-Only Analytical Reports inside Overview */}
+              <ChannelBreakdownCard data={channelBreakdown} />
+              <AbcAndSlowMovingPanel abc={productPerformance} />
+              <MarketBasketCard data={marketBasketData} />
+
             </div>
           )}
 
-          {/* TAB 2: HEATMAP (روز هفته × ساعت) - Heatmap روز × ساعت */}
+          {/* TAB: DAILY (31-day breakdown bar chart + table) */}
+          {activeAnalysisTab === 'daily' && (
+            <div className="bg-slate-950/50 border border-slate-800 p-4 sm:p-5 rounded-2xl space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                    <Calendar className="h-4 w-4 text-rose-400 shrink-0" />
+                    گزارش تفکیکی روزانه (روز ۱ تا ۳۱ ماه)
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    مقایسه درآمد، تعداد فاکتور و حجم فروش به تفکیک هر روز ماه
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                  {toPersianDigits(dailyChartData.filter(d => d.amount > 0).length)} روز دارای فروش
+                </span>
+              </div>
+
+              <div className="overflow-x-auto pb-2">
+                <div className="min-w-[640px] md:min-w-0 flex items-end gap-1 h-40 pt-2 border-b border-slate-800">
+                  {dailyChartData.map((d) => {
+                    const hasVal = d.amount > 0;
+                    const pct = hasVal ? Math.max(5, (d.amount / maxDailyAmount) * 100) : 0;
+                    const isPeak = hasVal && d.amount === maxDailyAmount;
+                    return (
+                      <div key={d.day} className="flex-1 flex flex-col items-center justify-end h-full group" title={`روز ${toPersianDigits(d.day)}: ${formatMax2(d.amount)} ریال`}>
+                        <div className="w-full flex items-end justify-center h-[120px] px-[1px]">
+                          <div
+                            style={{ height: hasVal ? `${pct}%` : '3px' }}
+                            className={`w-full rounded-t-md transition-colors ${isPeak ? 'bg-rose-500' : hasVal ? 'bg-emerald-500/70 group-hover:bg-emerald-400' : 'bg-slate-800'}`}
+                          />
+                        </div>
+                        <span className={`text-[10px] font-mono mt-1 ${isPeak ? 'text-rose-400 font-bold' : 'text-slate-500'}`}>
+                          {toPersianDigits(d.day)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-[11px] border-collapse min-w-[480px]">
+                  <thead>
+                    <tr className="text-slate-400 border-b border-slate-800">
+                      <th className="py-2 px-3 font-semibold">روز ماه</th>
+                      <th className="py-2 px-3 text-center font-semibold">تعداد فاکتور</th>
+                      <th className="py-2 px-3 text-center font-semibold">حجم فروش</th>
+                      <th className="py-2 px-3 text-center font-semibold">مبلغ فروش (ریال)</th>
+                      <th className="py-2 px-3 text-center font-semibold">سهم از حداکثر روز</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {dailyChartData.filter(d => d.amount !== 0 || d.invoiceCount > 0).length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-slate-400">
+                          فروشی در روزهای این بازه ثبت نشده است.
+                        </td>
+                      </tr>
+                    ) : (
+                      dailyChartData
+                        .filter(d => d.amount !== 0 || d.invoiceCount > 0)
+                        .map(d => {
+                          const shareOfPeak = maxDailyAmount > 0 ? roundMax2((Math.max(0, d.amount) / maxDailyAmount) * 100) : 0;
+                          const isPeak = d.amount > 0 && d.amount === maxDailyAmount;
+                          return (
+                            <tr key={d.day} className="hover:bg-slate-900/50 transition-colors">
+                              <td className={`py-2 px-3 font-bold ${isPeak ? 'text-rose-400' : 'text-slate-200'}`}>
+                                روز {toPersianDigits(d.day)}{isPeak ? ' (اوج)' : ''}
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-300">
+                                {toPersianDigits(d.invoiceCount)}
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-300">
+                                {formatDec2(d.qty)}
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono tabular-nums font-bold text-emerald-400">
+                                {formatMax2(d.amount)}
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-400">
+                                {formatDec2(shareOfPeak)}٪
+                              </td>
+                            </tr>
+                          );
+                        })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: HOURLY (interactive 0-23 chart + breakdown table) */}
+          {activeAnalysisTab === 'hourly' && (() => {
+            const getMetricVal = (ho: { qty: number; invoiceCount: number; amount: number }) =>
+              hourlyChartMetric === 'invoiceCount'
+                ? ho.invoiceCount
+                : hourlyChartMetric === 'amount'
+                ? ho.amount
+                : ho.qty;
+            const maxHVal = Math.max(...hourlyChartData.map(getMetricVal)) || 1;
+            const peakH = hourlyChartData.reduce(
+              (best, cur) => (getMetricVal(cur) > getMetricVal(best) ? cur : best),
+              hourlyChartData[0] || { hour: 0, qty: 0, invoiceCount: 0, amount: 0, txCount: 0 }
+            );
+            return (
+              <div className="bg-slate-950/50 border border-slate-800 p-4 sm:p-5 rounded-2xl space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                      <Clock className="h-4 w-4 text-sky-400 shrink-0" />
+                      تحلیل فروش بر حسب ساعات شبانه‌روز (۰ تا ۲۳)
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
+                      ساعت اوج فعلی: {toPersianDigits(peakH.hour)}:۰۰ · {formatDec2(peakH.invoiceCount)} فاکتور · {formatMax2(peakH.amount)} ریال
+                    </p>
+                  </div>
+                  <div className="inline-flex bg-slate-900 border border-slate-800 p-0.5 rounded-xl">
+                    {([
+                      { id: 'qty', label: 'تعداد کالا', activeCls: 'bg-sky-500/20 text-sky-300' },
+                      { id: 'invoiceCount', label: 'تعداد فاکتور', activeCls: 'bg-indigo-500/20 text-indigo-300' },
+                      { id: 'amount', label: 'مبلغ فروش', activeCls: 'bg-emerald-500/20 text-emerald-300' },
+                    ] as const).map(m => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setHourlyChartMetric(m.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          hourlyChartMetric === m.id ? m.activeCls : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto pb-2">
+                  <div className="min-w-[560px] md:min-w-0 flex items-end gap-1 h-44 pt-2 border-b border-slate-800">
+                    {hourlyChartData.map((h) => {
+                      const val = getMetricVal(h);
+                      const hasVal = val > 0;
+                      const pct = hasVal ? Math.max(5, (val / maxHVal) * 100) : 0;
+                      const isPeak = hasVal && h.hour === peakH.hour;
+                      return (
+                        <button
+                          key={h.hour}
+                          type="button"
+                          onClick={() => setSelectedHourlyHour(prev => (prev === h.hour ? null : h.hour))}
+                          className="flex-1 flex flex-col items-center justify-end h-full bg-transparent border-0 p-0 cursor-pointer group"
+                          title={`ساعت ${toPersianDigits(h.hour)}:۰۰ — ${formatMax2(h.amount)} ریال`}
+                        >
+                          <div className="w-full flex items-end justify-center h-[135px] px-[1px]">
+                            <div
+                              style={{ height: hasVal ? `${pct}%` : '3px' }}
+                              className={`w-full rounded-t-md transition-colors ${
+                                selectedHourlyHour === h.hour
+                                  ? 'bg-emerald-400'
+                                  : isPeak
+                                  ? 'bg-sky-400'
+                                  : hasVal
+                                  ? 'bg-slate-600 group-hover:bg-sky-500'
+                                  : 'bg-slate-800'
+                              }`}
+                            />
+                          </div>
+                          <span className={`text-[10px] font-mono mt-1 ${isPeak ? 'text-sky-400 font-bold' : 'text-slate-500'}`}>
+                            {toPersianDigits(h.hour)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-right text-[11px] border-collapse min-w-[460px]">
+                    <thead>
+                      <tr className="text-slate-400 border-b border-slate-800">
+                        <th className="py-2 px-3 font-semibold">بازه ساعتی</th>
+                        <th className="py-2 px-3 text-center font-semibold">فاکتور</th>
+                        <th className="py-2 px-3 text-center font-semibold">تعداد کالا</th>
+                        <th className="py-2 px-3 text-center font-semibold">مبلغ فروش (ریال)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {hourlyChartData.filter(h => h.txCount > 0).map(h => (
+                        <tr
+                          key={h.hour}
+                          className={`transition-colors ${h.hour === peakH.hour ? 'bg-sky-500/10' : 'hover:bg-slate-900/50'}`}
+                        >
+                          <td className="py-2 px-3 font-bold font-mono text-slate-200">
+                            {toPersianDigits(h.hour)}:۰۰ تا {toPersianDigits((h.hour + 1) % 24)}:۰۰
+                            {h.hour === peakH.hour && <span className="text-sky-400 font-sans mr-2 text-[10px]">(اوج)</span>}
+                          </td>
+                          <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-300">{toPersianDigits(h.invoiceCount)}</td>
+                          <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-300">{formatDec2(h.qty)}</td>
+                          <td className="py-2 px-3 text-center font-mono tabular-nums font-bold text-emerald-400">{formatMax2(h.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* TAB 2: HEATMAP (روز هفته × ساعت) */}
           {activeAnalysisTab === 'heatmap' && (
-            <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg">
-              <div className="border-b border-slate-800/60 pb-3 mb-4">
-                <h3 className="text-xs font-black text-slate-100 flex items-center gap-1.5">
-                  <Flame className="h-4.5 w-4.5 text-rose-500" />
-                  نقشه فراوانی تقاضا (Heatmap) تراکم درآمدی روز هفته × ساعت فروش
+            <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl">
+              <div className="border-b border-slate-800 pb-3 mb-4">
+                <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                  <Flame className="h-4 w-4 text-rose-400 shrink-0" />
+                  نقشه فراوانی تقاضا (Heatmap) روز هفته × ساعت فروش
                 </h3>
-                <p className="text-[10px] text-slate-450 mt-0.5">
-                  شدت رنگ مربع‌ها متناسب با سهم درآمد هر سلول از کل ساعات ماه در حال نوسان است. (سبز پررنگ یعنی بالاترین چگالی تقاضا)
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  شدت رنگ هر خانه متناسب با سهم درآمد آن ساعت از حداکثر تراکم فروش دوره است.
                 </p>
               </div>
 
               <div className="overflow-x-auto">
-                <div className="min-w-[760px] pb-1" dir="rtl">
-                  
-                  {/* Heatmap Grid Header (Hours 0 to 23) */}
-                  <div className="grid grid-cols-25 gap-1 text-center font-mono text-[9px] text-slate-450 mb-2 border-b border-slate-900 pb-1.5">
-                    <div className="text-right font-sans font-extrabold">روز هفته</div>
+                <div className="min-w-[820px] pb-1" dir="rtl">
+                  <div className="grid grid-cols-[80px_repeat(24,minmax(0,1fr))] gap-1 text-center font-mono text-[9px] text-slate-400 mb-2 border-b border-slate-800 pb-1.5">
+                    <div className="text-right font-sans font-bold">روز هفته</div>
                     {Array.from({ length: 24 }).map((_, h) => (
-                      <div key={h} className="font-extrabold">{toPersianDigits(h)}</div>
+                      <div key={h} className="font-bold">{toPersianDigits(h)}</div>
                     ))}
                   </div>
 
-                  {/* Heatmap Grid Rows */}
                   <div className="space-y-1.5">
                     {FA_WEEKDAYS_ORDERED.map((wd) => (
-                      <div key={wd} className="grid grid-cols-25 gap-1 items-center">
-                        {/* Day indicator */}
-                        <div className="text-right text-[10.5px] font-bold text-slate-300 pr-1 truncate">
+                      <div key={wd} className="grid grid-cols-[80px_repeat(24,minmax(0,1fr))] gap-1 items-center">
+                        <div className="text-right text-[11px] font-bold text-slate-300 pr-1 truncate">
                           {wd}
                         </div>
 
-                        {/* Cell indicators */}
                         {Array.from({ length: 24 }).map((_, h) => {
                           const cell = weekdayHourHeatmap[wd]?.[h] || { amount: 0, qty: 0 };
                           const ratio = cell.amount > 0 ? (cell.amount / maxHeatmapCellAmount) : 0;
-                          
-                          // Elegant green-emerald tone gradient color scaling
                           const bgStyle = cell.amount > 0 
-                            ? `rgba(16, 185, 129, ${0.08 + ratio * 0.92})` 
-                            : 'rgba(30, 41, 59, 0.2)';
+                            ? `rgba(16, 185, 129, ${0.12 + ratio * 0.85})` 
+                            : 'rgba(30, 41, 59, 0.25)';
                           const borderStyle = cell.amount > 0
-                            ? `rgba(16, 185, 129, ${0.2 + ratio * 0.6})`
-                            : 'rgba(148, 163, 184, 0.05)';
+                            ? `rgba(16, 185, 129, ${0.25 + ratio * 0.55})`
+                            : 'rgba(148, 163, 184, 0.08)';
 
                           return (
                             <div 
                               key={h}
                               style={{ backgroundColor: bgStyle, borderColor: borderStyle }}
-                              className="h-7.5 rounded-lg border flex items-center justify-center relative group transition-all duration-200 cursor-help"
+                              className="h-8 rounded-lg border flex items-center justify-center relative group transition-colors cursor-help"
                             >
                               {cell.amount > 0 ? (
-                                <span className="text-[8.5px] font-mono font-bold text-emerald-250">
+                                <span className={`text-[8.5px] font-mono font-bold ${ratio > 0.55 ? 'text-slate-950' : 'text-emerald-200'}`}>
                                   {formatDec2(cell.qty)}
                                 </span>
                               ) : (
-                                <span className="text-[8px] text-slate-800">-</span>
+                                <span className="text-[8px] text-slate-700">-</span>
                               )}
 
-                              {/* Tooltip on cellular hover */}
-                              <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 opacity-0 group-hover:opacity-100 bg-slate-950 text-[9px] px-2.5 py-1.5 border border-slate-800 rounded-lg transition-opacity pointer-events-none z-15 text-center w-36 shadow-xl leading-relaxed">
-                                <span className="font-sans block border-b border-slate-800 pb-1 mb-1 font-extrabold text-slate-200">{wd} - ساعت {toPersianDigits(h)}:۰۰</span>
-                                <span className="block text-emerald-450 font-bold">مجموع: {formatMax2(cell.amount)} ریال</span>
-                                <span className="block text-slate-400 font-mono">تعداد: {formatDec2(cell.qty)} واحد</span>
+                              <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 opacity-0 group-hover:opacity-100 bg-slate-950 text-[10px] px-2.5 py-1.5 border border-slate-700 rounded-lg transition-opacity pointer-events-none z-20 text-center w-40 shadow-xl leading-relaxed">
+                                <span className="font-sans block border-b border-slate-800 pb-1 mb-1 font-bold text-slate-100">{wd} · ساعت {toPersianDigits(h)}:۰۰</span>
+                                <span className="block text-emerald-400 font-bold font-mono tabular-nums">{formatMax2(cell.amount)} ریال</span>
+                                <span className="block text-slate-300 font-mono tabular-nums">تعداد: {formatDec2(cell.qty)}</span>
                               </div>
                             </div>
                           );
@@ -3134,46 +3488,41 @@ export default function SalesAnalysisDashboard({
                     ))}
                   </div>
 
-                  {/* Heatmap Legend */}
-                  <div className="mt-5 flex items-center justify-end gap-2.5 text-[9px] text-slate-500 px-1 border-t border-slate-900 pt-3">
-                    <span>بدون فروش / حداقل فروش</span>
-                    <span className="w-3.5 h-3.5 rounded bg-slate-800/50 border border-slate-800" />
-                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/20 border border-emerald-500/10" />
-                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/50 border border-emerald-500/20" />
-                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/90 border border-emerald-500/50" />
-                    <span>تراکم بالا (بیشترین چگالی فروش)</span>
+                  <div className="mt-5 flex items-center justify-end gap-2.5 text-[10px] text-slate-400 px-1 border-t border-slate-800 pt-3">
+                    <span>کمترین</span>
+                    <span className="w-3.5 h-3.5 rounded bg-slate-800/60 border border-slate-700" />
+                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/20 border border-emerald-500/20" />
+                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/50 border border-emerald-500/30" />
+                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/90 border border-emerald-400/60" />
+                    <span>بیشترین تراکم فروش</span>
                   </div>
-
                 </div>
               </div>
             </div>
           )}
 
-          {/* TAB 3: DYNAMIC PEAK SELLING HOURS DETAILED LIST FOR THE SELECTED PRODUCT OR CATEGORY */}
+          {/* TAB 3: PEAK SELLING HOURS PER CATEGORY OR PRODUCT */}
           {activeAnalysisTab === 'peakHours' && (
-            <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg space-y-6">
-              
-              <div className="border-b border-slate-800/60 pb-3">
-                <h3 className="text-xs font-black text-slate-100 flex items-center gap-1.5">
-                  <Grid className="h-4.5 w-4.5 text-rose-500" />
-                  ساعات پیک فروش به تفکیک روزهای هفته برای هر گروه کالا و محصول
+            <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl space-y-5">
+              <div className="border-b border-slate-800 pb-3">
+                <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                  <Grid className="h-4 w-4 text-rose-400 shrink-0" />
+                  ساعات پیک فروش به تفکیک روزهای هفته
                 </h3>
-                <p className="text-[10px] text-slate-450 mt-0.5">
-                  روزهای هفته را با ساعات تمرکز فروش برای گروه کالایی منتخب و محصول دلخواه خود به صورت زنده استخراج و مقایسه کنید.
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  ساعت تمرکز فروش هر دپارتمان تولیدی یا محصول مشخص در طول هفته.
                 </p>
               </div>
 
-              {/* Selection segment */}
-              <div className="p-4 bg-slate-950/60 border border-slate-850 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-                
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-black text-slate-350">تحلیل بر اساس:</span>
-                  <div className="inline-flex bg-slate-900 rounded-lg p-0.5 border border-slate-800">
+              <div className="p-4 bg-slate-900/60 border border-slate-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-300">تحلیل بر اساس:</span>
+                  <div className="inline-flex bg-slate-950 rounded-lg p-0.5 border border-slate-800">
                     <button
                       type="button"
                       onClick={() => setPeakHoursViewType('category')}
-                      className={`px-3 py-1 text-[10px] font-bold rounded-md cursor-pointer transition-colors ${
-                        peakHoursViewType === 'category' ? 'bg-rose-600/20 text-rose-450 font-black' : 'text-slate-400'
+                      className={`px-3 py-1 text-[10px] font-bold rounded-md cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                        peakHoursViewType === 'category' ? 'bg-rose-600/20 text-rose-300' : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       دپارتمان تولیدی
@@ -3181,11 +3530,11 @@ export default function SalesAnalysisDashboard({
                     <button
                       type="button"
                       onClick={() => setPeakHoursViewType('product')}
-                      className={`px-3 py-1 text-[10px] font-bold rounded-md cursor-pointer transition-colors ${
-                        peakHoursViewType === 'product' ? 'bg-rose-600/20 text-rose-450 font-black' : 'text-slate-400'
+                      className={`px-3 py-1 text-[10px] font-bold rounded-md cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                        peakHoursViewType === 'product' ? 'bg-rose-600/20 text-rose-300' : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      یک نام محصول مشخص
+                      یک محصول مشخص
                     </button>
                   </div>
                 </div>
@@ -3195,7 +3544,7 @@ export default function SalesAnalysisDashboard({
                     <select
                       value={selectedPeakCategoryId}
                       onChange={(e) => setSelectedPeakCategoryId(e.target.value)}
-                      className="bg-slate-900 border border-slate-800 text-slate-100 text-[11px] font-black px-3 py-1.5 rounded-xl w-full cursor-pointer"
+                      className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] font-bold px-3 py-2 rounded-xl w-full cursor-pointer"
                     >
                       {filterDepartments.map(d => (
                         <option key={d.id} value={d.id}>{d.name}</option>
@@ -3205,7 +3554,7 @@ export default function SalesAnalysisDashboard({
                     <select
                       value={selectedPeakProductId}
                       onChange={(e) => setSelectedPeakProductId(e.target.value)}
-                      className="bg-slate-900 border border-slate-800 text-slate-100 text-[11px] font-black px-3 py-1.5 rounded-xl w-full cursor-pointer"
+                      className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] font-bold px-3 py-2 rounded-xl w-full cursor-pointer"
                     >
                       {products.map(p => (
                         <option key={p.id} value={p.id}>{p.name}</option>
@@ -3215,8 +3564,7 @@ export default function SalesAnalysisDashboard({
                 </div>
               </div>
 
-              {/* Weekday cards display */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                 {FA_WEEKDAYS_ORDERED.map((wd) => {
                   let peakData = null;
                   let selectedName = '';
@@ -3226,7 +3574,7 @@ export default function SalesAnalysisDashboard({
                     selectedName = filterDepartments.find(d => d.id === selectedPeakCategoryId)?.name || 'ـ';
                   } else {
                     peakData = weekdayPeakAnalysis.products[wd]?.[selectedPeakProductId];
-                    selectedName = products.find(p => p.id === selectedPeakProductId)?.name || 'ـ';
+                    selectedName = prodByIdMap[selectedPeakProductId]?.name || 'ـ';
                   }
 
                   const hasSales = peakData && peakData.hour > -1;
@@ -3234,116 +3582,115 @@ export default function SalesAnalysisDashboard({
                   return (
                     <div 
                       key={wd}
-                      className={`border p-4 rounded-2xl relative overflow-hidden transition-all ${
+                      className={`border p-4 rounded-xl transition-colors ${
                         hasSales 
-                          ? 'bg-slate-900/60 border-rose-500/20 hover:border-rose-500/40 hover:-translate-y-0.5' 
-                          : 'bg-slate-950/30 border-slate-900 opacity-60'
+                          ? 'bg-slate-900/60 border-rose-500/25 hover:border-rose-500/45' 
+                          : 'bg-slate-950/30 border-slate-800/70 opacity-65'
                       }`}
                     >
-                      {hasSales && (
-                        <div className="absolute top-0 right-0 left-0 h-[2px] bg-rose-500/40" />
-                      )}
-                      
                       <div className="flex items-center justify-between mb-2">
-                        <span className="text-[11px] font-black text-rose-400 font-sans">{wd}</span>
-                        <span className="text-[8.5px] font-mono text-slate-500 font-bold uppercase tracking-wider">PEAK REVENUE</span>
+                        <span className="text-xs font-bold text-rose-400">{wd}</span>
+                        {hasSales && (
+                          <span className="text-[10px] font-mono text-slate-400">ساعت اوج</span>
+                        )}
                       </div>
 
                       {hasSales ? (
                         <div className="space-y-2">
-                          <div className="flex items-center gap-1.5 text-slate-205 mt-2">
-                            <Clock className="h-4 w-4 text-sky-400 shrink-0" />
-                            <span className="text-xs font-black">
-                              ساعت {toPersianDigits(peakData.hour)}:۰۰ الی {toPersianDigits(peakData.hour + 1)}:۰۰
+                          <div className="flex items-center gap-1.5 text-slate-100">
+                            <Clock className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                            <span className="text-xs font-bold font-mono tabular-nums">
+                              {toPersianDigits(peakData.hour)}:۰۰ تا {toPersianDigits((peakData.hour + 1) % 24)}:۰۰
                             </span>
                           </div>
                           
-                          <div className="pt-2 border-t border-slate-800/50 flex items-center justify-between text-[11.5px]">
-                            <span className="text-slate-400">حجم فیزیکی:</span>
-                            <span className="font-bold text-slate-200 font-mono">{formatDec2(peakData.qty)} عدد</span>
+                          <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400">حجم:</span>
+                            <span className="font-bold text-slate-200 font-mono tabular-nums">{formatDec2(peakData.qty)} عدد</span>
                           </div>
 
-                          <div className="flex items-center justify-between text-[11.5px]">
-                            <span className="text-slate-400">فروش ناخالص:</span>
-                            <span className="text-amber-400 font-black font-mono">{formatMax2(peakData.amount)} ریال</span>
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400">فروش:</span>
+                            <span className="text-amber-400 font-bold font-mono tabular-nums">{formatMax2(peakData.amount)} ریال</span>
                           </div>
                         </div>
                       ) : (
-                        <div className="py-6 text-center">
-                          <span className="text-[10px] text-slate-550 block">فاقد تراکنش ثبت شده</span>
-                          <span className="text-[8px] text-slate-600 block mt-1">{selectedName}</span>
+                        <div className="py-5 text-center">
+                          <span className="text-[11px] text-slate-400 block">فاقد تراکنش ثبت‌شده</span>
+                          <span className="text-[10px] text-slate-500 block mt-1 truncate">{selectedName}</span>
                         </div>
                       )}
                     </div>
                   );
                 })}
               </div>
-
             </div>
           )}
 
-          {/* TAB 4: WESTERN TABLE MATRIX FOR PRODUCT WEEKDAY PERFORMANCE */}
-          {activeAnalysisTab === 'daily' && (
-            <div className="bg-slate-950/40 border border-slate-800/85 p-5 rounded-3xl shadow-lg">
-              <div className="flex flex-wrap items-center justify-between border-b border-slate-800/60 pb-3 mb-4 gap-2">
+          {/* TAB: WEEKLY (Product x Weekday Matrix) */}
+          {activeAnalysisTab === 'weekly' && (
+            <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl">
+              <div className="flex flex-wrap items-center justify-between border-b border-slate-800 pb-3 mb-4 gap-2">
                 <div>
-                  <h3 className="text-xs font-black text-slate-100 flex items-center gap-1.5">
-                    <Layers className="h-4.5 w-4.5 text-amber-500" />
-                    ماتریس فروش روزهای هفته به تفکیک جداگانه محصولات
+                  <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                    <Layers className="h-4 w-4 text-amber-400 shrink-0" />
+                    ماتریس فروش روزهای هفته به تفکیک محصولات
                   </h3>
-                  <p className="text-[9.5px] text-slate-450 mt-0.5">آمار جامع درآمد ناخالص ریالی ریخته شده در روزهای کاری هفته کالاها</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    توزیع درآمد و تعداد فروش هر کالا در روزهای هفته
+                  </p>
                 </div>
               </div>
 
               {productWeeklyMatrix.length === 0 ? (
-                <div className="py-12 text-center text-xs text-slate-500">تراکنشی مطابق فیلتراسیون‌های فوق یافت نگردید.</div>
+                <div className="py-12 text-center text-xs text-slate-400">تراکنشی مطابق فیلترهای انتخابی یافت نشد.</div>
               ) : (
                 <div className="overflow-x-auto max-w-full">
-                  <table className="w-full text-right text-[11px] border-collapse min-w-[700px] divide-y divide-slate-800">
+                  <table className="w-full text-right text-[11px] border-collapse min-w-[740px]">
                     <thead>
-                      <tr className="bg-slate-950/80 text-slate-400">
-                        <th className="p-3 text-right">محصول</th>
-                        <th className="p-3 text-center">دسته‌بندی</th>
+                      <tr className="bg-slate-900/80 text-slate-300 border-b border-slate-800">
+                        <th className="p-3 text-right font-semibold">محصول</th>
+                        <th className="p-3 text-center font-semibold">دسته‌بندی</th>
                         {FA_WEEKDAYS_ORDERED.map(w => (
-                          <th key={w} className="p-3 text-center">{w}</th>
+                          <th key={w} className="p-3 text-center font-semibold">{w}</th>
                         ))}
-                        <th className="p-3 text-center bg-slate-900 text-slate-200">مجموع فروش</th>
+                        <th className="p-3 text-center bg-slate-900 text-slate-100 font-semibold">مجموع فروش</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-850">
+                    <tbody className="divide-y divide-slate-800">
                       {productWeeklyMatrix.map((row) => (
                         <tr key={row.productId} className="hover:bg-slate-900/40 transition-colors">
-                          <td className="p-3 font-extrabold text-slate-200">{row.productName}</td>
-                          <td className="p-3 text-center text-slate-450">{row.categoryName}</td>
-                           {FA_WEEKDAYS_ORDERED.map(w => {
-                             const amt = row.weekdayAmounts[w] || 0;
-                             const qty = row.weekdayQtys[w] || 0;
-                             const roundedQty = roundMax2(qty);
-                             return (
-                               <td 
-                                 key={w} 
-                                 title={`${toPersianDigits(roundedQty)} عدد فروخته شده`}
-                                 className={`p-3 text-center font-mono text-[10.5px] ${
-                                   amt > 0 ? 'text-emerald-400 font-bold' : 'text-slate-700'
-                                 }`}
-                               >
-                                 {amt > 0 ? (
-                                   <div>
-                                     <div>{formatMax2(amt)}</div>
-                                     <span className="text-[8px] text-slate-500">({toPersianDigits(roundedQty)} عدد)</span>
-                                   </div>
-                                 ) : '۰'}
-                               </td>
-                             );
-                           })}
-                          <td className="p-3 text-center font-bold font-mono text-amber-405 bg-amber-500/5">
+                          <td className="p-3 font-bold text-slate-200">{row.productName}</td>
+                          <td className="p-3 text-center text-slate-400">{row.categoryName}</td>
+                          {FA_WEEKDAYS_ORDERED.map(w => {
+                            const amt = row.weekdayAmounts[w] || 0;
+                            const qty = row.weekdayQtys[w] || 0;
+                            const roundedQty = roundMax2(qty);
+                            return (
+                              <td 
+                                key={w} 
+                                title={`${toPersianDigits(roundedQty)} عدد فروخته شده`}
+                                className={`p-3 text-center font-mono tabular-nums text-[10.5px] ${
+                                  amt > 0 ? 'text-emerald-400 font-bold' : 'text-slate-600'
+                                }`}
+                              >
+                                {amt > 0 ? (
+                                  <div>
+                                    <div>{formatMax2(amt)}</div>
+                                    <span className="text-[9px] text-slate-400">({toPersianDigits(roundedQty)})</span>
+                                  </div>
+                                ) : '۰'}
+                              </td>
+                            );
+                          })}
+                          <td className="p-3 text-center font-bold font-mono tabular-nums text-amber-400 bg-amber-500/5">
                             {formatMax2(row.totalAmount)}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                     <tfoot>
-                      <tr className="bg-slate-900/90 font-black text-rose-300 border-t border-slate-705">
+                      <tr className="bg-slate-900/90 font-bold text-rose-300 border-t border-slate-700">
                         <td className="p-3 text-right">جمع کل ستون‌ها</td>
                         <td className="p-3 text-center text-slate-400">-</td>
                         {FA_WEEKDAYS_ORDERED.map(w => {
@@ -3354,18 +3701,18 @@ export default function SalesAnalysisDashboard({
                             <td 
                               key={w} 
                               title={`${toPersianDigits(roundedQty)} عدد مجموع کل`}
-                              className="p-3 text-center font-mono text-[10.5px] text-emerald-400 font-black"
+                              className="p-3 text-center font-mono tabular-nums text-[10.5px] text-emerald-400 font-bold"
                             >
                               {amt > 0 ? (
                                 <div>
                                   <div>{formatMax2(amt)}</div>
-                                  <span className="text-[8.5px] text-slate-400">({toPersianDigits(roundedQty)} عدد)</span>
+                                  <span className="text-[9px] text-slate-400">({toPersianDigits(roundedQty)})</span>
                                 </div>
                               ) : '۰'}
                             </td>
                           );
                         })}
-                        <td className="p-3 text-center font-black font-mono text-amber-400 bg-amber-500/10">
+                        <td className="p-3 text-center font-bold font-mono tabular-nums text-amber-400 bg-amber-500/10">
                           {formatMax2(productWeeklyMatrixTotals.grandTotalAmount)}
                         </td>
                       </tr>
@@ -3376,37 +3723,31 @@ export default function SalesAnalysisDashboard({
             </div>
           )}
 
-          {/* Legacy دفتر ثبت فاکتورهای فروش removed — all invoices now live in unified فاکتورها، مرجوعی و ابطال */}
-
-          {/* AI INTERACTIVE INSIGHTS SUBSECTION (PRE-CONFIGURED FOR REALISTIC ADVICES) */}
-          <div className="bg-gradient-to-br from-indigo-950/20 via-slate-900 to-amber-950/10 border border-indigo-500/15 p-5 rounded-3xl shadow-lg relative">
-            <div className="absolute left-6 top-6 text-indigo-500/10">
-              <Sparkles className="h-24 w-24" />
-            </div>
-
-            <h3 className="text-xs font-black text-indigo-350 pb-3 border-b border-indigo-850 flex items-center gap-1.5 mb-4">
-              <Sparkles className="h-4 w-4 text-amber-450" />
-              توصیه‌های هوشمند مدیران و راهبردهای کلان کارگاه تولید گاتان
+          {/* Data-driven Operational Notes */}
+          <div className="bg-slate-950/50 border border-slate-800 p-5 rounded-2xl">
+            <h3 className="text-xs font-bold text-indigo-300 pb-3 border-b border-slate-800 flex items-center gap-1.5 mb-4">
+              <Sparkles className="h-4 w-4 text-amber-400 shrink-0" />
+              خلاصه تحلیلی عملیاتی بر مبنای داده‌های همین بازه
             </h3>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1 bg-slate-950/40 border border-slate-850 p-3.5 rounded-xl">
-                <span className="text-[10.5px] font-black text-emerald-400 flex items-center gap-1.5 mb-2">
-                  <Check className="h-4 w-4" />
-                  برنامه‌ریزی شیفت عصرگاهی کارگاه بر مبنای پیک زمان فروش
+              <div className="space-y-1.5 bg-slate-900/50 border border-slate-800 p-3.5 rounded-xl">
+                <span className="text-[11px] font-bold text-emerald-400 flex items-center gap-1.5">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  هماهنگی شیفت با ساعت اوج فروش
                 </span>
-                <p className="text-[9.5px] text-slate-350 leading-relaxed">
-                  بررسی‌ها در سیستم پایش نشان می‌دهد دوره ساعت اوج تراکنش فروش کارگاه ساعت <strong className="text-rose-450 font-black">{toPersianDigits(stats.peakHour)}:۰۰</strong> است. تأمین و توزیع متناسب خمیرگیرها و پرسنل فر کارگاه در محدوده ۱ ساعت پیش و پس از این بازه، راندمان تحویل کالا را تا حدود <strong className="text-emerald-450">۴۰٪</strong> افزایش خواهد داد.
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  بیشترین تمرکز فروش در ساعت <strong className="text-rose-400 font-mono">{toPersianDigits(stats.peakHour)}:۰۰</strong> و روز <strong className="text-slate-100">{stats.peakDayStr}</strong> ثبت شده است. برنامه‌ریزی موجودی و نیروی کار پیش از این بازه می‌تواند زمان پاسخ‌گویی به مشتریان را بهبود دهد.
                 </p>
               </div>
 
-              <div className="space-y-1 bg-slate-950/40 border border-slate-850 p-3.5 rounded-xl">
-                <span className="text-[10.5px] font-black text-indigo-400 flex items-center gap-1.5 mb-2">
-                  <Check className="h-4 w-4" />
-                  مدیریت زنجیره تأمین گروه‌های کالایی استراتژیک
+              <div className="space-y-1.5 bg-slate-900/50 border border-slate-800 p-3.5 rounded-xl">
+                <span className="text-[11px] font-bold text-indigo-300 flex items-center gap-1.5">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  تمرکز بر دپارتمان پیشرو
                 </span>
-                <p className="text-[9.5px] text-slate-350 leading-relaxed">
-                  دسته کالایی <strong className="text-indigo-400">{categorySummary[0]?.name || 'اولیه'}</strong> با دارا بودن سهم بازاری معادل <strong className="text-rose-450 font-black">{formatDec2(categorySummary[0]?.percentage || 0)}٪</strong>، هسته نقدینگی ماه جاری را پشتیبانی می‌کند. نظارت بر زنجیره مواد اولیه آن در انبار اولویت بالایی دارد.
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  دپارتمان <strong className="text-indigo-300">{categorySummary[0]?.name || '—'}</strong> با سهم <strong className="text-rose-400 font-mono">{formatDec2(categorySummary[0]?.percentage || 0)}٪</strong> بالاترین سهم فروش این بازه را دارد. پایش مستمر موجودی کالاهای کلاس A (تعداد: <strong className="text-emerald-400 font-mono">{toPersianDigits(productPerformance.counts.A)}</strong> قلم) اولویت اصلی است.
                 </p>
               </div>
             </div>
@@ -3415,6 +3756,7 @@ export default function SalesAnalysisDashboard({
         </div>
 
       </div>
+      )}
 
     </div>
   );

@@ -71,6 +71,7 @@ import {
   closePosShiftApi,
   fetchInventoryBalances,
   fetchInventorySettings,
+  fetchPosInvoiceById,
   fetchPosInvoices,
   fetchPosQuickItems,
   fetchPosReports,
@@ -180,7 +181,9 @@ export default function PosManagement({
   const [invoices, setInvoices] = useState<PosInvoiceRecord[]>([]);
   const [invoiceTotalCount, setInvoiceTotalCount] = useState<number>(0);
   const [invoicePage, setInvoicePage] = useState<number>(1);
-  const INVOICE_PAGE_SIZE = 50;
+  const INVOICE_PAGE_SIZE = 25;
+  const [invoicesLoading, setInvoicesLoading] = useState(false);
+  const invoiceListAbortRef = useRef<AbortController | null>(null);
   const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | 'erp' | PosInvoiceSourceSystem>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [invoiceDateFilterMode, setInvoiceDateFilterMode] = useState<InvoiceDateFilterMode>('today');
@@ -189,6 +192,7 @@ export default function PosManagement({
   const [invoiceRangeTo, setInvoiceRangeTo] = useState<string>('');
   const [rebuildingProjections, setRebuildingProjections] = useState(false);
   const [detailInvoice, setDetailInvoice] = useState<PosInvoiceRecord | null>(null);
+  const [detailLoadingLines, setDetailLoadingLines] = useState<boolean>(false);
   const [detailWarehouseId, setDetailWarehouseId] = useState<string>('');
   const [detailAllowNegative, setDetailAllowNegative] = useState<boolean>(false);
   const [detailPostCogsGl, setDetailPostCogsGl] = useState<boolean>(true);
@@ -230,6 +234,14 @@ export default function PosManagement({
   const [invoiceDiscount, setInvoiceDiscount] = useState(0);
   const [invoiceNotes, setInvoiceNotes] = useState('');
   const [invoiceSearchQuery, setInvoiceSearchQuery] = useState('');
+  const [debouncedInvoiceSearchQuery, setDebouncedInvoiceSearchQuery] = useState('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedInvoiceSearchQuery(invoiceSearchQuery);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [invoiceSearchQuery]);
 
   // User-configurable product grid dimensions (persisted in localStorage) + Best-Seller Layout Modal state
   const [gridCols, setGridCols] = useState<number>(() => {
@@ -418,22 +430,33 @@ export default function PosManagement({
 
   const loadAll = useCallback(async () => {
     if (!activePeriodId || activePeriodId === 'p-default') return;
+    invoiceListAbortRef.current?.abort();
+    const controller = new AbortController();
+    invoiceListAbortRef.current = controller;
+
     setLoading(true);
+    setInvoicesLoading(true);
     try {
       const applyInvoiceDateFilters = tab === 'invoices';
       const [shRes, invRes, qiRes, vrRes, setRes, repRes] = await Promise.all([
         fetchPosShifts(activePeriodId, activeBranchId),
-        fetchPosInvoices(activePeriodId, activeBranchId, {
-          sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
-          status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
-          saleDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.saleDate : undefined,
-          fromDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.fromDate : undefined,
-          toDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.toDate : undefined,
-          month: applyInvoiceDateFilters ? activeInvoiceDateFilter.month : undefined,
-          search: invoiceSearchQuery.trim() || undefined,
-          page: invoicePage,
-          pageSize: INVOICE_PAGE_SIZE,
-        }),
+        fetchPosInvoices(
+          activePeriodId,
+          activeBranchId,
+          {
+            sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
+            status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
+            saleDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.saleDate : undefined,
+            fromDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.fromDate : undefined,
+            toDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.toDate : undefined,
+            month: applyInvoiceDateFilters ? activeInvoiceDateFilter.month : undefined,
+            search: debouncedInvoiceSearchQuery.trim() || undefined,
+            page: invoicePage,
+            pageSize: INVOICE_PAGE_SIZE,
+            summaryOnly: tab === 'invoices',
+          },
+          { signal: controller.signal }
+        ),
         fetchPosQuickItems(activeBranchId),
         fetchVatItemRules(activePeriodId, activeBranchId),
         fetchInventorySettings(activePeriodId, activeBranchId),
@@ -443,6 +466,7 @@ export default function PosManagement({
           month: reportMonth > 0 ? String(reportMonth).padStart(2, '0') : undefined,
         }),
       ]);
+      if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
       setShifts(shRes.shifts);
       setInvoices(invRes.invoices);
       setInvoiceTotalCount(invRes.totalCount ?? invRes.invoices.length);
@@ -458,6 +482,7 @@ export default function PosManagement({
           warehouseId: whId,
           itemKind: 'product',
         });
+        if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
         const sm = new Map<string, number>();
         const cm = new Map<string, number>();
         for (const r of balRes.rows) {
@@ -475,6 +500,7 @@ export default function PosManagement({
 
       try {
         const txRes = await fetchTaxSummary(activePeriodId, activeBranchId);
+        if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
         setTaxSettings({
           isApproved: Boolean(txRes.settings?.isApproved),
           vatRatePercent: txRes.settings?.vatRatePercent ?? null,
@@ -484,9 +510,13 @@ export default function PosManagement({
         // Cashier role may not have accounting_core read access; server enforces tax settings strictly
       }
     } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError') return;
       feedback.error(err?.message || 'خطا در بارگذاری اطلاعات صندوق فروش');
     } finally {
-      setLoading(false);
+      if (invoiceListAbortRef.current === controller) {
+        setLoading(false);
+        setInvoicesLoading(false);
+      }
     }
   }, [
     activeBranchId,
@@ -495,9 +525,9 @@ export default function PosManagement({
     activeInvoiceDateFilter.saleDate,
     activeInvoiceDateFilter.toDate,
     activePeriodId,
+    debouncedInvoiceSearchQuery,
     feedback,
     invoicePage,
-    invoiceSearchQuery,
     invoiceSourceFilter,
     invoiceStatusFilter,
     reportFromDate,
@@ -508,6 +538,9 @@ export default function PosManagement({
 
   useEffect(() => {
     void loadAll();
+    return () => {
+      invoiceListAbortRef.current?.abort();
+    };
   }, [loadAll]);
 
   // Suggest carry-forward opening cash from last closed shift on selected drawer
@@ -690,6 +723,18 @@ export default function PosManagement({
       .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
   }, [db.treasuryReceipts, activePeriodId]);
 
+  const ensureFullInvoice = useCallback(
+    async (inv: PosInvoiceRecord): Promise<PosInvoiceRecord> => {
+      const missingLines = Boolean(inv.isSummary) || ((inv.lineCount ?? 0) > 0 && inv.lines.length === 0);
+      if (!missingLines) return inv;
+      const res = await fetchPosInvoiceById(activePeriodId, inv.id, activeBranchId);
+      const full = res.invoice;
+      setInvoices((prev) => prev.map((row) => (row.id === full.id ? full : row)));
+      return full;
+    },
+    [activeBranchId, activePeriodId]
+  );
+
   const openInvoiceDetailModal = useCallback(
     (inv: PosInvoiceRecord) => {
       setDetailInvoice(inv);
@@ -698,8 +743,25 @@ export default function PosManagement({
       setDetailPostCogsGl(true);
       setDetailReceiptSearch('');
       setSelectedLinkReceiptId(inv.linkedTreasuryReceiptId || '');
+      if (inv.isSummary || ((inv.lineCount ?? 0) > 0 && inv.lines.length === 0)) {
+        setDetailLoadingLines(true);
+        void ensureFullInvoice(inv)
+          .then((full) => {
+            setDetailInvoice((prev) => (prev?.id === full.id ? full : prev));
+            setDetailWarehouseId((prev) => full.warehouseId || prev);
+            setSelectedLinkReceiptId((prev) => full.linkedTreasuryReceiptId || prev);
+          })
+          .catch((err: any) => {
+            feedback.error(err?.message || 'خطا در دریافت اقلام کامل فاکتور');
+          })
+          .finally(() => {
+            setDetailLoadingLines(false);
+          });
+      } else {
+        setDetailLoadingLines(false);
+      }
     },
-    [db.warehouses, invSettings?.posWarehouseId]
+    [db.warehouses, ensureFullInvoice, feedback, invSettings?.posWarehouseId]
   );
 
   const handleRebuildUnifiedProjections = async () => {
@@ -1095,8 +1157,17 @@ export default function PosManagement({
     }
   };
 
-  const handleResumeSuspended = (inv: PosInvoiceRecord) => {
-    const restored: CartLineDraft[] = inv.lines.map((ln) => {
+  const handleResumeSuspended = async (inv: PosInvoiceRecord): Promise<boolean> => {
+    let target = inv;
+    if (inv.isSummary || ((inv.lineCount ?? 0) > 0 && inv.lines.length === 0)) {
+      try {
+        target = await ensureFullInvoice(inv);
+      } catch (err: any) {
+        feedback.error(err?.message || 'خطا در دریافت اقلام فاکتور معلق');
+        return false;
+      }
+    }
+    const restored: CartLineDraft[] = target.lines.map((ln) => {
       const prod =
         (db.products || []).find((p) => p.id === ln.productId) ||
         ({
@@ -1118,15 +1189,16 @@ export default function PosManagement({
       };
     });
     setCart(restored);
-    setSuspendedInvoiceId(inv.id);
-    setSaleDate(inv.saleDate || getTodayJalali());
-    setIsWalkIn(inv.isWalkIn);
-    setCustomerId(inv.customerId || '');
-    setGuestPhone(inv.customerPhone || '');
-    setInvoiceDiscount(inv.invoiceDiscountRial || 0);
-    setInvoiceNotes(inv.notes || '');
-    setCheckoutKey(`pos-resume-${inv.id}-${Date.now()}`);
-    feedback.success(`فاکتور معلق ${inv.invoiceNo} (تاریخ ${toPersianDigits(inv.saleDate)}) بازیابی شد.`);
+    setSuspendedInvoiceId(target.id);
+    setSaleDate(target.saleDate || getTodayJalali());
+    setIsWalkIn(target.isWalkIn);
+    setCustomerId(target.customerId || '');
+    setGuestPhone(target.customerPhone || '');
+    setInvoiceDiscount(target.invoiceDiscountRial || 0);
+    setInvoiceNotes(target.notes || '');
+    setCheckoutKey(`pos-resume-${target.id}-${Date.now()}`);
+    feedback.success(`فاکتور معلق ${target.invoiceNo} (تاریخ ${toPersianDigits(target.saleDate)}) بازیابی شد.`);
+    return true;
   };
 
   const openPaymentModal = () => {
@@ -1312,17 +1384,28 @@ export default function PosManagement({
   };
 
   const openReverseModalFor = (inv: PosInvoiceRecord) => {
-    setReverseTarget(inv);
-    setReverseAction(inv.status === 'partially_returned' ? 'partial_return' : 'return');
-    setReverseDate(getTodayJalali());
-    setReverseReason('');
-    setReverseDamaged(false);
-    setReverseRefundMethod('auto');
-    const initMap: Record<string, number> = {};
-    for (const ln of inv.lines) {
-      initMap[ln.lineId] = 0;
+    const apply = (target: PosInvoiceRecord) => {
+      setReverseTarget(target);
+      setReverseAction(target.status === 'partially_returned' ? 'partial_return' : 'return');
+      setReverseDate(getTodayJalali());
+      setReverseReason('');
+      setReverseDamaged(false);
+      setReverseRefundMethod('auto');
+      const initMap: Record<string, number> = {};
+      for (const ln of target.lines) {
+        initMap[ln.lineId] = 0;
+      }
+      setPartialQtyMap(initMap);
+    };
+    if (inv.isSummary || ((inv.lineCount ?? 0) > 0 && inv.lines.length === 0)) {
+      void ensureFullInvoice(inv)
+        .then(apply)
+        .catch((err: any) => {
+          feedback.error(err?.message || 'خطا در دریافت اقلام فاکتور برای مرجوعی/ابطال');
+        });
+      return;
     }
-    setPartialQtyMap(initMap);
+    apply(inv);
   };
 
   const handleReverseInvoice = async () => {
@@ -1787,15 +1870,16 @@ export default function PosManagement({
                           ) : null}
                         </div>
                         <div className="text-[11px] text-slate-400 tabular-nums">
-                          {toPersianDigits(inv.lines.length)} قلم · جمع خالص:{' '}
+                          {toPersianDigits(inv.lineCount ?? inv.lines.length)} قلم · جمع خالص:{' '}
                           <strong className="font-mono text-emerald-300">{formatWithCommas(inv.netTotal)} ریال</strong>
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => {
-                          handleResumeSuspended(inv);
-                          setRightPanelTab('bestsellers');
+                          void handleResumeSuspended(inv).then((ok) => {
+                            if (ok) setRightPanelTab('bestsellers');
+                          });
                         }}
                         className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer transition-colors"
                       >
@@ -2454,8 +2538,13 @@ export default function PosManagement({
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl pr-8 pl-3 py-1.5 text-xs text-white outline-none focus:border-sky-500"
                 />
               </div>
-              <span className="text-[11px] text-slate-400">
-                نمایش {toPersianDigits(filteredInvoicesList.length)} از {toPersianDigits(invoiceTotalCount || filteredInvoicesList.length)} فاکتور (صفحه {toPersianDigits(invoicePage)})
+              <span className="text-[11px] text-slate-400 inline-flex items-center gap-2">
+                {invoicesLoading && (
+                  <RefreshCw className="w-3.5 h-3.5 text-sky-400 animate-spin" />
+                )}
+                <span>
+                  نمایش {toPersianDigits(filteredInvoicesList.length)} از {toPersianDigits(invoiceTotalCount || filteredInvoicesList.length)} فاکتور (صفحه {toPersianDigits(invoicePage)})
+                </span>
               </span>
             </div>
           </div>
@@ -2484,7 +2573,7 @@ export default function PosManagement({
                   <th className="p-3">عملیات</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className={`divide-y divide-slate-800/70 transition-opacity ${invoicesLoading ? 'opacity-60' : 'opacity-100'}`}>
                 {filteredInvoicesList.length === 0 ? (
                   <tr>
                     <td colSpan={10} className="p-8 text-center text-slate-500">
@@ -2624,8 +2713,9 @@ export default function PosManagement({
                               variant="secondary"
                               size="sm"
                               onClick={() => {
-                                handleResumeSuspended(inv);
-                                setTab('checkout');
+                                void handleResumeSuspended(inv).then((ok) => {
+                                  if (ok) setTab('checkout');
+                                });
                               }}
                             >
                               ادامه
@@ -2637,7 +2727,13 @@ export default function PosManagement({
                                 variant="secondary"
                                 size="sm"
                                 icon={<Printer className="w-3.5 h-3.5" />}
-                                onClick={() => setReceiptInvoice(inv)}
+                                onClick={() => {
+                                  void ensureFullInvoice(inv)
+                                    .then((full) => setReceiptInvoice(full))
+                                    .catch((err: any) =>
+                                      feedback.error(err?.message || 'خطا در دریافت جزئیات فاکتور برای چاپ رسید')
+                                    );
+                                }}
                               >
                                 رسید
                               </ErpButton>
@@ -3851,8 +3947,14 @@ export default function PosManagement({
 
             {/* Line Items Table */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-              <div className="px-3 py-2 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-bold text-slate-800 dark:text-slate-200">
-                اقلام فاکتور ({toPersianDigits(detailInvoice.lines.length)} ردیف)
+              <div className="px-3 py-2 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-bold text-slate-800 dark:text-slate-200 flex items-center justify-between">
+                <span>اقلام فاکتور ({toPersianDigits(detailInvoice.lineCount ?? detailInvoice.lines.length)} ردیف)</span>
+                {detailLoadingLines && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-normal text-sky-600 dark:text-sky-400">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    در حال بارگذاری اقلام...
+                  </span>
+                )}
               </div>
               <div className="overflow-x-auto max-h-60">
                 <table className="w-full text-xs text-right border-collapse tabular-nums">
@@ -3868,22 +3970,33 @@ export default function PosManagement({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                    {detailInvoice.lines.map((ln) => {
-                      const resolved = resolveDetailLineProduct(ln);
-                      return (
-                        <tr key={ln.lineId}>
-                          <td className="p-2 font-mono text-slate-500 dark:text-slate-400">{toPersianDigits(resolved.code)}</td>
-                          <td className="p-2 font-bold text-slate-900 dark:text-slate-100">{resolved.name}</td>
-                          <td className="p-2 text-center font-mono">
-                            {toPersianDigits(ln.qty)} {ln.unit}
-                          </td>
-                          <td className="p-2 text-left font-mono">{formatWithCommas(ln.unitPrice)}</td>
-                          <td className="p-2 text-left font-mono text-rose-500 dark:text-rose-400">{formatWithCommas(ln.totalLineDiscount ?? ln.lineDiscount)}</td>
-                          <td className="p-2 text-left font-mono text-amber-600 dark:text-amber-300">{formatWithCommas(ln.vatAmount)}</td>
-                          <td className="p-2 text-left font-mono font-bold text-emerald-600 dark:text-emerald-300">{formatWithCommas(ln.lineNet)}</td>
-                        </tr>
-                      );
-                    })}
+                    {detailLoadingLines && detailInvoice.lines.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-400">
+                          <span className="inline-flex items-center gap-2">
+                            <RefreshCw className="w-4 h-4 animate-spin text-sky-500" />
+                            در حال دریافت ردیف‌های فاکتور از سرور...
+                          </span>
+                        </td>
+                      </tr>
+                    ) : (
+                      detailInvoice.lines.map((ln) => {
+                        const resolved = resolveDetailLineProduct(ln);
+                        return (
+                          <tr key={ln.lineId}>
+                            <td className="p-2 font-mono text-slate-500 dark:text-slate-400">{toPersianDigits(resolved.code)}</td>
+                            <td className="p-2 font-bold text-slate-900 dark:text-slate-100">{resolved.name}</td>
+                            <td className="p-2 text-center font-mono">
+                              {toPersianDigits(ln.qty)} {ln.unit}
+                            </td>
+                            <td className="p-2 text-left font-mono">{formatWithCommas(ln.unitPrice)}</td>
+                            <td className="p-2 text-left font-mono text-rose-500 dark:text-rose-400">{formatWithCommas(ln.totalLineDiscount ?? ln.lineDiscount)}</td>
+                            <td className="p-2 text-left font-mono text-amber-600 dark:text-amber-300">{formatWithCommas(ln.vatAmount)}</td>
+                            <td className="p-2 text-left font-mono font-bold text-emerald-600 dark:text-emerald-300">{formatWithCommas(ln.lineNet)}</td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>

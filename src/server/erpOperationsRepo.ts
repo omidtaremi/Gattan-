@@ -5136,9 +5136,88 @@ export async function savePosQuickItems(
   return listPosQuickItems(branchId);
 }
 
-function mapPosInvoiceRow(r: any): PosInvoiceRecord {
+const POS_INVOICE_SUMMARY_COLUMNS = `
+  id, invoice_no, branch_id, period_id, shift_id, status,
+  source_system, source_label, external_source_id, external_source_code,
+  linked_treasury_receipt_id, linked_treasury_receipt_no,
+  warehouse_exit_posted, is_return_doc,
+  sale_date, sale_time, is_walk_in,
+  customer_id, customer_code, customer_name, customer_phone,
+  cashier_id, cashier_name, warehouse_id,
+  jsonb_array_length(COALESCE(lines_json, '[]'::jsonb))::int AS line_count,
+  gross_total, discount_total, invoice_discount_rial,
+  taxable_total, exempt_total, vat_total, net_total,
+  paid_total, cash_received_rial, change_due_rial, credit_balance_rial,
+  total_cogs_rial, vat_rate_snapshot,
+  original_invoice_id, return_type, reason, notes,
+  sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
+  receipt_voucher_id, receipt_voucher_no,
+  source_key, idempotency_key,
+  created_by, updated_by, created_at, updated_at
+`;
+
+function isJalaliLeapYearSimple(jy: number): boolean {
+  // Accurate 33-year Iranian cycle for years 1343..1472
+  const rem = ((jy % 33) + 33) % 33;
+  return rem === 1 || rem === 5 || rem === 9 || rem === 13 || rem === 17 || rem === 22 || rem === 26 || rem === 30;
+}
+
+function getJalaliMonthDays(jy: number, jm: number): number {
+  if (jm >= 1 && jm <= 6) return 31;
+  if (jm >= 7 && jm <= 11) return 30;
+  return isJalaliLeapYearSimple(jy) ? 30 : 29;
+}
+
+function resolveFiscalYearFromPeriodId(periodId?: string): number | null {
+  const m = String(periodId || '').match(/\b(1[34]\d{2})\b/) || String(periodId || '').match(/^(1[34]\d{2})/);
+  if (!m?.[1]) return null;
+  const y = Number(m[1]);
+  return Number.isFinite(y) && y >= 1300 && y <= 1500 ? y : null;
+}
+
+function getJalaliMonthRange(
+  periodId: string,
+  monthInput: string | number,
+  explicitYear?: number | string
+): { start: string; end: string } | null {
+  const raw = String(monthInput || '').trim();
+  if (!raw) return null;
+
+  let year: number | null = null;
+  let month: number | null = null;
+
+  if (raw.includes('/')) {
+    const parts = raw.split('/');
+    const y = Number(parts[0]);
+    const m = Number(parts[1]);
+    if (Number.isFinite(y) && y >= 1300 && y <= 1500 && Number.isFinite(m) && m >= 1 && m <= 12) {
+      year = Math.floor(y);
+      month = Math.floor(m);
+    }
+  } else {
+    const m = Number(raw);
+    if (Number.isFinite(m) && m >= 1 && m <= 12) {
+      month = Math.floor(m);
+      const ey = explicitYear !== undefined && explicitYear !== '' ? Number(explicitYear) : NaN;
+      year = Number.isFinite(ey) && ey >= 1300 && ey <= 1500 ? Math.floor(ey) : resolveFiscalYearFromPeriodId(periodId);
+    }
+  }
+
+  if (!year || !month) return null;
+  const mm = String(month).padStart(2, '0');
+  const maxDay = String(getJalaliMonthDays(year, month)).padStart(2, '0');
+  return {
+    start: `${year}/${mm}/01`,
+    end: `${year}/${mm}/${maxDay}`,
+  };
+}
+
+function mapPosInvoiceRow(r: any, isSummary = false): PosInvoiceRecord {
   const sourceSystem: PosInvoiceSourceSystem =
     r.source_system === 'sepidar' || r.source_system === 'online_store' ? r.source_system : 'erp_pos';
+  const linesArr = !isSummary && Array.isArray(r.lines_json) ? r.lines_json : [];
+  const lineCount =
+    r.line_count !== undefined && r.line_count !== null ? Number(r.line_count) : linesArr.length;
   return {
     id: r.id,
     invoiceNo: r.invoice_no,
@@ -5157,7 +5236,7 @@ function mapPosInvoiceRow(r: any): PosInvoiceRecord {
         ? r.warehouse_exit_posted
         : sourceSystem === 'erp_pos' && (r.status === 'finalized' || r.status === 'partially_returned')
     ),
-    warehouseExitMovementIds: Array.isArray(r.warehouse_exit_movement_ids) ? r.warehouse_exit_movement_ids : [],
+    warehouseExitMovementIds: !isSummary && Array.isArray(r.warehouse_exit_movement_ids) ? r.warehouse_exit_movement_ids : [],
     isReturnDoc: Boolean(r.is_return_doc),
     saleDate: r.sale_date,
     saleTime: r.sale_time || '',
@@ -5169,8 +5248,10 @@ function mapPosInvoiceRow(r: any): PosInvoiceRecord {
     cashierId: r.cashier_id || null,
     cashierName: r.cashier_name || '',
     warehouseId: r.warehouse_id || '',
-    lines: Array.isArray(r.lines_json) ? r.lines_json : [],
-    payments: Array.isArray(r.payments_json) ? r.payments_json : [],
+    lines: linesArr,
+    lineCount,
+    isSummary: isSummary || undefined,
+    payments: !isSummary && Array.isArray(r.payments_json) ? r.payments_json : [],
     grossTotal: roundRial(r.gross_total),
     discountTotal: roundRial(r.discount_total),
     invoiceDiscountRial: roundRial(r.invoice_discount_rial || 0),
@@ -5187,8 +5268,8 @@ function mapPosInvoiceRow(r: any): PosInvoiceRecord {
     originalInvoiceId: r.original_invoice_id || null,
     parentInvoiceId: r.original_invoice_id || null,
     returnType: r.return_type || null,
-    returnedQtyMap: r.returned_qty_map && typeof r.returned_qty_map === 'object' ? r.returned_qty_map : {},
-    childReturnIds: Array.isArray(r.child_return_ids) ? r.child_return_ids : [],
+    returnedQtyMap: !isSummary && r.returned_qty_map && typeof r.returned_qty_map === 'object' ? r.returned_qty_map : {},
+    childReturnIds: !isSummary && Array.isArray(r.child_return_ids) ? r.child_return_ids : [],
     reason: r.reason || null,
     notes: r.notes || null,
     saleVoucherId: r.sale_voucher_id || null,
@@ -5199,7 +5280,7 @@ function mapPosInvoiceRow(r: any): PosInvoiceRecord {
     receiptVoucherNo: r.receipt_voucher_no || null,
     sourceKey: r.source_key,
     idempotencyKey: r.idempotency_key || r.source_key || null,
-    history: Array.isArray(r.history_json) ? r.history_json : [],
+    history: !isSummary && Array.isArray(r.history_json) ? r.history_json : [],
     createdBy: r.created_by,
     updatedBy: r.updated_by,
     createdAt: new Date(r.created_at).toISOString(),
@@ -5215,10 +5296,13 @@ export interface ListPosInvoicesFilters {
   fromDate?: string;
   toDate?: string;
   month?: string;
+  year?: number | string;
   search?: string;
   page?: number;
   pageSize?: number;
   unlimited?: boolean;
+  summaryOnly?: boolean;
+  skipCount?: boolean;
 }
 
 export async function listPosInvoicesPaged(
@@ -5279,7 +5363,19 @@ export async function listPosInvoicesPaged(
     }
     rows.sort((a, b) => (b.saleDate + ' ' + b.saleTime).localeCompare(a.saleDate + ' ' + a.saleTime));
     const totalCount = rows.length;
-    const sliced = filters?.unlimited ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
+    const slicedRaw = filters?.unlimited ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
+    const sliced = filters?.summaryOnly
+      ? slicedRaw.map((inv) => ({
+          ...inv,
+          lineCount: Array.isArray(inv.lines) ? inv.lines.length : 0,
+          isSummary: true,
+          lines: [],
+          payments: [],
+          returnedQtyMap: {},
+          childReturnIds: [],
+          history: [],
+        }))
+      : slicedRaw;
     return { invoices: sliced, totalCount, page, pageSize };
   }
 
@@ -5328,7 +5424,14 @@ export async function listPosInvoicesPaged(
   }
   if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
     const mStr = String(filters.month).trim();
-    if (mStr.includes('/')) {
+    const range = getJalaliMonthRange(periodId, mStr, filters.year);
+    if (range) {
+      params.push(range.start);
+      const startIdx = params.length;
+      params.push(range.end);
+      const endIdx = params.length;
+      where.push(`sale_date >= $${startIdx} AND sale_date <= $${endIdx}`);
+    } else if (mStr.includes('/')) {
       params.push(`${mStr}%`);
       where.push(`sale_date LIKE $${params.length}`);
     } else {
@@ -5347,11 +5450,12 @@ export async function listPosInvoicesPaged(
     );
   }
 
+  const isSummary = Boolean(filters?.summaryOnly);
+  const skipCount = Boolean(filters?.skipCount);
   const whereClause = where.join(' AND ');
-  const countRes = await runner.query(`SELECT COUNT(*)::int AS cnt FROM pos_invoices WHERE ${whereClause}`, params);
-  const totalCount = Number(countRes.rows[0]?.cnt || 0);
+  const selectCols = isSummary ? POS_INVOICE_SUMMARY_COLUMNS : '*';
 
-  let sql = `SELECT * FROM pos_invoices WHERE ${whereClause} ORDER BY sale_date DESC, sale_time DESC, created_at DESC`;
+  let sql = `SELECT ${selectCols} FROM pos_invoices WHERE ${whereClause} ORDER BY sale_date DESC, sale_time DESC, created_at DESC`;
   const dataParams = [...params];
   if (!filters?.unlimited) {
     dataParams.push(pageSize);
@@ -5361,15 +5465,69 @@ export async function listPosInvoicesPaged(
     sql += ` LIMIT $${limIdx} OFFSET $${offIdx}`;
   }
 
-  const res = await runner.query(sql, dataParams);
-  const mappedInvoices = res.rows.map(mapPosInvoiceRow);
-  const invoices = await enrichSepidarInvoiceLineNames(runner, branchId, mappedInvoices);
+  let totalCount = 0;
+  let res;
+  if (skipCount) {
+    res = await runner.query(sql, dataParams);
+    totalCount = res.rows.length;
+  } else if (options?.txClient) {
+    // A single PostgreSQL PoolClient can execute only one query at a time
+    const countRes = await runner.query(`SELECT COUNT(*)::int AS cnt FROM pos_invoices WHERE ${whereClause}`, params);
+    totalCount = Number(countRes.rows[0]?.cnt || 0);
+    res = await runner.query(sql, dataParams);
+  } else {
+    const [countRes, dataRes] = await Promise.all([
+      runner.query(`SELECT COUNT(*)::int AS cnt FROM pos_invoices WHERE ${whereClause}`, params),
+      runner.query(sql, dataParams),
+    ]);
+    totalCount = Number(countRes.rows[0]?.cnt || 0);
+    res = dataRes;
+  }
+
+  const mappedInvoices = res.rows.map((row) => mapPosInvoiceRow(row, isSummary));
+  const invoices = isSummary
+    ? mappedInvoices
+    : await enrichSepidarInvoiceLineNames(runner, branchId, mappedInvoices);
   return {
     invoices,
     totalCount,
     page,
     pageSize,
   };
+}
+
+export async function getPosInvoiceById(
+  branchId: string,
+  periodId: string,
+  invoiceId: string,
+  options?: { txClient?: PoolClient }
+): Promise<PosInvoiceRecord | null> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const found = localOps.posInvoices.find(
+      (i) => i.id === invoiceId && i.branchId === branchId && i.periodId === periodId
+    );
+    if (!found) return null;
+    return {
+      ...found,
+      sourceSystem: found.sourceSystem || 'erp_pos',
+      sourceLabel: found.sourceLabel || getSourceLabelForSystem(found.sourceSystem),
+      warehouseExitPosted:
+        found.warehouseExitPosted !== undefined
+          ? found.warehouseExitPosted
+          : (found.sourceSystem || 'erp_pos') === 'erp_pos' &&
+            (found.status === 'finalized' || found.status === 'partially_returned'),
+    };
+  }
+  const runner = options?.txClient || pool;
+  const res = await runner.query(
+    `SELECT * FROM pos_invoices WHERE id = $1 AND branch_id = $2 AND period_id = $3 LIMIT 1`,
+    [invoiceId, branchId, periodId]
+  );
+  if (res.rows.length === 0) return null;
+  const mapped = mapPosInvoiceRow(res.rows[0], false);
+  const enriched = await enrichSepidarInvoiceLineNames(runner, branchId, [mapped]);
+  return enriched[0] || mapped;
 }
 
 function isPlaceholderSepidarProductName(name: unknown): boolean {
@@ -8719,7 +8877,7 @@ export async function computeMonthlyProductSalesFromPosInvoices(
     if (invRes.rows.length === 0) break;
     lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
     invoiceCount += invRes.rows.length;
-    const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+    const mappedInvoices = invRes.rows.map((r) => mapPosInvoiceRow(r));
     projectPosInvoicesBatch(mappedInvoices, projCtx);
     if (invRes.rows.length < INV_BATCH) break;
     await new Promise((resolve) => setImmediate(resolve));
@@ -8897,7 +9055,7 @@ export async function getProjectedSalesTransactionsFromPosInvoices(
     lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
     invoiceCount += invRes.rows.length;
 
-    const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+    const mappedInvoices = invRes.rows.map((r) => mapPosInvoiceRow(r));
     const batchTxs = projectPosInvoicesBatch(mappedInvoices, projCtx);
     for (const tx of batchTxs) {
       if (yearNum && tx.year !== yearNum) continue;
@@ -9074,7 +9232,7 @@ export async function rebuildSalesProjectionsFromPosInvoices(
       lastInvId = String(invRes.rows[invRes.rows.length - 1].id);
       totalInvoices += invRes.rows.length;
 
-      const mappedInvoices = invRes.rows.map(mapPosInvoiceRow);
+      const mappedInvoices = invRes.rows.map((r) => mapPosInvoiceRow(r));
       const batchTxs = projectPosInvoicesBatch(mappedInvoices, projCtx);
 
       for (let offset = 0; offset < batchTxs.length; offset += UPSERT_CHUNK) {
@@ -9199,8 +9357,7 @@ export async function postExternalInvoiceWarehouseAndCogs(
   },
   actor: AuthUserLike
 ): Promise<{ invoice: PosInvoiceRecord; movementIds: string[]; cogsVoucherNo: string | null }> {
-  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
-  const inv = all.find((i) => i.id === invoiceId);
+  const inv = await getPosInvoiceById(branchId, periodId, invoiceId);
   if (!inv) throw new Error('فاکتور فروش یافت نشد.');
   if (inv.status === 'voided' || inv.status === 'suspended') {
     throw new Error('برای فاکتور معلق یا ابطال‌شده امکان ثبت خروج انبار و بهای تمام‌شده وجود ندارد.');
@@ -9435,8 +9592,7 @@ export async function postExternalInvoiceSaleVoucher(
   invoiceId: string,
   actor: AuthUserLike
 ): Promise<{ invoice: PosInvoiceRecord; saleVoucherId: string; saleVoucherNo: string }> {
-  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
-  const inv = all.find((i) => i.id === invoiceId);
+  const inv = await getPosInvoiceById(branchId, periodId, invoiceId);
   if (!inv) throw new Error('فاکتور فروش یافت نشد.');
   if (inv.status === 'voided' || inv.status === 'suspended') {
     throw new Error('برای فاکتور معلق یا ابطال‌شده امکان ثبت سند حسابداری فروش وجود ندارد.');

@@ -50,6 +50,9 @@ async function opsFetch<T>(url: string, options?: RequestInit, branchOverride?: 
       headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
     });
   } catch (err: any) {
+    if (err?.name === 'AbortError' || options?.signal?.aborted) {
+      throw err;
+    }
     throw new ServerUnavailableError(err?.message || 'عدم دسترسی به سرور', 0);
   }
   if ([502, 503, 504].includes(res.status)) {
@@ -786,7 +789,23 @@ export const savePosQuickItemsApi = (
     branchId
   );
 
-export const fetchPosInvoices = (
+type PosInvoicesPageResponse = {
+  ok: true;
+  invoices: PosInvoiceRecord[];
+  totalCount?: number;
+  page?: number;
+  pageSize?: number;
+};
+
+const POS_INVOICES_CACHE_TTL_MS = 45_000;
+const POS_INVOICES_CACHE_MAX = 40;
+const posInvoicesCache = new Map<string, { expiresAt: number; data: PosInvoicesPageResponse }>();
+
+export function invalidatePosInvoicesCache(): void {
+  posInvoicesCache.clear();
+}
+
+export const fetchPosInvoices = async (
   periodId: string,
   branchId?: string,
   filters?: {
@@ -797,33 +816,80 @@ export const fetchPosInvoices = (
     fromDate?: string;
     toDate?: string;
     month?: string;
+    year?: number | string;
     search?: string;
     page?: number;
     pageSize?: number;
     unlimited?: boolean;
+    summaryOnly?: boolean;
+    skipCount?: boolean;
+  },
+  options?: { signal?: AbortSignal; bypassCache?: boolean }
+): Promise<PosInvoicesPageResponse> => {
+  const queryStr = qs({ periodId, ...filters });
+  const cacheKey = `${branchId || getSyncBranchId()}::${queryStr}`;
+  const canUseCache = !options?.bypassCache && !filters?.unlimited;
+
+  if (canUseCache) {
+    const cached = posInvoicesCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+    if (cached) posInvoicesCache.delete(cacheKey);
   }
-) =>
-  opsFetch<{ ok: true; invoices: PosInvoiceRecord[]; totalCount?: number; page?: number; pageSize?: number }>(
-    `/api/erp-ops/pos/invoices${qs({ periodId, ...filters })}`,
-    undefined,
+
+  const data = await opsFetch<PosInvoicesPageResponse>(
+    `/api/erp-ops/pos/invoices${queryStr}`,
+    options?.signal ? { signal: options.signal } : undefined,
     branchId
   );
 
-export const suspendPosInvoiceApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
+  if (canUseCache && !options?.signal?.aborted) {
+    if (posInvoicesCache.size >= POS_INVOICES_CACHE_MAX) {
+      const oldestKey = posInvoicesCache.keys().next().value;
+      if (oldestKey) posInvoicesCache.delete(oldestKey);
+    }
+    posInvoicesCache.set(cacheKey, {
+      expiresAt: Date.now() + POS_INVOICES_CACHE_TTL_MS,
+      data,
+    });
+  }
+
+  return data;
+};
+
+export const fetchPosInvoiceById = (
+  periodId: string,
+  invoiceId: string,
+  branchId?: string,
+  options?: { signal?: AbortSignal }
+) =>
   opsFetch<{ ok: true; invoice: PosInvoiceRecord }>(
+    `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}${qs({ periodId })}`,
+    options?.signal ? { signal: options.signal } : undefined,
+    branchId
+  );
+
+export const suspendPosInvoiceApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
+  const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord }>(
     `/api/erp-ops/pos/invoices/suspend`,
     { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
 export const finalizePosInvoiceApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
   const body = { periodId, ...payload };
   try {
-    return await opsFetch<{ ok: true; invoice: PosInvoiceRecord; alreadyExisted: boolean; queuedOffline?: boolean }>(
+    const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord; alreadyExisted: boolean; queuedOffline?: boolean }>(
       `/api/erp-ops/pos/invoices/finalize`,
       { method: 'POST', body: JSON.stringify(body) },
       branchId
     );
+    invalidatePosInvoicesCache();
+    return res;
   } catch (err) {
     if (!isServerUnreachableError(err)) throw err;
     const op = await enqueueOfflineErpOp({
@@ -863,7 +929,7 @@ export const finalizePosInvoiceApi = async (periodId: string, payload: Record<st
   }
 };
 
-export const reversePosInvoiceApi = (
+export const reversePosInvoiceApi = async (
   periodId: string,
   invoiceId: string,
   payload: {
@@ -876,53 +942,65 @@ export const reversePosInvoiceApi = (
     returnLines?: Array<{ lineId: string; qty: number; isDamagedWaste?: boolean }>;
   },
   branchId?: string
-) =>
-  opsFetch<{ ok: true; invoice: PosInvoiceRecord; childReturnInvoice?: PosInvoiceRecord }>(
+) => {
+  const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord; childReturnInvoice?: PosInvoiceRecord }>(
     `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/reverse`,
     { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
-export const postInvoiceWarehouseCogsApi = (
+export const postInvoiceWarehouseCogsApi = async (
   periodId: string,
   invoiceId: string,
   payload: { warehouseId?: string; allowNegativeOverride?: boolean; postCogsGlVoucher?: boolean },
   branchId?: string
-) =>
-  opsFetch<{ ok: true; invoice: PosInvoiceRecord; movementIds: string[]; cogsVoucherNo: string | null }>(
+) => {
+  const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord; movementIds: string[]; cogsVoucherNo: string | null }>(
     `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/post-warehouse-cogs`,
     { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
-export const postInvoiceSaleVoucherApi = (
+export const postInvoiceSaleVoucherApi = async (
   periodId: string,
   invoiceId: string,
   branchId?: string
-) =>
-  opsFetch<{ ok: true; invoice: PosInvoiceRecord; saleVoucherId: string; saleVoucherNo: string }>(
+) => {
+  const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord; saleVoucherId: string; saleVoucherNo: string }>(
     `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/post-sale-voucher`,
     { method: 'POST', body: JSON.stringify({ periodId }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
-export const linkInvoiceTreasuryReceiptApi = (
+export const linkInvoiceTreasuryReceiptApi = async (
   periodId: string,
   invoiceId: string,
   payload: { treasuryReceiptId: string | null; treasuryReceiptNo?: string | null },
   branchId?: string
-) =>
-  opsFetch<{ ok: true; invoice: PosInvoiceRecord }>(
+) => {
+  const res = await opsFetch<{ ok: true; invoice: PosInvoiceRecord }>(
     `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/link-receipt`,
     { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
-export const rebuildUnifiedSalesProjectionsApi = (
+export const rebuildUnifiedSalesProjectionsApi = async (
   periodId: string,
   branchId?: string
-) =>
-  opsFetch<{
+) => {
+  const res = await opsFetch<{
     ok: true;
     salesTransactionsCount: number;
     productSalesCount: number;
@@ -934,11 +1012,14 @@ export const rebuildUnifiedSalesProjectionsApi = (
     { method: 'POST', body: JSON.stringify({ periodId }) },
     branchId
   );
+  invalidatePosInvoicesCache();
+  return res;
+};
 
 export const fetchPosProductSalesProjection = (
   periodId: string,
   branchId?: string,
-  options?: { persist?: boolean }
+  options?: { persist?: boolean; signal?: AbortSignal }
 ) =>
   opsFetch<{
     ok: true;
@@ -947,14 +1028,15 @@ export const fetchPosProductSalesProjection = (
     persisted: boolean;
   }>(
     `/api/erp-ops/pos/product-sales-projection${qs({ periodId, persist: options?.persist ? '1' : undefined })}`,
-    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
     branchId
   );
 
 export const fetchPosSalesTransactionsProjection = (
   periodId: string,
   branchId?: string,
-  filters?: { year?: number; month?: number | 'ALL' }
+  filters?: { year?: number; month?: number | 'ALL' },
+  options?: { signal?: AbortSignal }
 ) =>
   opsFetch<{
     ok: true;
@@ -967,7 +1049,7 @@ export const fetchPosSalesTransactionsProjection = (
       year: filters?.year,
       month: filters?.month,
     })}`,
-    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
     branchId
   );
 
