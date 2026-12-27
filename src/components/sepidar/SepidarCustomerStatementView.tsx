@@ -798,15 +798,15 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
 
                 {/* 4 KPI Summary Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="rounded-xl border border-rose-200/80 dark:border-rose-500/25 bg-rose-50/60 dark:bg-rose-950/20 p-3.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-rose-700 dark:text-rose-300">
-                      <span>جمع بدهکار (فروش، پرداخت، برگشت خرید)</span>
-                      <ArrowUpRight className="w-4 h-4" />
+                  <div className="rounded-xl border border-rose-200/80 dark:border-rose-500/25 bg-rose-50/60 dark:bg-rose-950/20 p-3.5 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                      <span className="truncate">جمع بدهکار (فروش، پرداخت، برگشت خرید)</span>
+                      <ArrowUpRight className="w-4 h-4 shrink-0" />
                     </div>
-                    <div className="text-base sm:text-lg font-black text-rose-800 dark:text-rose-200 tabular-nums mt-1.5">
+                    <div dir="ltr" className="text-sm sm:text-base font-black font-mono text-rose-800 dark:text-rose-200 tabular-nums break-words text-right mt-1.5">
                       {fmtRial(report.summary.totalDebitRial)}
                     </div>
-                    <div className="text-[11px] text-rose-600/80 dark:text-rose-400 mt-1">
+                    <div className="text-[11px] text-rose-600/80 dark:text-rose-400 mt-1 break-words">
                       {report.summary.invoiceCount.toLocaleString('fa-IR')} فروش
                       {report.summary.paymentCount > 0
                         ? ` · ${report.summary.paymentCount.toLocaleString('fa-IR')} پرداخت`
@@ -817,15 +817,15 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-500/25 bg-emerald-50/60 dark:bg-emerald-950/20 p-3.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                      <span>جمع بستانکار (دریافت، خرید، برگشت فروش)</span>
-                      <ArrowDownLeft className="w-4 h-4" />
+                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-500/25 bg-emerald-50/60 dark:bg-emerald-950/20 p-3.5 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                      <span className="truncate">جمع بستانکار (دریافت، خرید، برگشت فروش)</span>
+                      <ArrowDownLeft className="w-4 h-4 shrink-0" />
                     </div>
-                    <div className="text-base sm:text-lg font-black text-emerald-800 dark:text-emerald-200 tabular-nums mt-1.5">
+                    <div dir="ltr" className="text-sm sm:text-base font-black font-mono text-emerald-800 dark:text-emerald-200 tabular-nums break-words text-right mt-1.5">
                       {fmtRial(report.summary.totalCreditRial)}
                     </div>
-                    <div className="text-[11px] text-emerald-600/80 dark:text-emerald-400 mt-1">
+                    <div className="text-[11px] text-emerald-600/80 dark:text-emerald-400 mt-1 break-words">
                       {report.summary.receiptCount.toLocaleString('fa-IR')} دریافت
                       {(report.summary.purchaseCount || 0) > 0
                         ? ` · ${(report.summary.purchaseCount || 0).toLocaleString('fa-IR')} خرید`
@@ -837,7 +837,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                   </div>
 
                   <div
-                    className={`rounded-xl border p-3.5 ${
+                    className={`rounded-xl border p-3.5 min-w-0 ${
                       report.summary.balanceSide === 'debit'
                         ? 'border-amber-300/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25'
                         : report.summary.balanceSide === 'credit'
@@ -845,26 +845,26 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                      <span>مانده نهایی حساب</span>
-                      <Scale className="w-4 h-4" />
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                      <span className="truncate">مانده نهایی حساب</span>
+                      <Scale className="w-4 h-4 shrink-0" />
                     </div>
-                    <div className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums mt-1.5">
+                    <div dir="ltr" className="text-sm sm:text-base font-black font-mono text-slate-900 dark:text-white tabular-nums break-words text-right mt-1.5">
                       {fmtRial(Math.abs(report.summary.closingBalanceRial))}
                     </div>
-                    <div className="text-[11px] font-bold mt-1 text-slate-600 dark:text-slate-300">
+                    <div className="text-[11px] font-bold mt-1 text-slate-600 dark:text-slate-300 truncate">
                       {balanceSideLabelFa(report.summary.balanceSide)}
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5">
-                    <div className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 min-w-0">
+                    <div className="text-[11px] font-bold text-slate-600 dark:text-slate-400 truncate">
                       تعداد گردش‌های این صورت‌حساب
                     </div>
-                    <div className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums mt-1.5">
+                    <div dir="ltr" className="text-sm sm:text-base font-black font-mono text-slate-900 dark:text-white tabular-nums text-right mt-1.5">
                       {report.summary.totalRowsCount.toLocaleString('fa-IR')} سند
                     </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 break-words">
                       {(report.summary.offsettingCount || 0) > 0 && (
                         <span className="font-bold text-violet-700 dark:text-violet-300">
                           {(report.summary.offsettingCount || 0).toLocaleString('fa-IR')} تهاتر ·{' '}

@@ -73,7 +73,11 @@ export type CopySectionKey =
   | 'periodOverheads'
   | 'dibalScales'
   | 'dibalPLUs'
-  | 'dibalTickets';
+  | 'dibalTickets'
+  | 'wasteConversionStandards'
+  | 'shiftSchemes'
+  | 'contractTemplatesByPeriod'
+  | 'digitalMenuByPeriod';
 
 export interface CopySectionMeta {
   key: CopySectionKey;
@@ -155,6 +159,10 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
   dibalScales: { key: 'dibalScales', title: 'تنظیمات ترازوهای دیبال', description: 'پیکربندی شبکه و مشخصات ترازوها' },
   dibalPLUs: { key: 'dibalPLUs', title: 'جدول کالاهای ترازو (PLU)', description: 'کدهای PLU، قیمت و کلیدهای مستقیم' },
   dibalTickets: { key: 'dibalTickets', title: 'قبوض ترازو دیبال', description: 'تراکنش‌های توزین دریافت‌شده از ترازو' },
+  wasteConversionStandards: { key: 'wasteConversionStandards', title: 'استانداردهای تبدیل ضایعات', description: 'ضرایب تبدیل و قوانین مجاز تعیین تکلیف ضایعات محصولات' },
+  shiftSchemes: { key: 'shiftSchemes', title: 'طرح‌های شیفت‌بندی', description: 'ساختار شیفت‌ها، بخش‌های کاری و چیدمان پرسنل' },
+  contractTemplatesByPeriod: { key: 'contractTemplatesByPeriod', title: 'قالب‌های قرارداد کار', description: 'متن‌ها و بندهای پیش‌فرض قرارداد پرسنل در دوره', isSingleton: true },
+  digitalMenuByPeriod: { key: 'digitalMenuByPeriod', title: 'تنظیمات منوی دیجیتال', description: 'پیکربندی، ظاهر و دسته‌بندی‌های منوی دیجیتال دوره', isSingleton: true },
 };
 
 const norm = (v: unknown) => normalizePersianString(v ?? '');
@@ -180,18 +188,27 @@ function getSourceRecords(db: AppDatabase, section: CopySectionKey, sourcePeriod
     const map = db.payrollCalculationRulesByPeriod;
     return map && map[sourcePeriodId] ? [{ id: 'rules', ...map[sourcePeriodId] }] : [];
   }
+  if (section === 'contractTemplatesByPeriod') {
+    const cfg = db.contractTemplatesByPeriod?.[sourcePeriodId];
+    return cfg && typeof cfg === 'object' && Object.keys(cfg).length > 0
+      ? [{ id: 'contract-templates', ...cfg }]
+      : [];
+  }
+  if (section === 'digitalMenuByPeriod') {
+    const firstPeriodId = db.periods?.[0]?.id || 'p-1';
+    const cfg =
+      db.digitalMenuByPeriod?.[sourcePeriodId] ||
+      (sourcePeriodId === firstPeriodId || sourcePeriodId === db.selectedPeriodId ? db.digitalMenu : undefined);
+    return cfg && typeof cfg === 'object' ? [{ id: 'digital-menu', ...cfg }] : [];
+  }
   const arr = (db as any)[section];
   if (!Array.isArray(arr)) return [];
   const firstPeriodId = db.periods?.[0]?.id || 'p-1';
-  let filtered = arr.filter((r: any) => {
+  return arr.filter((r: any) => {
     if (!r) return false;
     const itemPeriodId = r.periodId ? String(r.periodId) : firstPeriodId;
     return itemPeriodId === sourcePeriodId;
   });
-  if (filtered.length === 0 && arr.length > 0) {
-    filtered = arr;
-  }
-  return filtered;
 }
 
 export function getCopyPreviewItems(
@@ -454,6 +471,37 @@ export function getCopyPreviewItems(
           subtitle: toPersianDigits(r.settlementDate),
           meta: `${formatWithCommas(r.finalNetPayable)} ریال`,
         };
+      case 'wasteConversionStandards':
+        return {
+          id: r.id,
+          title: r.sourceProductName || r.defaultTargetName || r.sourceProductCode || r.id,
+          subtitle: [
+            r.sourceUnit && `واحد مبدا: ${r.sourceUnit}`,
+            r.conversionFactor != null && `ضریب تبدیل: ${toPersianDigits(String(r.conversionFactor))}`,
+          ].filter(Boolean).join(' · '),
+        };
+      case 'shiftSchemes':
+        return {
+          id: r.id,
+          title: r.name || r.id,
+          subtitle: [
+            Array.isArray(r.productionSections) && `${toPersianDigits(String(r.productionSections.length))} بخش کاری`,
+            Array.isArray(r.shiftAssignments) && `${toPersianDigits(String(r.shiftAssignments.length))} انتساب`,
+          ].filter(Boolean).join(' · '),
+          meta: r.isActive === false ? 'غیرفعال' : 'فعال',
+        };
+      case 'contractTemplatesByPeriod':
+        return {
+          id: 'contract-templates',
+          title: 'قالب‌ها و بندهای قرارداد کار دوره',
+          subtitle: 'متن معرفی، کارفرما، ساعات کار، مرخصی و بندهای قرارداد',
+        };
+      case 'digitalMenuByPeriod':
+        return {
+          id: 'digital-menu',
+          title: 'پیکربندی منوی دیجیتال دوره',
+          subtitle: 'تنظیمات ظاهر، دسته‌بندی‌ها و نمایش محصولات',
+        };
       default:
         return {
           id: r.id,
@@ -519,6 +567,10 @@ function getBusinessSignature(section: CopySectionKey, rec: any): string {
       return norm(rec.fiscalYear);
     case 'seniorityRateRules':
       return `${norm(rec.fiscalYear)}::${rec.seniorityYears}`;
+    case 'wasteConversionStandards':
+      return norm(rec.sourceProductCode || rec.sourceProductId || rec.sourceProductName);
+    case 'shiftSchemes':
+      return norm(rec.name);
     default:
       return '';
   }
@@ -552,6 +604,49 @@ export function executeCopyFromPeriod(
     const srcRules = getPeriodPayrollRules(db, sourcePeriodId);
     return {
       updatedDb: setPeriodPayrollRules(db, targetPeriodId, { ...srcRules }),
+      copiedCount: 1,
+      skippedCount: 0,
+      autoCreatedDeps,
+    };
+  }
+
+  if (section === 'contractTemplatesByPeriod') {
+    const srcCfg = db.contractTemplatesByPeriod?.[sourcePeriodId];
+    if (!srcCfg || typeof srcCfg !== 'object') {
+      return { updatedDb: db, copiedCount: 0, skippedCount: 0, autoCreatedDeps };
+    }
+    const nextMap = {
+      ...(db.contractTemplatesByPeriod || {}),
+      [targetPeriodId]: { ...srcCfg },
+    };
+    return {
+      updatedDb: { ...db, contractTemplatesByPeriod: nextMap },
+      copiedCount: 1,
+      skippedCount: 0,
+      autoCreatedDeps,
+    };
+  }
+
+  if (section === 'digitalMenuByPeriod') {
+    const firstPeriodId = db.periods?.[0]?.id || 'p-1';
+    const srcCfg =
+      db.digitalMenuByPeriod?.[sourcePeriodId] ||
+      (sourcePeriodId === firstPeriodId || sourcePeriodId === db.selectedPeriodId ? db.digitalMenu : undefined);
+    if (!srcCfg || typeof srcCfg !== 'object') {
+      return { updatedDb: db, copiedCount: 0, skippedCount: 0, autoCreatedDeps };
+    }
+    const clonedCfg = JSON.parse(JSON.stringify(srcCfg));
+    const nextMap = {
+      ...(db.digitalMenuByPeriod || {}),
+      [targetPeriodId]: clonedCfg,
+    };
+    const updatedDb: AppDatabase = {
+      ...db,
+      digitalMenuByPeriod: nextMap,
+      ...(db.selectedPeriodId === targetPeriodId ? { digitalMenu: clonedCfg } : {}),
+    };
+    return {
+      updatedDb,
       copiedCount: 1,
       skippedCount: 0,
       autoCreatedDeps,
@@ -949,6 +1044,182 @@ export function executeCopyFromPeriod(
       if (row.itemId) {
         cloned.itemId = findTargetRef('items', row.itemId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name));
       }
+    } else if (section === 'procurementOrders') {
+      if (row.supplierId) {
+        cloned.supplierId = findTargetRef('suppliers', row.supplierId, (s, t) => norm(s.name) === norm(t.name)) || row.supplierId;
+      }
+      if (Array.isArray(row.items)) {
+        cloned.items = row.items.map((it: any) => ({
+          ...it,
+          rawMaterialId: it.rawMaterialId
+            ? findTargetRef('items', it.rawMaterialId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) || it.rawMaterialId
+            : it.rawMaterialId,
+          productId: it.productId
+            ? findTargetRef('products', it.productId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) || it.productId
+            : it.productId,
+          supplierId: it.supplierId
+            ? findTargetRef('suppliers', it.supplierId, (s, t) => norm(s.name) === norm(t.name)) || it.supplierId
+            : it.supplierId,
+        }));
+      }
+      cloned.isActive = true;
+      delete cloned.deactivatedAt;
+      delete cloned.deactivationReason;
+      delete cloned.reopenedAt;
+      delete cloned.reopenedBy;
+    } else if (section === 'purchaseInvoices') {
+      if (row.supplierId) {
+        cloned.supplierId = findTargetRef('suppliers', row.supplierId, (s, t) => norm(s.name) === norm(t.name)) || row.supplierId;
+      }
+      if (Array.isArray(row.items)) {
+        cloned.items = row.items.map((it: any) => ({
+          ...it,
+          itemId: it.itemId
+            ? findTargetRef('items', it.itemId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) || it.itemId
+            : it.itemId,
+        }));
+      }
+    } else if (section === 'customerProductionOrders') {
+      if (row.customerId) {
+        cloned.customerId = findTargetRef('customers', row.customerId, (s, t) => norm(s.code || s.nationalId || s.name) === norm(t.code || t.nationalId || t.name)) || row.customerId;
+      }
+      if (row.customerCategoryId) {
+        cloned.customerCategoryId = findTargetRef('customerCategories', row.customerCategoryId, (s, t) => norm(s.name) === norm(t.name)) || row.customerCategoryId;
+      }
+      if (Array.isArray(row.items)) {
+        cloned.items = row.items.map((it: any) => ({
+          ...it,
+          productId: it.productId
+            ? findTargetRef('products', it.productId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) || it.productId
+            : it.productId,
+          departmentId:
+            it.departmentId && it.departmentId !== 'unassigned'
+              ? findTargetRef('departments', it.departmentId, (s, t) => norm(s.name) === norm(t.name)) || it.departmentId
+              : it.departmentId,
+        }));
+      }
+      if (Array.isArray(row.prepaymentLines)) {
+        cloned.prepaymentLines = row.prepaymentLines.map((pl: any) => ({
+          ...pl,
+          cashDrawerId: pl.cashDrawerId
+            ? findTargetRef('cashDrawers', pl.cashDrawerId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || pl.cashDrawerId
+            : pl.cashDrawerId,
+          posTerminalId: pl.posTerminalId
+            ? findTargetRef('posTerminals', pl.posTerminalId, (s, t) => norm(s.terminalId) === norm(t.terminalId)) || pl.posTerminalId
+            : pl.posTerminalId,
+          bankAccountId: pl.bankAccountId
+            ? findTargetRef('bankAccounts', pl.bankAccountId, (s, t) => norm(s.accountNo || s.shaba) === norm(t.accountNo || t.shaba)) || pl.bankAccountId
+            : pl.bankAccountId,
+        }));
+      }
+      delete cloned.treasuryReceiptId;
+      delete cloned.treasuryReceiptNo;
+      if (cloned.status === 'delivered') {
+        cloned.status = 'registered';
+      }
+    } else if (section === 'treasuryReceipts') {
+      if (row.counterpartyId) {
+        if (row.counterpartyType === 'customer') {
+          cloned.counterpartyId = findTargetRef('customers', row.counterpartyId, (s, t) => norm(s.code || s.nationalId || s.name) === norm(t.code || t.nationalId || t.name)) || row.counterpartyId;
+        } else if (row.counterpartyType === 'supplier') {
+          cloned.counterpartyId = findTargetRef('suppliers', row.counterpartyId, (s, t) => norm(s.name) === norm(t.name)) || row.counterpartyId;
+        } else if (row.counterpartyType === 'personnel') {
+          cloned.counterpartyId = findTargetRef('personnel', row.counterpartyId, (s, t) => norm(s.employeeCode || s.nationalId || s.fullName) === norm(t.employeeCode || t.nationalId || t.fullName)) || row.counterpartyId;
+        }
+      }
+      if (row.cashDrawerId) {
+        cloned.cashDrawerId = findTargetRef('cashDrawers', row.cashDrawerId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || row.cashDrawerId;
+      }
+      if (row.posTerminalId) {
+        cloned.posTerminalId = findTargetRef('posTerminals', row.posTerminalId, (s, t) => norm(s.terminalId) === norm(t.terminalId)) || row.posTerminalId;
+      }
+      if (row.bankAccountId) {
+        cloned.bankAccountId = findTargetRef('bankAccounts', row.bankAccountId, (s, t) => norm(s.accountNo || s.shaba) === norm(t.accountNo || t.shaba)) || row.bankAccountId;
+      }
+      if (row.cashierId) {
+        cloned.cashierId = findTargetRef('cashiers', row.cashierId, (s, t) => norm(s.code || s.fullName) === norm(t.code || t.fullName)) || row.cashierId;
+      }
+      if (Array.isArray(row.paymentLines)) {
+        cloned.paymentLines = row.paymentLines.map((pl: any) => ({
+          ...pl,
+          cashDrawerId: pl.cashDrawerId
+            ? findTargetRef('cashDrawers', pl.cashDrawerId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || pl.cashDrawerId
+            : pl.cashDrawerId,
+          posTerminalId: pl.posTerminalId
+            ? findTargetRef('posTerminals', pl.posTerminalId, (s, t) => norm(s.terminalId) === norm(t.terminalId)) || pl.posTerminalId
+            : pl.posTerminalId,
+          bankAccountId: pl.bankAccountId
+            ? findTargetRef('bankAccounts', pl.bankAccountId, (s, t) => norm(s.accountNo || s.shaba) === norm(t.accountNo || t.shaba)) || pl.bankAccountId
+            : pl.bankAccountId,
+        }));
+      }
+      delete cloned.linkedAccountingVoucherId;
+    } else if (section === 'treasuryPayments') {
+      if (row.beneficiaryId) {
+        if (row.beneficiaryType === 'supplier') {
+          cloned.beneficiaryId = findTargetRef('suppliers', row.beneficiaryId, (s, t) => norm(s.name) === norm(t.name)) || row.beneficiaryId;
+        } else if (row.beneficiaryType === 'customer') {
+          cloned.beneficiaryId = findTargetRef('customers', row.beneficiaryId, (s, t) => norm(s.code || s.nationalId || s.name) === norm(t.code || t.nationalId || t.name)) || row.beneficiaryId;
+        } else if (row.beneficiaryType === 'personnel') {
+          cloned.beneficiaryId = findTargetRef('personnel', row.beneficiaryId, (s, t) => norm(s.employeeCode || s.nationalId || s.fullName) === norm(t.employeeCode || t.nationalId || t.fullName)) || row.beneficiaryId;
+        }
+      }
+      if (row.cashDrawerId) {
+        cloned.cashDrawerId = findTargetRef('cashDrawers', row.cashDrawerId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || row.cashDrawerId;
+      }
+      if (row.bankAccountId) {
+        cloned.bankAccountId = findTargetRef('bankAccounts', row.bankAccountId, (s, t) => norm(s.accountNo || s.shaba) === norm(t.accountNo || t.shaba)) || row.bankAccountId;
+      }
+      if (row.cashierId) {
+        cloned.cashierId = findTargetRef('cashiers', row.cashierId, (s, t) => norm(s.code || s.fullName) === norm(t.code || t.fullName)) || row.cashierId;
+      }
+      if (row.chequeDetails && row.chequeDetails.chequeBookId) {
+        const mappedBookId =
+          findTargetRef('chequeBooks', row.chequeDetails.chequeBookId, (s, t) => norm(s.series) === norm(t.series) && s.startNumber === t.startNumber) ||
+          row.chequeDetails.chequeBookId;
+        cloned.chequeDetails = {
+          ...row.chequeDetails,
+          chequeBookId: mappedBookId,
+          ...(mappedBookId !== row.chequeDetails.chequeBookId ? { chequeLeafId: undefined } : {}),
+        };
+      }
+    } else if (section === 'wasteConversionStandards') {
+      if (row.sourceProductId) {
+        cloned.sourceProductId =
+          findTargetRef('products', row.sourceProductId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) ||
+          row.sourceProductId;
+      }
+      if (row.defaultTargetId) {
+        const targetDep = row.defaultTargetKind === 'item' ? 'items' : 'products';
+        cloned.defaultTargetId =
+          findTargetRef(targetDep, row.defaultTargetId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) ||
+          row.defaultTargetId;
+      }
+      if (row.defaultTargetWarehouseId) {
+        cloned.defaultTargetWarehouseId =
+          findTargetRef('warehouses', row.defaultTargetWarehouseId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.defaultTargetWarehouseId;
+      }
+    } else if (section === 'shiftSchemes') {
+      if (Array.isArray(row.productionSections)) {
+        cloned.productionSections = row.productionSections.map((ps: any) => ({
+          ...ps,
+          departmentCategoryId: ps.departmentCategoryId
+            ? findTargetRef('departments', ps.departmentCategoryId, (s, t) => norm(s.name) === norm(t.name)) || ps.departmentCategoryId
+            : ps.departmentCategoryId,
+        }));
+      }
+      if (Array.isArray(row.shiftAssignments)) {
+        cloned.shiftAssignments = row.shiftAssignments.map((sa: any) => ({
+          ...sa,
+          shiftId: sa.shiftId
+            ? findTargetRef('productionSections', sa.shiftId, (s, t) => norm(s.name) === norm(t.name)) || sa.shiftId
+            : sa.shiftId,
+          deptId: sa.deptId
+            ? findTargetRef('productionSections', sa.deptId, (s, t) => norm(s.name) === norm(t.name)) || sa.deptId
+            : sa.deptId,
+        }));
+      }
     }
 
     copiedRows.push(cloned);
@@ -1106,6 +1377,23 @@ export function executeCopyFromAnotherBranch(
     ...(targetDb.payrollCalculationRulesByPeriod || {}),
     [VIRTUAL_PERIOD]: getPeriodPayrollRules(sourceDb, options.sourcePeriodId),
   };
+  if (sourceDb.contractTemplatesByPeriod?.[options.sourcePeriodId]) {
+    staged.contractTemplatesByPeriod = {
+      ...(targetDb.contractTemplatesByPeriod || {}),
+      [VIRTUAL_PERIOD]: sourceDb.contractTemplatesByPeriod[options.sourcePeriodId],
+    };
+  }
+  const srcDigitalMenu =
+    sourceDb.digitalMenuByPeriod?.[options.sourcePeriodId] ||
+    (options.sourcePeriodId === (sourceDb.periods?.[0]?.id || 'p-1') || options.sourcePeriodId === sourceDb.selectedPeriodId
+      ? sourceDb.digitalMenu
+      : undefined);
+  if (srcDigitalMenu) {
+    staged.digitalMenuByPeriod = {
+      ...(targetDb.digitalMenuByPeriod || {}),
+      [VIRTUAL_PERIOD]: srcDigitalMenu,
+    };
+  }
 
   const result = executeCopyFromPeriod(staged as AppDatabase, {
     section: options.section,
@@ -1136,6 +1424,16 @@ export function executeCopyFromAnotherBranch(
     const nextMap = { ...cleaned.payrollCalculationRulesByPeriod };
     delete nextMap[VIRTUAL_PERIOD];
     cleaned.payrollCalculationRulesByPeriod = nextMap;
+  }
+  if (cleaned.contractTemplatesByPeriod) {
+    const nextMap = { ...cleaned.contractTemplatesByPeriod };
+    delete nextMap[VIRTUAL_PERIOD];
+    cleaned.contractTemplatesByPeriod = nextMap;
+  }
+  if (cleaned.digitalMenuByPeriod) {
+    const nextMap = { ...cleaned.digitalMenuByPeriod };
+    delete nextMap[VIRTUAL_PERIOD];
+    cleaned.digitalMenuByPeriod = nextMap;
   }
 
   return {
@@ -1189,6 +1487,10 @@ export const MASTER_DATA_COPY_SECTIONS: CopySectionKey[] = [
   'periodOverheads',
   'dibalScales',
   'dibalPLUs',
+  'wasteConversionStandards',
+  'shiftSchemes',
+  'contractTemplatesByPeriod',
+  'digitalMenuByPeriod',
 ];
 
 export const OPERATIONAL_COPY_SECTIONS: CopySectionKey[] = [

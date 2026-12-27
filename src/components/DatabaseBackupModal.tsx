@@ -1484,7 +1484,15 @@ export default function DatabaseBackupModal({
 
         {/* TAB 3: EXCEL & DIBAL */}
         {activeTab === 'excel' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="space-y-4">
+            <div className="rounded-xl border border-amber-300/60 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/25 px-4 py-3 text-xs leading-6 text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-1" />
+              <span>
+                پشتیبان اکسل فقط مجموعه‌های <span className="font-mono font-bold">AppDatabase</span> (اطلاعات پایه، کالا، پرسنل، انبار، خزانه و تنظیمات دوره) را پوشش می‌دهد. برای پشتیبان‌گیری کامل جداول رابطه‌ای PostgreSQL (شامل فاکتورهای صندوق، اسناد دفترکل، سفارش‌های آنلاین، داده‌های سپیدار و سامان) حتماً از تب{' '}
+                <strong>پشتیبان‌گیری روی سرور</strong> (<span className="font-mono" dir="ltr">/api/server-backups</span>) استفاده نمایید.
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
                 <FileSpreadsheet className="w-5 h-5" />
@@ -1523,6 +1531,7 @@ export default function DatabaseBackupModal({
                   <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportDibalExcelBackup} className="hidden" />
                 </label>
               </div>
+            </div>
             </div>
           </div>
         )}

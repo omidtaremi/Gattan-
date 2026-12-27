@@ -1004,7 +1004,7 @@ export const KpiStrip: React.FC<{ items: KpiItem[]; className?: string }> = ({
 
   return (
     <div
-      className={`grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3.5 ${className}`}
+      className={`grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 ${className}`}
     >
       {items.map((item, idx) => {
         const tone = item.tone ?? 'default';
@@ -1032,8 +1032,9 @@ export const KpiStrip: React.FC<{ items: KpiItem[]; className?: string }> = ({
             </span>
             <div className="flex flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 min-w-0">
               <span
+                dir="ltr"
                 title={valueStr}
-                className={`font-black font-mono tabular-nums min-w-0 ${item.valueClassName ?? defaultValueClass} ${valueTone[tone]}`}
+                className={`font-black font-mono tabular-nums min-w-0 inline-block ${item.valueClassName ?? defaultValueClass} ${valueTone[tone]}`}
               >
                 {displayValue}
               </span>

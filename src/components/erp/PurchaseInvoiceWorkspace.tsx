@@ -1331,9 +1331,9 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                       />
                     </div>
 
-                    <div className="md:col-span-2 h-9 flex items-center justify-between md:justify-end gap-2 bg-slate-50 dark:bg-slate-950/60 px-3 rounded-xl border border-slate-200/70 dark:border-slate-800">
-                      <span className="text-[10px] text-slate-500">جمع:</span>
-                      <span className="font-mono font-black text-slate-900 dark:text-white text-xs whitespace-nowrap">
+                    <div className="md:col-span-2 min-h-9 py-1.5 flex flex-wrap items-center justify-between md:justify-end gap-x-2 gap-y-0.5 bg-slate-50 dark:bg-slate-950/60 px-3 rounded-xl border border-slate-200/70 dark:border-slate-800 min-w-0">
+                      <span className="text-[10px] text-slate-500 shrink-0">جمع:</span>
+                      <span dir="ltr" className="font-mono tabular-nums font-black text-slate-900 dark:text-white text-xs break-words">
                         {formatWithCommas(snap?.linePayableTotalRial || 0)}
                       </span>
                     </div>

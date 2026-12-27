@@ -2436,7 +2436,7 @@ export default function SalesAnalysisDashboard({
           </div>
           <div className="mt-3 text-right min-w-0">
             <span className="text-sm font-bold text-rose-400 font-mono tabular-nums block break-words">
-              {formatMax2(stats.avgDailyRevenue)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
+              <span dir="ltr" className="inline-block">{formatMax2(stats.avgDailyRevenue)}</span> <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
             <p className="text-[10px] text-slate-500 mt-1 font-mono tabular-nums">
               {toPersianDigits(stats.uniqueDaysCount)} روز فعال · {formatDec2(stats.avgDailyInvoices)} فاکتور/روز
@@ -2452,7 +2452,7 @@ export default function SalesAnalysisDashboard({
           </div>
           <div className="mt-3 text-right min-w-0">
             <span className="text-sm font-bold text-emerald-400 font-mono tabular-nums block break-words">
-              {formatMax2(stats.revenue)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
+              <span dir="ltr" className="inline-block">{formatMax2(stats.revenue)}</span> <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
             <div className="flex items-center justify-between gap-2 mt-1">
               <span className="text-[10px] text-slate-500 font-mono tabular-nums">
@@ -2490,7 +2490,7 @@ export default function SalesAnalysisDashboard({
           </div>
           <div className="mt-3 text-right min-w-0">
             <span className="text-sm font-bold text-amber-400 font-mono tabular-nums block break-words">
-              {formatMax2(stats.averageInvoiceVal)} <span className="text-[10px] text-slate-400 font-sans">ریال</span>
+              <span dir="ltr" className="inline-block">{formatMax2(stats.averageInvoiceVal)}</span> <span className="text-[10px] text-slate-400 font-sans">ریال</span>
             </span>
             <div className="flex items-center justify-between gap-2 mt-1">
               <span className="text-[10px] text-slate-500">متوسط سبد خرید</span>

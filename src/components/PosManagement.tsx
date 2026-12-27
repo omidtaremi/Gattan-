@@ -4011,39 +4011,45 @@ export default function PosManagement({
         >
           <div className="space-y-4 text-right text-xs" dir="rtl">
             {/* Summary Cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">مشتری</div>
-                <div className="font-bold text-slate-900 dark:text-white mt-0.5">{detailInvoice.customerName}</div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 min-w-0">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">مشتری</div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5 truncate">{detailInvoice.customerName}</div>
                 {detailInvoice.customerPhone && (
-                  <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400" dir="ltr">
+                  <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 truncate" dir="ltr">
                     {toPersianDigits(detailInvoice.customerPhone)}
                   </div>
                 )}
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">جمع خالص فاکتور</div>
-                <div className="font-mono font-black text-emerald-600 dark:text-emerald-300 text-sm mt-0.5">
-                  {formatWithCommas(detailInvoice.netTotal)} ریال
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 min-w-0">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">جمع خالص فاکتور</div>
+                <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                  <span dir="ltr" className="font-mono font-black tabular-nums break-words text-emerald-600 dark:text-emerald-300 text-xs sm:text-sm">
+                    {formatWithCommas(detailInvoice.netTotal)}
+                  </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                  تخفیف: {formatWithCommas(detailInvoice.discountTotal)} · مالیات: {formatWithCommas(detailInvoice.vatTotal)}
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 break-words">
+                  تخفیف: <span dir="ltr" className="font-mono tabular-nums inline-block">{formatWithCommas(detailInvoice.discountTotal)}</span> · مالیات: <span dir="ltr" className="font-mono tabular-nums inline-block">{formatWithCommas(detailInvoice.vatTotal)}</span>
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">بهای تمام‌شده ثبت‌شده</div>
-                <div className="font-mono font-bold text-amber-600 dark:text-amber-300 text-sm mt-0.5">
-                  {formatWithCommas(detailInvoice.totalCogsRial || 0)} ریال
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 min-w-0">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">بهای تمام‌شده ثبت‌شده</div>
+                <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                  <span dir="ltr" className="font-mono font-bold tabular-nums break-words text-amber-600 dark:text-amber-300 text-xs sm:text-sm">
+                    {formatWithCommas(detailInvoice.totalCogsRial || 0)}
+                  </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
                 </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                   خروج انبار: {detailInvoice.warehouseExitPosted ? 'ثبت شده' : 'ثبت‌نشده'}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">اسناد حسابداری</div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 min-w-0">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">اسناد حسابداری</div>
                 <div className="space-y-0.5 mt-0.5 font-mono text-[10.5px]">
-                  <div className="text-slate-700 dark:text-slate-200">فروش: {detailInvoice.saleVoucherNo || 'ثبت‌نشده'}</div>
-                  <div className="text-slate-700 dark:text-slate-200">COGS: {detailInvoice.cogsVoucherNo || 'ثبت‌نشده'}</div>
+                  <div className="text-slate-700 dark:text-slate-200 truncate">فروش: {detailInvoice.saleVoucherNo || 'ثبت‌نشده'}</div>
+                  <div className="text-slate-700 dark:text-slate-200 truncate">COGS: {detailInvoice.cogsVoucherNo || 'ثبت‌نشده'}</div>
                 </div>
               </div>
             </div>

@@ -522,12 +522,72 @@ export interface AccPostingRule {
   updatedAt: string;
 }
 
+export type AccAssetCostScope = 'department' | 'shared_production' | 'administrative';
+export type AccAssetDisposalType = 'sale' | 'scrap' | 'loss';
+export type AccAssetDepreciationMethod = 'straight_line' | 'declining_balance';
+export type AccAssetEventType =
+  | 'acquisition'
+  | 'improvement'
+  | 'transfer'
+  | 'depreciation'
+  | 'revaluation'
+  | 'pause'
+  | 'resume'
+  | 'disposal'
+  | 'scrap';
+
+export interface AccAssetCostAllocation {
+  scope: AccAssetCostScope;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  percent: number;
+}
+
+export interface AccFixedAssetCategory {
+  id: string;
+  branchId: string;
+  code: string;
+  title: string;
+  defaultMethod: AccAssetDepreciationMethod;
+  defaultUsefulLifeMonths: number;
+  defaultRatePercent?: number | null;
+  defaultAssetAccountId?: string | null;
+  defaultAccumDepAccountId?: string | null;
+  defaultDepExpenseAccountId?: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccFixedAssetEvent {
+  id: string;
+  branchId: string;
+  assetId: string;
+  eventType: AccAssetEventType;
+  eventDate: string;
+  amountRial: number;
+  fromCostScope?: AccAssetCostScope | null;
+  toCostScope?: AccAssetCostScope | null;
+  fromDeptId?: string | null;
+  toDeptId?: string | null;
+  voucherId?: string | null;
+  voucherNo?: string | null;
+  description: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface AccFixedAsset {
   id: string;
   branchId: string;
   assetCode: string;
+  assetTag?: string | null;
   title: string;
   category: string;
+  categoryId?: string | null;
+  serialNumber?: string | null;
+  brandModel?: string | null;
+  locationText?: string | null;
   acquisitionDate: string;
   acquisitionCost: number;
   salvageValue: number;
@@ -537,18 +597,321 @@ export interface AccFixedAsset {
   assetAccountId?: string | null;
   accumulatedDepAccountId?: string | null;
   depExpenseAccountId?: string | null;
+  costScope: AccAssetCostScope;
+  departmentId?: string | null;
+  costAllocations?: AccAssetCostAllocation[];
+  purchaseInvoiceId?: string | null;
+  supplierId?: string | null;
+  acquisitionVoucherId?: string | null;
+  isDepreciationPaused?: boolean;
+  pauseReason?: string | null;
   location?: string | null;
   costCenter?: string | null;
-  status: 'active' | 'disposed' | 'under_review' | 'fully_depreciated';
+  status: AccAssetStatus;
   accumulatedDepreciation: number;
   disposalDate?: string | null;
   disposalAmount?: number | null;
-  notes?: string | null;
+  disposalType?: AccAssetDisposalType | null;
+  disposalProceedsRial?: number | null;
+  disposalGainLossRial?: number | null;
+  disposalVoucherId?: string | null;
+  disposalNotes?: string | null;
   approvedRuleBy?: string | null;
   approvedRuleAt?: string | null;
+  notes?: string | null;
   createdBy?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export const ACC_ASSET_COST_SCOPE_LABELS_FA: Record<AccAssetCostScope, string> = {
+  department: 'دپارتمان تولیدی / فروش',
+  shared_production: 'تولیدی مشترک',
+  administrative: 'بخش اداری',
+};
+
+export const ACC_ASSET_STATUS_LABELS_FA: Record<AccAssetStatus, string> = {
+  active: 'فعال',
+  paused: 'متوقف‌شده',
+  fully_depreciated: 'کاملاً مستهلک',
+  disposed: 'واگذار / فروخته‌شده',
+  scrapped: 'اسقاط‌شده',
+  under_review: 'در حال بررسی',
+};
+
+export const ACC_ASSET_DISPOSAL_LABELS_FA: Record<AccAssetDisposalType, string> = {
+  sale: 'فروش دارایی',
+  scrap: 'اسقاط / اوراق',
+  loss: 'مفقودی / از بین رفتن',
+};
+
+export const ACC_ASSET_EVENT_LABELS_FA: Record<AccAssetEventType, string> = {
+  acquisition: 'تحصیل / ثبت اولیه',
+  improvement: 'اضافات و بهسازی',
+  transfer: 'انتقال بخش / محل',
+  depreciation: 'ثبت استهلاک',
+  revaluation: 'تجدید ارزیابی',
+  pause: 'توقف استهلاک',
+  resume: 'ازسرگیری استهلاک',
+  disposal: 'واگذاری / فروش',
+  scrap: 'اسقاط دارایی',
+};
+
+export const ACC_ASSET_METHOD_LABELS_FA: Record<AccAssetDepreciationMethod, string> = {
+  straight_line: 'خط مستقیم (ماده ۱۴۹)',
+  declining_balance: 'نزولی (درصدی)',
+};
+
+export const DEFAULT_ARTICLE_149_CATEGORIES: ReadonlyArray<{
+  code: string;
+  title: string;
+  defaultMethod: AccAssetDepreciationMethod;
+  defaultUsefulLifeMonths: number;
+  defaultRatePercent: number | null;
+}> = [
+  {
+    code: 'BLD',
+    title: 'ساختمان و تأسیسات',
+    defaultMethod: 'straight_line',
+    defaultUsefulLifeMonths: 300, // 25 years
+    defaultRatePercent: 4,
+  },
+  {
+    code: 'MCH',
+    title: 'ماشین‌آلات و تجهیزات تولید',
+    defaultMethod: 'straight_line',
+    defaultUsefulLifeMonths: 96, // 8 years
+    defaultRatePercent: 12.5,
+  },
+  {
+    code: 'FRN',
+    title: 'اثاثیه، منصوبات و دکوراسیون',
+    defaultMethod: 'straight_line',
+    defaultUsefulLifeMonths: 60, // 5 years
+    defaultRatePercent: 20,
+  },
+  {
+    code: 'VEH',
+    title: 'وسایل نقلیه',
+    defaultMethod: 'declining_balance',
+    defaultUsefulLifeMonths: 60, // 5 years
+    defaultRatePercent: 25,
+  },
+  {
+    code: 'IT',
+    title: 'تجهیزات رایانه‌ای، POS و نرم‌افزار',
+    defaultMethod: 'straight_line',
+    defaultUsefulLifeMonths: 36, // 3 years
+    defaultRatePercent: 33.33,
+  },
+];
+
+export function normalizeBranchTagCode(branchId: string): string {
+  const clean = String(branchId || 'branch-1').trim().toLowerCase();
+  const m = clean.match(/^branch[-_]?(\d+)$/);
+  if (m) return `B${m[1]}`;
+  const alnum = clean.replace(/[^a-z0-9]/g, '').toUpperCase().slice(0, 4);
+  return alnum || 'B1';
+}
+
+export function formatFixedAssetTag(branchId: string, groupCode: string, seq: number): string {
+  const bCode = normalizeBranchTagCode(branchId);
+  const gCode = String(groupCode || 'GEN')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6) || 'GEN';
+  const s = String(Math.max(1, Math.round(seq))).padStart(4, '0');
+  return `${bCode}-${gCode}-${s}`;
+}
+
+export function formatCostCenterKey(
+  scope: AccAssetCostScope,
+  departmentId?: string | null
+): string {
+  if (scope === 'shared_production') return 'shared_production';
+  if (scope === 'administrative') return 'administrative';
+  const d = String(departmentId || '').trim();
+  return d ? `dept:${d}` : 'department';
+}
+
+/**
+ * Normalizes optional percentage split rows. Returns empty array if none provided.
+ * Throws if invalid percents or sum differs from 100 (tolerance 0.01).
+ */
+export function normalizeAssetCostAllocations(
+  raw: AccAssetCostAllocation[] | undefined | null
+): AccAssetCostAllocation[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const cleaned: AccAssetCostAllocation[] = [];
+  for (const row of raw) {
+    const scope: AccAssetCostScope =
+      row.scope === 'shared_production' || row.scope === 'administrative' ? row.scope : 'department';
+    const pct = Number(row.percent);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      throw new Error('درصد هر ردیف تسهیم هزینه باید بین ۰ تا ۱۰۰ باشد.');
+    }
+    const deptId = scope === 'department' ? String(row.departmentId || '').trim() || null : null;
+    if (scope === 'department' && !deptId) {
+      throw new Error('برای ردیف تسهیم از نوع دپارتمان، انتخاب دپارتمان الزامی است.');
+    }
+    cleaned.push({
+      scope,
+      departmentId: deptId,
+      departmentName: row.departmentName ? String(row.departmentName).trim() : null,
+      percent: Math.round(pct * 100) / 100,
+    });
+  }
+  const sum = cleaned.reduce((s, r) => s + r.percent, 0);
+  if (Math.abs(sum - 100) > 0.05) {
+    throw new Error(`مجموع درصدهای تسهیم هزینه باید دقیقاً ۱۰۰٪ باشد (مجموع فعلی: ${sum.toFixed(2)}٪).`);
+  }
+  return cleaned;
+}
+
+/**
+ * Splits an integer Rial total across cost allocation rows using largest-remainder rounding
+ * so the sum of returned integer amounts is guaranteed to strictly equal `totalRial`.
+ */
+export function allocateRialByCostAllocations(
+  totalRial: number,
+  fallbackScope: AccAssetCostScope,
+  fallbackDeptId?: string | null,
+  allocations?: AccAssetCostAllocation[] | null
+): Array<{
+  scope: AccAssetCostScope;
+  departmentId: string | null;
+  departmentName: string | null;
+  costCenter: string;
+  percent: number;
+  amountRial: number;
+}> {
+  const safeTotal = Math.max(0, Math.round(Number(totalRial || 0)));
+  const rows =
+    Array.isArray(allocations) && allocations.length > 0
+      ? allocations
+      : [
+          {
+            scope: fallbackScope || 'department',
+            departmentId: fallbackScope === 'department' ? fallbackDeptId || null : null,
+            departmentName: null,
+            percent: 100,
+          },
+        ];
+
+  if (rows.length === 1) {
+    const r = rows[0];
+    const scope: AccAssetCostScope =
+      r.scope === 'shared_production' || r.scope === 'administrative' ? r.scope : 'department';
+    const deptId = scope === 'department' ? r.departmentId || null : null;
+    return [
+      {
+        scope,
+        departmentId: deptId,
+        departmentName: r.departmentName || null,
+        costCenter: formatCostCenterKey(scope, deptId),
+        percent: 100,
+        amountRial: safeTotal,
+      },
+    ];
+  }
+
+  const totalPct = rows.reduce((s, r) => s + Math.max(0, Number(r.percent || 0)), 0) || 100;
+  const preliminary = rows.map((r, idx) => {
+    const exact = (safeTotal * Math.max(0, Number(r.percent || 0))) / totalPct;
+    const floored = Math.floor(exact);
+    return {
+      idx,
+      row: r,
+      floored,
+      remainder: exact - floored,
+    };
+  });
+
+  let leftover = safeTotal - preliminary.reduce((s, p) => s + p.floored, 0);
+  const byRemainder = [...preliminary].sort((a, b) => b.remainder - a.remainder || a.idx - b.idx);
+  for (let i = 0; i < byRemainder.length && leftover > 0; i++) {
+    byRemainder[i].floored += 1;
+    leftover -= 1;
+  }
+
+  return preliminary.map((p) => {
+    const scope: AccAssetCostScope =
+      p.row.scope === 'shared_production' || p.row.scope === 'administrative'
+        ? p.row.scope
+        : 'department';
+    const deptId = scope === 'department' ? p.row.departmentId || null : null;
+    return {
+      scope,
+      departmentId: deptId,
+      departmentName: p.row.departmentName || null,
+      costCenter: formatCostCenterKey(scope, deptId),
+      percent: Number(p.row.percent || 0),
+      amountRial: p.floored,
+    };
+  });
+}
+
+/**
+ * Pure single-schedule monthly depreciation computation strictly from `acquisitionDate`
+ * (Iranian Standard 11 / Article 149 unified schedule).
+ */
+export function computeAssetMonthlyDepreciation(
+  asset: Pick<
+    AccFixedAsset,
+    | 'acquisitionDate'
+    | 'acquisitionCost'
+    | 'salvageValue'
+    | 'usefulLifeMonths'
+    | 'depreciationMethod'
+    | 'depreciationRatePercent'
+    | 'accumulatedDepreciation'
+    | 'status'
+    | 'isDepreciationPaused'
+  >,
+  targetJalaliYear: number,
+  targetJalaliMonth: number,
+  projectedAccumulatedOverride?: number
+): { eligible: boolean; monthlyAmount: number; skipReason?: string } {
+  if (asset.status === 'disposed' || asset.status === 'scrapped') {
+    return { eligible: false, monthlyAmount: 0, skipReason: 'واگذار/اسقاط‌شده' };
+  }
+  if (asset.isDepreciationPaused || asset.status === 'paused') {
+    return { eligible: false, monthlyAmount: 0, skipReason: 'استهلاک متوقف است' };
+  }
+  const acqMatch = String(asset.acquisitionDate || '').match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (acqMatch && targetJalaliYear > 0) {
+    const acqYear = Number(acqMatch[1]);
+    const acqMonth = Number(acqMatch[2]);
+    const acqKey = acqYear * 12 + acqMonth;
+    const tgtKey = targetJalaliYear * 12 + targetJalaliMonth;
+    if (tgtKey < acqKey) {
+      return { eligible: false, monthlyAmount: 0, skipReason: 'پیش از تاریخ خرید' };
+    }
+  }
+  const cost = Math.max(0, Math.round(Number(asset.acquisitionCost || 0)));
+  const salvage = Math.max(0, Math.round(Number(asset.salvageValue || 0)));
+  const accum = Math.max(0, Math.round(Number(projectedAccumulatedOverride ?? asset.accumulatedDepreciation ?? 0)));
+  const depreciableBase = Math.max(0, cost - salvage);
+  const remaining = Math.max(0, depreciableBase - accum);
+  if (remaining <= 0) {
+    return { eligible: false, monthlyAmount: 0, skipReason: 'کاملاً مستهلک' };
+  }
+  const life = Math.max(1, Math.round(Number(asset.usefulLifeMonths || 60)));
+  let rawMonthly = 0;
+  if (asset.depreciationMethod === 'declining_balance') {
+    const bookValue = Math.max(0, cost - accum);
+    const ratePct = Number(asset.depreciationRatePercent || 0);
+    if (ratePct > 0) {
+      rawMonthly = Math.round((bookValue * (ratePct / 100)) / 12);
+    } else {
+      rawMonthly = Math.round(bookValue * (2 / life));
+    }
+  } else {
+    rawMonthly = Math.round(depreciableBase / life);
+  }
+  const monthly = Math.min(remaining, Math.max(0, rawMonthly));
+  return { eligible: monthly > 0, monthlyAmount: monthly };
 }
 
 export interface AccAuditLogEntry {
@@ -1088,8 +1451,8 @@ export interface AccExternalPostLink {
   lastCheckedAt: string;
 }
 
-export type AccDepreciationMethod = 'straight_line';
-export type AccAssetStatus = 'active' | 'fully_depreciated' | 'disposed' | 'under_review';
+export type AccDepreciationMethod = 'straight_line' | 'declining_balance';
+export type AccAssetStatus = 'active' | 'paused' | 'fully_depreciated' | 'disposed' | 'scrapped' | 'under_review';
 
 export interface AccDepreciationRun {
   id: string;
@@ -1098,8 +1461,10 @@ export interface AccDepreciationRun {
   assetId: string;
   assetCode: string;
   assetTitle: string;
+  jalaliYear?: number;
   jalaliMonth: number; // 1..12
   depreciationAmount: number;
+  costAllocations?: AccAssetCostAllocation[];
   journalVoucherId: string;
   journalVoucherNo: string;
   postedBy: string;

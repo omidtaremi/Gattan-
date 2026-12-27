@@ -748,27 +748,27 @@ export default function OnlineStoreAdmin({
         <div className="space-y-4">
           {/* KPI Row */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
-              <div className="text-xs text-zinc-500">سفارش‌های جدید / منتظر</div>
-              <div className="text-2xl font-bold text-sky-600 mt-1 tabular-nums">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 min-w-0">
+              <div className="text-xs text-zinc-500 truncate">سفارش‌های جدید / منتظر</div>
+              <div dir="ltr" className="text-xl sm:text-2xl font-bold text-sky-600 mt-1 tabular-nums text-right">
                 {toFaDigits(orderStats.newCount)}
               </div>
             </div>
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
-              <div className="text-xs text-zinc-500">در حال آماده‌سازی</div>
-              <div className="text-2xl font-bold text-violet-600 mt-1 tabular-nums">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 min-w-0">
+              <div className="text-xs text-zinc-500 truncate">در حال آماده‌سازی</div>
+              <div dir="ltr" className="text-xl sm:text-2xl font-bold text-violet-600 mt-1 tabular-nums text-right">
                 {toFaDigits(orderStats.prepCount)}
               </div>
             </div>
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
-              <div className="text-xs text-zinc-500">در مسیر ارسال (پیک)</div>
-              <div className="text-2xl font-bold text-orange-600 mt-1 tabular-nums">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 min-w-0">
+              <div className="text-xs text-zinc-500 truncate">در مسیر ارسال (پیک)</div>
+              <div dir="ltr" className="text-xl sm:text-2xl font-bold text-orange-600 mt-1 tabular-nums text-right">
                 {toFaDigits(orderStats.deliveryCount)}
               </div>
             </div>
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
-              <div className="text-xs text-zinc-500">فروش آنلاین تسویه‌شده</div>
-              <div className="text-lg font-bold text-emerald-600 mt-1 tabular-nums">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 min-w-0">
+              <div className="text-xs text-zinc-500 truncate">فروش آنلاین تسویه‌شده</div>
+              <div dir="ltr" className="text-sm sm:text-base font-bold text-emerald-600 mt-1 font-mono tabular-nums break-words text-right">
                 {formatMoneyFa(orderStats.paidRevenueRial, currencyMode)}
               </div>
             </div>

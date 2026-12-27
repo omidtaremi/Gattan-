@@ -17,6 +17,7 @@ import {
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString 
 } from '../utils/persianUtils';
 import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
+import { exportRowsToExcel } from '../utils/tableIoUtils';
 import CustomerProductionOrders from './CustomerProductionOrders';
 import CrmAnalyticsPanel from './CrmAnalyticsPanel';
 import SmsManagementPanel from './SmsManagementPanel';
@@ -1052,7 +1053,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
       c.status === 'blocked' ? 'مسدود' : (c.isActive ? 'فعال' : 'غیرفعال')
     ]);
 
-    downloadCSV(`Customers_List_${activePeriodId}_${new Date().toISOString().slice(0, 10)}.csv`, headers, rows);
+    const exportObjects = rows.map((rowArr) =>
+      Object.fromEntries(headers.map((h, i) => [h, rowArr[i]]))
+    );
+    void exportRowsToExcel(
+      exportObjects,
+      'مشتریان',
+      `Customers_List_${activePeriodId}_${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
   };
 
   const handlePrintList = () => {
@@ -1299,15 +1307,15 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
             <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800/80 min-w-0">
               <span className="text-[11px] text-cyan-400 block mb-1 truncate">مجموع سقف اعتبار ریالی</span>
               <div className="flex flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 min-w-0">
-                <span className="text-xs sm:text-[13px] md:text-sm font-black text-cyan-400 font-mono tabular-nums tracking-tight break-words">{formatWithCommas(stats.totalCredit)}</span>
+                <span dir="ltr" className="text-xs sm:text-[13px] md:text-sm font-black text-cyan-400 font-mono tabular-nums tracking-tight break-words inline-block">{formatWithCommas(stats.totalCredit)}</span>
                 <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
 
             <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800/80 min-w-0">
               <span className="text-[11px] text-amber-400 block mb-1 truncate">تفکیک حضوری / آنلاین</span>
-              <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-                <span className="text-sm font-black text-amber-300 font-mono tabular-nums">
+              <div className="flex flex-wrap items-baseline justify-between gap-1.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-amber-300 font-mono tabular-nums inline-block">
                   {toPersianDigits(customers.filter((c) => c.accountingCode?.trim()).length)} / {toPersianDigits(customers.length)}
                 </span>
                 <span className="text-[10px] text-slate-500 shrink-0">دارای تفصیلی</span>

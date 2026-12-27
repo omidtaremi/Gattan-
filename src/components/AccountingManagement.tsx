@@ -87,6 +87,7 @@ import { AccountingAssetsTaxPanel } from './accounting/AccountingAssetsTaxPanel'
 import { AccountingReconciliationPanel } from './accounting/AccountingReconciliationPanel';
 import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
 import { VatAndPayrollControlPanel } from './accounting/VatAndPayrollControlPanel';
+import { FixedAssetsWorkspace } from './accounting/fixed-assets/FixedAssetsWorkspace';
 import { DocumentNumberingSettingsPanel } from './erp/DocumentNumberingSettingsPanel';
 
 type AccountingTabId =
@@ -94,6 +95,7 @@ type AccountingTabId =
   | 'coa'
   | 'vouchers'
   | 'reports'
+  | 'fixed_assets'
   | 'inventory_waste_cogs'
   | 'reconciliation'
   | 'settings';
@@ -325,6 +327,7 @@ export default function AccountingManagement({
                 badge: overview?.counts.vouchersPending ? toPersianDigits(overview.counts.vouchersPending) : undefined,
               },
               { id: 'reports', label: 'گزارش‌ها و دفاتر', icon: <BarChart3 className="w-4 h-4" /> },
+              { id: 'fixed_assets', label: 'دارایی‌های ثابت', icon: <Building2 className="w-4 h-4" /> },
               { id: 'inventory_waste_cogs', label: 'FIFO، ضایعات و بهای تمام‌شده', icon: <Boxes className="w-4 h-4" /> },
               { id: 'reconciliation', label: 'مغایرت‌گیری جامع', icon: <GitCompare className="w-4 h-4" /> },
               { id: 'settings', label: 'تنظیمات', icon: <Settings className="w-4 h-4" /> },
@@ -512,7 +515,19 @@ export default function AccountingManagement({
           />
         )}
 
-        {/* TAB 5: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
+        {/* TAB 5: DEDICATED FIXED ASSETS & DEPRECIATION (STD 11 / ARTICLE 149) */}
+        {activeTab === 'fixed_assets' && (
+          <FixedAssetsWorkspace
+            db={db}
+            activeBranchId={activeBranchId}
+            activePeriodId={activePeriodId}
+            accounts={accounts}
+            canApprove={canApprove}
+            onRefreshAccounting={loadAll}
+          />
+        )}
+
+        {/* TAB 6: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
         {activeTab === 'inventory_waste_cogs' && (
           <InventoryWasteCogsPanel
             db={db}
@@ -542,7 +557,7 @@ export default function AccountingManagement({
                 { id: 'period_close' as const, label: 'کنترل دوره، Cutover و بستن حساب', icon: <Lock className="w-3.5 h-3.5" /> },
                 { id: 'numbering' as const, label: 'شماره‌گذاری یکتا اسناد', icon: <Hash className="w-3.5 h-3.5" /> },
                 { id: 'vat_payroll' as const, label: 'مالیات کالاها (VAT) و تسویه حقوق', icon: <Percent className="w-3.5 h-3.5" /> },
-                { id: 'assets_tax' as const, label: 'تنظیمات مالیات دوره و دارایی ثابت', icon: <Building2 className="w-3.5 h-3.5" /> },
+                { id: 'assets_tax' as const, label: 'تنظیمات مالیات و ارزش افزوده دوره', icon: <Percent className="w-3.5 h-3.5" /> },
                 { id: 'mapping' as const, label: 'نگاشت حساب‌ها و مرجعیت منابع', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
                 { id: 'bridges' as const, label: 'پل‌های انتقال سند (سامان / سپیدار / ERP)', icon: <GitMerge className="w-3.5 h-3.5" /> },
               ].map((st) => (
@@ -615,6 +630,7 @@ export default function AccountingManagement({
                 activePeriodId={activePeriodId}
                 accounts={accounts}
                 canApprove={canApprove}
+                defaultSection="tax"
                 onRefreshAccounting={loadAll}
               />
             )}

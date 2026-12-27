@@ -1670,7 +1670,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
             </div>
 
             {/* Receipt Channel Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -1680,19 +1680,19 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                     docs: report.receiptsSummary.cashDocs,
                   })
                 }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer min-w-0"
               >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <Banknote className="w-3.5 h-3.5" />
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Banknote className="w-3.5 h-3.5 shrink-0" />
                     نقدی
                   </span>
-                  <span className="font-mono">{fmtCount(report.receiptsSummary.cashCount)} سند</span>
+                  <span className="font-mono shrink-0">{fmtCount(report.receiptsSummary.cashCount)} سند</span>
                 </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                <div dir="ltr" className="mt-2 text-sm sm:text-base font-black font-mono tabular-nums break-words text-right text-slate-900 dark:text-slate-100">
                   {fmtRial(report.receiptsSummary.cashRial)}
                 </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   مشاهده دریافت‌های نقدی
                 </div>
               </button>
@@ -1706,19 +1706,19 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                     docs: report.receiptsSummary.posDocs,
                   })
                 }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer min-w-0"
               >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <CreditCard className="w-3.5 h-3.5" />
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <CreditCard className="w-3.5 h-3.5 shrink-0" />
                     کارت‌خوان (کل)
                   </span>
-                  <span className="font-mono">{fmtCount(report.receiptsSummary.posTotalCount)} سند</span>
+                  <span className="font-mono shrink-0">{fmtCount(report.receiptsSummary.posTotalCount)} سند</span>
                 </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                <div dir="ltr" className="mt-2 text-sm sm:text-base font-black font-mono tabular-nums break-words text-right text-slate-900 dark:text-slate-100">
                   {fmtRial(report.receiptsSummary.posTotalRial)}
                 </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   {fmtCount(report.receiptsSummary.posByDevice.length)} دستگاه فعال در این روز
                 </div>
               </button>
@@ -1732,19 +1732,19 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                     docs: report.receiptsSummary.bankDocs,
                   })
                 }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer min-w-0"
               >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <Landmark className="w-3.5 h-3.5" />
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Landmark className="w-3.5 h-3.5 shrink-0" />
                     حواله یا واریز بانکی
                   </span>
-                  <span className="font-mono">{fmtCount(report.receiptsSummary.bankTransferCount)} سند</span>
+                  <span className="font-mono shrink-0">{fmtCount(report.receiptsSummary.bankTransferCount)} سند</span>
                 </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                <div dir="ltr" className="mt-2 text-sm sm:text-base font-black font-mono tabular-nums break-words text-right text-slate-900 dark:text-slate-100">
                   {fmtRial(report.receiptsSummary.bankTransferRial)}
                 </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   مشاهده واریزهای بانکی
                 </div>
               </button>
@@ -1758,16 +1758,16 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                     docs: report.receiptsSummary.otherDocs,
                   })
                 }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer min-w-0"
               >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span>سایر روش‌های شناسایی‌شده</span>
-                  <span className="font-mono">{fmtCount(report.receiptsSummary.otherIdentifiedCount)} سند</span>
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="truncate">سایر روش‌های شناسایی‌شده</span>
+                  <span className="font-mono shrink-0">{fmtCount(report.receiptsSummary.otherIdentifiedCount)} سند</span>
                 </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                <div dir="ltr" className="mt-2 text-sm sm:text-base font-black font-mono tabular-nums break-words text-right text-slate-900 dark:text-slate-100">
                   {fmtRial(report.receiptsSummary.otherIdentifiedRial)}
                 </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   تخفیف نقدی / سایر اسناد
                 </div>
               </button>
@@ -2040,49 +2040,49 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                               {box.bankDepositIncludedInPaymentsNote}
                             </div>
                           </div>
-                          <span className="font-mono font-bold tabular-nums text-rose-700 dark:text-rose-300 whitespace-nowrap">
+                          <span dir="ltr" className="font-mono font-bold tabular-nums text-rose-700 dark:text-rose-300 break-words">
                             −{fmtRial(box.cashPaymentsRial)}
                           </span>
                         </div>
 
                         {/* Handed Over */}
-                        <div className="flex items-center justify-between gap-2 py-1.5 border-b border-slate-200/70 dark:border-slate-800/70">
-                          <span className="font-bold text-slate-700 dark:text-slate-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-slate-200/70 dark:border-slate-800/70">
+                          <span className="font-bold text-slate-700 dark:text-slate-200 min-w-0">
                             − مبلغ تحویل‌شده به صندوق‌دار یا مدیر (ورودی دستی)
                           </span>
-                          <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          <span dir="ltr" className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 break-words">
                             −{fmtRial(box.handedOverRial)}
                           </span>
                         </div>
 
                         {/* Computed Closing */}
-                        <div className="flex items-center justify-between gap-2 py-2 px-3 rounded-lg bg-slate-100/90 dark:bg-slate-800/80">
-                          <span className="font-black text-slate-900 dark:text-slate-100">
+                        <div className="flex flex-wrap items-center justify-between gap-2 py-2 px-3 rounded-lg bg-slate-100/90 dark:bg-slate-800/80">
+                          <span className="font-black text-slate-900 dark:text-slate-100 min-w-0">
                             = مانده نقدی محاسباتی پایان روز
                           </span>
-                          <span className="font-mono text-sm font-black tabular-nums text-slate-950 dark:text-white whitespace-nowrap">
+                          <span dir="ltr" className="font-mono text-sm font-black tabular-nums text-slate-950 dark:text-white break-words">
                             {fmtRial(box.computedClosingRial)}
                           </span>
                         </div>
 
                         {/* Actual Physical Count */}
-                        <div className="flex items-center justify-between gap-2 py-1.5 border-b border-slate-200/70 dark:border-slate-800/70">
-                          <span className="font-bold text-slate-700 dark:text-slate-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-slate-200/70 dark:border-slate-800/70">
+                          <span className="font-bold text-slate-700 dark:text-slate-200 min-w-0">
                             شمارش واقعی پایان روز (ورودی دستی کاربر)
                           </span>
-                          <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          <span dir="ltr" className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 break-words">
                             {box.actualCountRial !== null ? fmtRial(box.actualCountRial) : 'ثبت نشده'}
                           </span>
                         </div>
 
                         {/* Variance */}
-                        <div className="flex items-center justify-between gap-2 pt-1">
-                          <span className="font-bold text-slate-700 dark:text-slate-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="font-bold text-slate-700 dark:text-slate-200 min-w-0">
                             اختلاف شمارش واقعی با مانده محاسباتی
                           </span>
                           <span className={`inline-flex items-center gap-1.5 font-mono font-black tabular-nums ${varianceState.cls}`}>
                             {varianceState.icon}
-                            <span>{varianceState.label}</span>
+                            <span dir="ltr">{varianceState.label}</span>
                           </span>
                         </div>
 
@@ -2182,10 +2182,10 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
 
               {/* Live KPI Summary Bar */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت دستگاه‌های پوز (POS)</div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 min-w-0">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">مغایرت دستگاه‌های پوز (POS)</div>
                   <div
-                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                    className={`mt-1 font-mono text-sm font-black tabular-nums break-words ${
                       liveReconStats.posVarianceTotal === null
                         ? 'text-slate-500 dark:text-slate-400'
                         : liveReconStats.posVarianceTotal === 0
@@ -2197,17 +2197,17 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       ? 'ثبت نشده'
                       : liveReconStats.posVarianceTotal === 0
                       ? '۰ ریال (تطبیق کامل)'
-                      : fmtSignedRial(liveReconStats.posVarianceTotal)}
+                      : <span dir="ltr" className="inline-block">{fmtSignedRial(liveReconStats.posVarianceTotal)}</span>}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    سپیدار: {fmtRial(liveReconStats.posSystemTotal)}
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums break-words">
+                    سپیدار: <span dir="ltr" className="font-mono inline-block">{fmtRial(liveReconStats.posSystemTotal)}</span>
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت واریز بانکی / کارت‌به‌کارت</div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 min-w-0">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">مغایرت واریز بانکی / کارت‌به‌کارت</div>
                   <div
-                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                    className={`mt-1 font-mono text-sm font-black tabular-nums break-words ${
                       liveReconStats.bankVariance === null
                         ? 'text-slate-500 dark:text-slate-400'
                         : liveReconStats.bankVariance === 0
@@ -2219,17 +2219,17 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       ? 'ثبت نشده'
                       : liveReconStats.bankVariance === 0
                       ? '۰ ریال (تطبیق کامل)'
-                      : fmtSignedRial(liveReconStats.bankVariance)}
+                      : <span dir="ltr" className="inline-block">{fmtSignedRial(liveReconStats.bankVariance)}</span>}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    سپیدار: {fmtRial(liveReconStats.bankSystem)}
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums break-words">
+                    سپیدار: <span dir="ltr" className="font-mono inline-block">{fmtRial(liveReconStats.bankSystem)}</span>
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت نقدی آخر وقت صندوق‌ها</div>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 min-w-0">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">مغایرت نقدی آخر وقت صندوق‌ها</div>
                   <div
-                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                    className={`mt-1 font-mono text-sm font-black tabular-nums break-words ${
                       liveReconStats.cashVarianceTotal === null
                         ? 'text-slate-500 dark:text-slate-400'
                         : liveReconStats.cashVarianceTotal === 0
@@ -2241,15 +2241,15 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       ? 'ثبت نشده'
                       : liveReconStats.cashVarianceTotal === 0
                       ? '۰ ریال (تطبیق کامل)'
-                      : fmtSignedRial(liveReconStats.cashVarianceTotal)}
+                      : <span dir="ltr" className="inline-block">{fmtSignedRial(liveReconStats.cashVarianceTotal)}</span>}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    مانده محاسباتی: {fmtRial(liveReconStats.cashExpectedTotal)}
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums break-words">
+                    مانده محاسباتی: <span dir="ltr" className="font-mono inline-block">{fmtRial(liveReconStats.cashExpectedTotal)}</span>
                   </div>
                 </div>
 
                 <div
-                  className={`rounded-xl border p-3 ${
+                  className={`rounded-xl border p-3 min-w-0 ${
                     liveReconStats.totalVariance === null
                       ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20'
                       : liveReconStats.totalVariance === 0
@@ -2257,9 +2257,9 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       : 'border-rose-200 dark:border-rose-800/60 bg-rose-50/60 dark:bg-rose-950/25'
                   }`}
                 >
-                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">جمع کل مغایرت روزانه</div>
+                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 truncate">جمع کل مغایرت روزانه</div>
                   <div
-                    className={`mt-1 font-mono text-base font-black tabular-nums ${
+                    className={`mt-1 font-mono text-sm sm:text-base font-black tabular-nums break-words ${
                       liveReconStats.totalVariance === null
                         ? 'text-amber-700 dark:text-amber-300'
                         : liveReconStats.totalVariance === 0
@@ -2271,10 +2271,18 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       ? 'در انتظار ثبت مبالغ واقعی'
                       : liveReconStats.totalVariance === 0
                       ? '۰ ریال · تطبیق کامل روز'
-                      : `${fmtSignedRial(liveReconStats.totalVariance)} (${liveReconStats.totalVariance > 0 ? 'اضافه' : 'کسری'})`}
+                      : (
+                        <span className="inline-flex flex-wrap items-baseline gap-1">
+                          <span dir="ltr" className="inline-block">{fmtSignedRial(liveReconStats.totalVariance)}</span>
+                          <span className="font-sans text-xs">({liveReconStats.totalVariance > 0 ? 'اضافه' : 'کسری'})</span>
+                        </span>
+                      )}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    جمع واقعی ثبت‌شده: {liveReconStats.totalActual !== null ? fmtRial(liveReconStats.totalActual) : '—'}
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums break-words">
+                    جمع واقعی ثبت‌شده:{' '}
+                    {liveReconStats.totalActual !== null ? (
+                      <span dir="ltr" className="font-mono inline-block">{fmtRial(liveReconStats.totalActual)}</span>
+                    ) : '—'}
                   </div>
                 </div>
               </div>

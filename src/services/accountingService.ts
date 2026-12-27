@@ -768,21 +768,163 @@ export async function postErpBridgeBatchApi(
   });
 }
 
-export async function fetchFixedAssets(branchId?: string) {
-  return apiFetch<{ ok: boolean; assets: AccFixedAsset[] }>('/api/accounting/assets', { branchId });
+export interface FixedAssetsQueryFilters {
+  categoryId?: string;
+  status?: string;
+  costScope?: string;
+  departmentId?: string;
+  search?: string;
+}
+
+export async function fetchFixedAssetCategories(branchId?: string) {
+  return apiFetch<{ ok: boolean; categories: import('../shared/accounting').AccFixedAssetCategory[] }>(
+    '/api/accounting/assets/categories',
+    { branchId }
+  );
+}
+
+export async function saveFixedAssetCategoryApi(payload: any, branchId?: string) {
+  return apiFetch<{ ok: boolean; category: import('../shared/accounting').AccFixedAssetCategory }>(
+    '/api/accounting/assets/categories',
+    { method: 'POST', body: payload, branchId }
+  );
+}
+
+export async function seedDefaultFixedAssetCategoriesApi(branchId?: string) {
+  return apiFetch<{
+    ok: boolean;
+    categories: import('../shared/accounting').AccFixedAssetCategory[];
+    createdCount: number;
+  }>('/api/accounting/assets/categories/seed-defaults', { method: 'POST', branchId });
+}
+
+export async function suggestNextAssetTagApi(categoryId?: string, branchId?: string) {
+  return apiFetch<{ ok: boolean; assetTag: string }>(
+    `/api/accounting/assets/suggest-tag${qs({ categoryId })}`,
+    { branchId }
+  );
+}
+
+export async function fetchFixedAssets(branchId?: string, filters?: FixedAssetsQueryFilters) {
+  return apiFetch<{ ok: boolean; assets: AccFixedAsset[] }>(
+    `/api/accounting/assets${qs({
+      categoryId: filters?.categoryId,
+      status: filters?.status,
+      costScope: filters?.costScope,
+      departmentId: filters?.departmentId,
+      search: filters?.search,
+    })}`,
+    { branchId }
+  );
 }
 
 export async function saveFixedAssetApi(payload: any, branchId?: string) {
-  return apiFetch<{ ok: boolean; asset: AccFixedAsset }>('/api/accounting/assets', {
+  return apiFetch<{ ok: boolean; asset: AccFixedAsset; acquisitionVoucherNo?: string | null }>(
+    '/api/accounting/assets',
+    {
+      method: 'POST',
+      body: payload,
+      branchId,
+    }
+  );
+}
+
+export async function fetchFixedAssetCard(assetId: string, branchId?: string) {
+  return apiFetch<{
+    ok: boolean;
+    asset: AccFixedAsset;
+    category: import('../shared/accounting').AccFixedAssetCategory | null;
+    events: import('../shared/accounting').AccFixedAssetEvent[];
+    depreciationRuns: AccDepreciationRun[];
+    depreciableBase: number;
+    netBookValue: number;
+    remainingDepreciable: number;
+  }>(`/api/accounting/assets/${encodeURIComponent(assetId)}/card`, { branchId });
+}
+
+export async function recordAssetImprovementApi(
+  assetId: string,
+  payload: {
+    periodId: string;
+    eventDate: string;
+    amountRial: number;
+    counterpartyAccountId: string;
+    newUsefulLifeMonths?: number | null;
+    description?: string;
+  },
+  branchId?: string
+) {
+  return apiFetch<{ ok: boolean; asset: AccFixedAsset; journalVoucherId: string; journalVoucherNo: string }>(
+    `/api/accounting/assets/${encodeURIComponent(assetId)}/improvement`,
+    { method: 'POST', body: payload, branchId }
+  );
+}
+
+export async function transferFixedAssetApi(
+  assetId: string,
+  payload: {
+    eventDate: string;
+    costScope: import('../shared/accounting').AccAssetCostScope;
+    departmentId?: string | null;
+    costAllocations?: import('../shared/accounting').AccAssetCostAllocation[];
+    locationText?: string | null;
+    description?: string;
+  },
+  branchId?: string
+) {
+  return apiFetch<{ ok: boolean; asset: AccFixedAsset }>(
+    `/api/accounting/assets/${encodeURIComponent(assetId)}/transfer`,
+    { method: 'POST', body: payload, branchId }
+  );
+}
+
+export async function toggleFixedAssetPauseApi(
+  assetId: string,
+  payload: { paused: boolean; reason?: string; eventDate?: string },
+  branchId?: string
+) {
+  return apiFetch<{ ok: boolean; asset: AccFixedAsset }>(
+    `/api/accounting/assets/${encodeURIComponent(assetId)}/toggle-pause`,
+    { method: 'POST', body: payload, branchId }
+  );
+}
+
+export async function disposeFixedAssetApi(
+  assetId: string,
+  payload: {
+    periodId: string;
+    disposalDate: string;
+    disposalType: import('../shared/accounting').AccAssetDisposalType;
+    proceedsRial?: number;
+    proceedsAccountId?: string | null;
+    gainAccountId?: string | null;
+    lossAccountId?: string | null;
+    disposalNotes?: string | null;
+  },
+  branchId?: string
+) {
+  return apiFetch<{
+    ok: boolean;
+    asset: AccFixedAsset;
+    journalVoucherId: string;
+    journalVoucherNo: string;
+    netBookValue: number;
+    gainLossRial: number;
+  }>(`/api/accounting/assets/${encodeURIComponent(assetId)}/dispose`, {
     method: 'POST',
     body: payload,
     branchId,
   });
 }
 
-export async function fetchDepreciationData(periodId: string, jalaliMonth: number, branchId?: string) {
+export async function fetchDepreciationData(
+  periodId: string,
+  jalaliMonth: number,
+  branchId?: string,
+  jalaliYear?: number
+) {
   return apiFetch<{ ok: boolean; runs: AccDepreciationRun[]; preview: any[] }>(
-    `/api/accounting/assets/depreciation${qs({ periodId, jalaliMonth })}`,
+    `/api/accounting/assets/depreciation${qs({ periodId, jalaliMonth, jalaliYear })}`,
     { branchId }
   );
 }
@@ -791,12 +933,98 @@ export async function postMonthlyDepreciationApi(
   periodId: string,
   jalaliMonth: number,
   voucherDate: string,
+  branchId?: string,
+  jalaliYear?: number
+) {
+  return apiFetch<{
+    ok: boolean;
+    postedAssets: number;
+    totalAmount: number;
+    journalVoucherId?: string;
+    journalVoucherNo: string;
+  }>('/api/accounting/assets/depreciation/post', {
+    method: 'POST',
+    body: { periodId, jalaliMonth, voucherDate, jalaliYear },
+    branchId,
+  });
+}
+
+export async function reverseDepreciationVoucherApi(
+  periodId: string,
+  voucherId: string,
+  reason: string,
+  reversalDate?: string,
   branchId?: string
 ) {
-  return apiFetch<{ ok: boolean; postedAssets: number; totalAmount: number; journalVoucherNo: string }>(
-    '/api/accounting/assets/depreciation/post',
-    { method: 'POST', body: { periodId, jalaliMonth, voucherDate }, branchId }
+  return apiFetch<{ ok: boolean; original: AccJournalVoucher; reversal: AccJournalVoucher }>(
+    `/api/accounting/assets/depreciation/${encodeURIComponent(voucherId)}/reverse`,
+    { method: 'POST', body: { periodId, reason, reversalDate }, branchId }
   );
+}
+
+export async function fetchAnnualDepreciationSchedule(
+  periodId: string,
+  branchId?: string,
+  year?: number
+) {
+  return apiFetch<{
+    ok: boolean;
+    year: number;
+    rows: Array<{
+      assetId: string;
+      assetTag: string;
+      title: string;
+      category: string;
+      depreciationMethod: string;
+      acquisitionDate: string;
+      costScope: import('../shared/accounting').AccAssetCostScope;
+      departmentId: string | null;
+      acquisitionCost: number;
+      accumulatedDepreciation: number;
+      netBookValue: number;
+      months: Array<{ month: number; amount: number; isActual: boolean; voucherNo?: string | null }>;
+      annualTotal: number;
+    }>;
+    monthlyTotals: number[];
+    grandTotal: number;
+  }>(`/api/accounting/assets/depreciation/schedule${qs({ periodId, year })}`, { branchId });
+}
+
+export async function fetchFixedAssetsRegisterReport(
+  periodId: string,
+  branchId?: string,
+  year?: number
+) {
+  return apiFetch<{
+    ok: boolean;
+    year: number;
+    kpis: {
+      totalAssets: number;
+      activeAssets: number;
+      totalAcquisitionCost: number;
+      totalAccumulatedDepreciation: number;
+      totalNetBookValue: number;
+      periodPostedDepreciation: number;
+    };
+    assets: Array<
+      AccFixedAsset & {
+        depreciableBase: number;
+        netBookValue: number;
+        remainingDepreciable: number;
+      }
+    >;
+    costAllocationSummary: Array<{
+      costCenter: string;
+      scope: import('../shared/accounting').AccAssetCostScope;
+      departmentId: string | null;
+      assetCount: number;
+      acquisitionCost: number;
+      accumulatedDepreciation: number;
+      netBookValue: number;
+      postedPeriodDepreciation: number;
+      projectedMonthlyDepreciation: number;
+    }>;
+  }>(`/api/accounting/assets/register-report${qs({ periodId, year })}`, { branchId });
 }
 
 export async function fetchTaxSummary(

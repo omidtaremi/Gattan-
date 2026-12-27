@@ -43,6 +43,7 @@ import {
   getFinancialStatements,
   getGeneralLedger,
   getJournalBook,
+  getJournalVoucherById,
   getPeriodCloseChecklist,
   getPeriodControl,
   getTrialBalance,
@@ -72,11 +73,16 @@ import {
   voidUnpostedVoucher,
 } from './accountingRepo.ts';
 import {
+  disposeFixedAsset,
+  getAnnualDepreciationSchedule,
+  getFixedAssetCard,
+  getFixedAssetsRegisterReport,
   getReconciliationDashboard,
   getTaxSettings,
   getTaxSummaryReport,
   listDepreciationRuns,
   listExternalPostLinks,
+  listFixedAssetCategories,
   listFixedAssets,
   listSubsystemBridgeConfigs,
   postErpSubsystemBridgeBatch,
@@ -87,9 +93,15 @@ import {
   previewMonthlyDepreciation,
   previewSamanVouchersForPosting,
   previewSepidarDocumentsForPosting,
+  recordAssetImprovement,
   saveFixedAsset,
+  saveFixedAssetCategory,
   saveSubsystemBridgeConfig,
   saveTaxSettings,
+  seedDefaultFixedAssetCategories,
+  suggestNextAssetTag,
+  toggleFixedAssetPause,
+  transferFixedAsset,
   type SepidarBridgeDocKind,
 } from './accountingStage2Repo.ts';
 
@@ -813,31 +825,52 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
     }
   });
 
-  // Phase 7: Fixed Assets & Monthly Straight-Line Depreciation
-  app.get('/api/accounting/assets', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+  // Phase 7: Fixed Assets & Depreciation (Iranian Std 11 / Article 149)
+  // Static routes MUST be registered before /api/accounting/assets/:id/*
+  app.get('/api/accounting/assets/categories', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const assets = await listFixedAssets(branchOf(req));
-      res.json({ ok: true, assets });
+      const categories = await listFixedAssetCategories(branchOf(req));
+      res.json({ ok: true, categories });
     } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت لیست دارایی‌های ثابت' });
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت طبقات دارایی ثابت' });
     }
   });
 
-  app.post('/api/accounting/assets', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/accounting/assets/categories', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const asset = await saveFixedAsset(branchOf(req), req.body || {}, stage2ActorOf(req));
-      res.json({ ok: true, asset });
+      const category = await saveFixedAssetCategory(branchOf(req), req.body || {}, stage2ActorOf(req));
+      res.json({ ok: true, category });
     } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره دارایی ثابت' });
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره طبقه دارایی ثابت' });
+    }
+  });
+
+  app.post('/api/accounting/assets/categories/seed-defaults', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await seedDefaultFixedAssetCategories(branchOf(req), stage2ActorOf(req));
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ایجاد طبقات پیش‌فرض ماده ۱۴۹' });
+    }
+  });
+
+  app.get('/api/accounting/assets/suggest-tag', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const categoryId = req.query.categoryId ? String(req.query.categoryId) : undefined;
+      const assetTag = await suggestNextAssetTag(branchOf(req), categoryId);
+      res.json({ ok: true, assetTag });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در پیشنهاد کد پلاک دارایی' });
     }
   });
 
   app.get('/api/accounting/assets/depreciation', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const month = Number(req.query.jalaliMonth || 1);
+      const explicitYear = req.query.jalaliYear ? Number(req.query.jalaliYear) : undefined;
       const [runs, preview] = await Promise.all([
         listDepreciationRuns(branchOf(req), getPeriodId(req)),
-        previewMonthlyDepreciation(branchOf(req), getPeriodId(req), month),
+        previewMonthlyDepreciation(branchOf(req), getPeriodId(req), month, explicitYear),
       ]);
       res.json({ ok: true, runs, preview });
     } catch (err: any) {
@@ -849,11 +882,154 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
     try {
       const month = Number(req.body?.jalaliMonth || 1);
       const voucherDate = String(req.body?.voucherDate || '').trim();
+      const explicitYear = req.body?.jalaliYear ? Number(req.body.jalaliYear) : undefined;
       if (!voucherDate) throw new Error('تاریخ سند استهلاک الزامی است.');
-      const result = await postMonthlyDepreciation(branchOf(req), getPeriodId(req), month, voucherDate, stage2ActorOf(req));
+      const result = await postMonthlyDepreciation(
+        branchOf(req),
+        getPeriodId(req),
+        month,
+        voucherDate,
+        stage2ActorOf(req),
+        explicitYear
+      );
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت سند استهلاک ماهانه' });
+    }
+  });
+
+  app.post('/api/accounting/assets/depreciation/:voucherId/reverse', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = branchOf(req);
+      const periodId = getPeriodId(req);
+      const voucherId = String(req.params.voucherId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      const reversalDate = req.body?.reversalDate ? String(req.body.reversalDate).trim() : undefined;
+      if (!voucherId) throw new Error('شناسه سند استهلاک الزامی است.');
+      if (reason.length < 5) throw new Error('علت برگشت سند استهلاک باید حداقل ۵ کاراکتر باشد.');
+      const orig = await getJournalVoucherById(branchId, periodId, voucherId);
+      if (!orig || orig.sourceType !== 'depreciation_run') {
+        throw new Error('این سند متعلق به ماژول استهلاک دارایی ثابت نیست.');
+      }
+      const result = await reversePostedVoucher(branchId, periodId, voucherId, reason, reversalDate, req.authUser!, {
+        allowSystemLinkedReversal: true,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت سند استهلاک' });
+    }
+  });
+
+  app.get('/api/accounting/assets/depreciation/schedule', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const explicitYear = req.query.year ? Number(req.query.year) : undefined;
+      const schedule = await getAnnualDepreciationSchedule(branchOf(req), getPeriodId(req), explicitYear);
+      res.json({ ok: true, ...schedule });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه جدول استهلاک سالانه' });
+    }
+  });
+
+  app.get('/api/accounting/assets/register-report', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const explicitYear = req.query.year ? Number(req.query.year) : undefined;
+      const report = await getFixedAssetsRegisterReport(branchOf(req), getPeriodId(req), explicitYear);
+      res.json({ ok: true, ...report });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تهیه دفتر دارایی‌های ثابت' });
+    }
+  });
+
+  app.get('/api/accounting/assets', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const assets = await listFixedAssets(branchOf(req), {
+        categoryId: req.query.categoryId ? String(req.query.categoryId) : undefined,
+        status: req.query.status ? String(req.query.status) : undefined,
+        costScope: req.query.costScope ? String(req.query.costScope) : undefined,
+        departmentId: req.query.departmentId ? String(req.query.departmentId) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+      });
+      res.json({ ok: true, assets });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت لیست دارایی‌های ثابت' });
+    }
+  });
+
+  app.post('/api/accounting/assets', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const saved = await saveFixedAsset(branchOf(req), req.body || {}, stage2ActorOf(req));
+      res.json({
+        ok: true,
+        asset: saved.asset,
+        acquisitionVoucherNo: saved.acquisitionVoucherNo || null,
+      });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره دارایی ثابت' });
+    }
+  });
+
+  app.get('/api/accounting/assets/:id/card', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const card = await getFixedAssetCard(branchOf(req), String(req.params.id));
+      res.json({ ok: true, ...card });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت کارت دارایی ثابت' });
+    }
+  });
+
+  app.post('/api/accounting/assets/:id/improvement', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await recordAssetImprovement(
+        branchOf(req),
+        String(req.params.id),
+        { ...(req.body || {}), periodId: getPeriodId(req) },
+        stage2ActorOf(req)
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت اضافات و بهسازی دارایی' });
+    }
+  });
+
+  app.post('/api/accounting/assets/:id/transfer', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const asset = await transferFixedAsset(
+        branchOf(req),
+        String(req.params.id),
+        req.body || {},
+        stage2ActorOf(req)
+      );
+      res.json({ ok: true, asset });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در انتقال مرکز هزینه دارایی' });
+    }
+  });
+
+  app.post('/api/accounting/assets/:id/toggle-pause', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const asset = await toggleFixedAssetPause(
+        branchOf(req),
+        String(req.params.id),
+        req.body || {},
+        stage2ActorOf(req)
+      );
+      res.json({ ok: true, asset });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت توقف استهلاک' });
+    }
+  });
+
+  app.post('/api/accounting/assets/:id/dispose', deps.requireAuth, deps.requireBranchAccess, requireVoucherApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await disposeFixedAsset(
+        branchOf(req),
+        String(req.params.id),
+        { ...(req.body || {}), periodId: getPeriodId(req) },
+        stage2ActorOf(req)
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت واگذاری یا اسقاط دارایی' });
     }
   });
 

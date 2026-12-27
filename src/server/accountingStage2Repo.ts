@@ -25,17 +25,34 @@ import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
 import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
+  DEFAULT_ARTICLE_149_CATEGORIES,
+  allocateRialByCostAllocations,
   buildStableSourceKey,
+  computeAssetMonthlyDepreciation,
+  formatCostCenterKey,
+  formatFixedAssetTag,
   normalizeAccountingJalaliDate,
+  normalizeAssetCostAllocations,
+  normalizeBranchTagCode,
   roundRial,
+  type AccAssetCostAllocation,
+  type AccAssetCostScope,
+  type AccAssetDepreciationMethod,
+  type AccAssetDisposalType,
+  type AccAssetEventType,
+  type AccAssetStatus,
   type AccBridgeKey,
   type AccDepreciationRun,
   type AccExternalPostLink,
   type AccFixedAsset,
+  type AccFixedAssetCategory,
+  type AccFixedAssetEvent,
   type AccSubsystemBridgeConfig,
   type AccTaxSettings,
   type AccVoucherType,
 } from '../shared/accounting.ts';
+import { getTodayJalali, matchPersianString } from '../utils/persianUtils.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import {
   approveAndPostVoucher,
   createOrUpdateJournalVoucher,
@@ -85,7 +102,9 @@ const initializedStage2Schemas = new Set<string>();
 interface LocalStage2Store {
   bridgeConfigs: AccSubsystemBridgeConfig[];
   postLinks: AccExternalPostLink[];
+  fixedAssetCategories: AccFixedAssetCategory[];
   fixedAssets: AccFixedAsset[];
+  fixedAssetEvents: AccFixedAssetEvent[];
   depreciationRuns: AccDepreciationRun[];
   taxSettings: AccTaxSettings[];
 }
@@ -93,7 +112,9 @@ interface LocalStage2Store {
 const localStage2Store: LocalStage2Store = {
   bridgeConfigs: [],
   postLinks: [],
+  fixedAssetCategories: [],
   fixedAssets: [],
+  fixedAssetEvents: [],
   depreciationRuns: [],
   taxSettings: [],
 };
@@ -106,6 +127,7 @@ registerLocalDepreciationRollbackHook((branchId, periodId, voucherId) => {
   const removedIds = new Set(removed.map((r) => r.id));
   localStage2Store.depreciationRuns = localStage2Store.depreciationRuns.filter((r) => !removedIds.has(r.id));
   const nowIso = new Date().toISOString();
+  const todayJalali = getTodayJalali();
   for (const r of removed) {
     const asset = localStage2Store.fixedAssets.find((a) => a.id === r.assetId && a.branchId === branchId);
     if (asset) {
@@ -118,6 +140,19 @@ registerLocalDepreciationRollbackHook((branchId, periodId, voucherId) => {
       }
       asset.updatedAt = nowIso;
     }
+    localStage2Store.fixedAssetEvents.push({
+      id: uid('fae'),
+      branchId,
+      assetId: r.assetId,
+      eventType: 'depreciation',
+      eventDate: todayJalali,
+      amountRial: -r.depreciationAmount,
+      voucherId,
+      voucherNo: r.journalVoucherNo,
+      description: `برگشت سند استهلاک ماه ${r.jalaliMonth} (${r.journalVoucherNo})`,
+      createdBy: 'system',
+      createdAt: nowIso,
+    });
   }
 });
 
@@ -2010,124 +2045,387 @@ export async function postErpSubsystemBridgeBatch(
 }
 
 // ============================================================================
-// 6. PHASE 7: FIXED ASSETS, STRAIGHT-LINE DEPRECIATION & TAX SETTINGS
+// 6. FIXED ASSETS & DEPRECIATION MODULE (STD 11 / ARTICLE 149)
 // ============================================================================
 
-export async function listFixedAssets(branchId: string): Promise<AccFixedAsset[]> {
+const FIXED_ASSET_SELECT_COLS = `
+  id, branch_id, asset_code, asset_tag, title, category, category_id,
+  serial_number, brand_model, location_text, location,
+  acquisition_date, acquisition_cost, salvage_value, useful_life_months,
+  depreciation_method, depreciation_rate_percent, accumulated_depreciation,
+  asset_account_id, accumulated_dep_account_id, dep_expense_account_id,
+  cost_scope, department_id, cost_allocations_json, cost_center,
+  purchase_invoice_id, supplier_id, acquisition_voucher_id,
+  is_depreciation_paused, pause_reason,
+  status, disposal_date, disposal_amount, disposal_type,
+  disposal_proceeds_rial, disposal_gain_loss_rial, disposal_voucher_id, disposal_notes,
+  notes, created_by, created_at, updated_at
+`;
+
+function parseJsonArray<T>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as T[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function mapFixedAssetRow(r: any): AccFixedAsset {
+  const scope: AccAssetCostScope =
+    r.cost_scope === 'shared_production' || r.cost_scope === 'administrative'
+      ? r.cost_scope
+      : 'department';
+  const method: AccFixedAsset['depreciationMethod'] =
+    r.depreciation_method === 'declining_balance'
+      ? 'declining_balance'
+      : r.depreciation_method === 'straight_line'
+        ? 'straight_line'
+        : 'straight_line';
+  const validStatuses: AccAssetStatus[] = [
+    'active',
+    'paused',
+    'fully_depreciated',
+    'disposed',
+    'scrapped',
+    'under_review',
+  ];
+  const rawStatus = String(r.status || 'active') as AccAssetStatus;
+  const status: AccAssetStatus = validStatuses.includes(rawStatus) ? rawStatus : 'active';
+  const allocs = parseJsonArray<AccAssetCostAllocation>(r.cost_allocations_json);
+
+  return {
+    id: r.id,
+    branchId: r.branch_id,
+    assetCode: r.asset_code,
+    assetTag: r.asset_tag || r.asset_code || null,
+    title: r.title,
+    category: r.category || 'عمومی',
+    categoryId: r.category_id || null,
+    serialNumber: r.serial_number || null,
+    brandModel: r.brand_model || null,
+    locationText: r.location_text || r.location || null,
+    location: r.location || r.location_text || null,
+    acquisitionDate: r.acquisition_date,
+    acquisitionCost: Number(r.acquisition_cost || 0),
+    salvageValue: Number(r.salvage_value || 0),
+    usefulLifeMonths: Number(r.useful_life_months || 60),
+    depreciationMethod: method,
+    depreciationRatePercent:
+      r.depreciation_rate_percent !== null && r.depreciation_rate_percent !== undefined
+        ? Number(r.depreciation_rate_percent)
+        : null,
+    accumulatedDepreciation: Number(r.accumulated_depreciation || 0),
+    assetAccountId: r.asset_account_id || '',
+    accumulatedDepAccountId: r.accumulated_dep_account_id || '',
+    depExpenseAccountId: r.dep_expense_account_id || '',
+    costScope: scope,
+    departmentId: scope === 'department' ? r.department_id || null : null,
+    costAllocations: allocs,
+    costCenter: r.cost_center || formatCostCenterKey(scope, r.department_id),
+    purchaseInvoiceId: r.purchase_invoice_id || null,
+    supplierId: r.supplier_id || null,
+    acquisitionVoucherId: r.acquisition_voucher_id || null,
+    isDepreciationPaused: Boolean(r.is_depreciation_paused) || status === 'paused',
+    pauseReason: r.pause_reason || null,
+    status,
+    disposalDate: r.disposal_date || null,
+    disposalAmount:
+      r.disposal_amount !== null && r.disposal_amount !== undefined
+        ? Number(r.disposal_amount)
+        : null,
+    disposalType: (r.disposal_type === 'sale' || r.disposal_type === 'scrap' || r.disposal_type === 'loss'
+      ? r.disposal_type
+      : null) as AccAssetDisposalType | null,
+    disposalProceedsRial:
+      r.disposal_proceeds_rial !== null && r.disposal_proceeds_rial !== undefined
+        ? Number(r.disposal_proceeds_rial)
+        : null,
+    disposalGainLossRial:
+      r.disposal_gain_loss_rial !== null && r.disposal_gain_loss_rial !== undefined
+        ? Number(r.disposal_gain_loss_rial)
+        : null,
+    disposalVoucherId: r.disposal_voucher_id || null,
+    disposalNotes: r.disposal_notes || null,
+    notes: r.notes || null,
+    createdBy: r.created_by || null,
+    createdAt: new Date(r.created_at).toISOString(),
+    updatedAt: new Date(r.updated_at).toISOString(),
+  };
+}
+
+function mapAssetCategoryRow(r: any): AccFixedAssetCategory {
+  return {
+    id: r.id,
+    branchId: r.branch_id,
+    code: r.code,
+    title: r.title,
+    defaultMethod: r.default_method === 'declining_balance' ? 'declining_balance' : 'straight_line',
+    defaultUsefulLifeMonths: Number(r.default_useful_life_months || 60),
+    defaultRatePercent:
+      r.default_rate_percent !== null && r.default_rate_percent !== undefined
+        ? Number(r.default_rate_percent)
+        : null,
+    defaultAssetAccountId: r.default_asset_account_id || null,
+    defaultAccumDepAccountId: r.default_accum_dep_account_id || null,
+    defaultDepExpenseAccountId: r.default_dep_expense_account_id || null,
+    isActive: r.is_active !== false,
+    createdAt: new Date(r.created_at).toISOString(),
+    updatedAt: new Date(r.updated_at).toISOString(),
+  };
+}
+
+function mapAssetEventRow(r: any): AccFixedAssetEvent {
+  return {
+    id: r.id,
+    branchId: r.branch_id,
+    assetId: r.asset_id,
+    eventType: String(r.event_type) as AccAssetEventType,
+    eventDate: r.event_date,
+    amountRial: Number(r.amount_rial || 0),
+    fromCostScope: r.from_cost_scope || null,
+    toCostScope: r.to_cost_scope || null,
+    fromDeptId: r.from_dept_id || null,
+    toDeptId: r.to_dept_id || null,
+    voucherId: r.voucher_id || null,
+    voucherNo: r.voucher_no || null,
+    description: r.description || '',
+    createdBy: r.created_by || 'system',
+    createdAt: new Date(r.created_at).toISOString(),
+  };
+}
+
+function resolveJalaliYear(periodId: string, fallbackDate?: string, explicitYear?: number): number {
+  if (explicitYear && Number.isInteger(explicitYear) && explicitYear >= 1300 && explicitYear <= 1500) {
+    return explicitYear;
+  }
+  const dateMatch = String(fallbackDate || '').match(/^(\d{4})\/\d{2}\/\d{2}$/);
+  if (dateMatch) return Number(dateMatch[1]);
+  const pidMatch = String(periodId || '').match(/(1[34]\d{2})/);
+  if (pidMatch) return Number(pidMatch[1]);
+  const todayMatch = getTodayJalali().match(/^(\d{4})\//);
+  return todayMatch ? Number(todayMatch[1]) : 1405;
+}
+
+async function insertAssetEvent(
+  poolOrClient: { query: Pool['query'] } | null,
+  evt: Omit<AccFixedAssetEvent, 'id' | 'createdAt'>
+): Promise<AccFixedAssetEvent> {
+  const rec: AccFixedAssetEvent = {
+    ...evt,
+    id: uid('fae'),
+    createdAt: new Date().toISOString(),
+  };
+  if (poolOrClient) {
+    await poolOrClient.query(
+      `INSERT INTO acc_fixed_asset_events (
+         id, branch_id, asset_id, event_type, event_date, amount_rial,
+         from_cost_scope, to_cost_scope, from_dept_id, to_dept_id,
+         voucher_id, voucher_no, description, created_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW())`,
+      [
+        rec.id,
+        rec.branchId,
+        rec.assetId,
+        rec.eventType,
+        rec.eventDate,
+        roundRial(rec.amountRial),
+        rec.fromCostScope || null,
+        rec.toCostScope || null,
+        rec.fromDeptId || null,
+        rec.toDeptId || null,
+        rec.voucherId || null,
+        rec.voucherNo || null,
+        rec.description || '',
+        rec.createdBy || 'system',
+      ]
+    );
+  } else {
+    localStage2Store.fixedAssetEvents.push(rec);
+  }
+  return rec;
+}
+
+// ---------- Asset Categories (Article 149) ----------
+
+export async function seedDefaultFixedAssetCategories(
+  branchId: string,
+  actor?: Stage2Actor
+): Promise<{ categories: AccFixedAssetCategory[]; createdCount: number }> {
+  const accounts = await listAccounts(branchId).catch(() => []);
+  const pickAccount = (codes: string[], fallbackPred: (a: any) => boolean) => {
+    for (const c of codes) {
+      const exact = accounts.find((a) => a.isPostable && a.isActive && a.code === c);
+      if (exact) return exact.id;
+    }
+    const found = accounts.find((a) => a.isPostable && a.isActive && fallbackPred(a));
+    return found?.id || null;
+  };
+
+  const defAssetAcc = pickAccount(['2101', '2102', '2103'], (a) => a.code.startsWith('21'));
+  const defAccumAcc = pickAccount(['2201', '2202', '2203'], (a) => a.code.startsWith('22'));
+  const defExpAcc = pickAccount(['7302', '7102', '7202'], (a) => a.category === 'expense');
+
+  const pool = await getStage2Pool(branchId);
+  let createdCount = 0;
+
+  if (pool) {
+    for (const cat of DEFAULT_ARTICLE_149_CATEGORIES) {
+      const res = await pool.query(
+        `INSERT INTO acc_fixed_asset_categories (
+           id, branch_id, code, title, default_method, default_useful_life_months,
+           default_rate_percent, default_asset_account_id, default_accum_dep_account_id,
+           default_dep_expense_account_id, is_active, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,NOW(),NOW())
+         ON CONFLICT (branch_id, code) DO NOTHING`,
+        [
+          uid('facat'),
+          branchId,
+          cat.code,
+          cat.title,
+          cat.defaultMethod,
+          cat.defaultUsefulLifeMonths,
+          cat.defaultRatePercent,
+          defAssetAcc,
+          defAccumAcc,
+          defExpAcc,
+        ]
+      );
+      createdCount += res.rowCount || 0;
+    }
+  } else {
+    const now = new Date().toISOString();
+    for (const cat of DEFAULT_ARTICLE_149_CATEGORIES) {
+      const exists = localStage2Store.fixedAssetCategories.some(
+        (c) => c.branchId === branchId && c.code.toUpperCase() === cat.code.toUpperCase()
+      );
+      if (!exists) {
+        localStage2Store.fixedAssetCategories.push({
+          id: uid('facat'),
+          branchId,
+          code: cat.code,
+          title: cat.title,
+          defaultMethod: cat.defaultMethod,
+          defaultUsefulLifeMonths: cat.defaultUsefulLifeMonths,
+          defaultRatePercent: cat.defaultRatePercent,
+          defaultAssetAccountId: defAssetAcc,
+          defaultAccumDepAccountId: defAccumAcc,
+          defaultDepExpenseAccountId: defExpAcc,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+        createdCount += 1;
+      }
+    }
+  }
+
+  if (createdCount > 0 && actor) {
+    await logAccountingAudit({
+      branchId,
+      entityType: 'fixed_asset_category',
+      entityId: branchId,
+      action: 'seed_defaults',
+      actor: toAuthUser(actor),
+      details: { reason: `ایجاد ${createdCount} طبقه پیش‌فرض ماده ۱۴۹` },
+    });
+  }
+
+  const list = await listFixedAssetCategories(branchId, true);
+  return { categories: list, createdCount };
+}
+
+export async function listFixedAssetCategories(
+  branchId: string,
+  skipAutoSeed = false
+): Promise<AccFixedAssetCategory[]> {
   const pool = await getStage2Pool(branchId);
   if (pool) {
     const res = await pool.query(
-      `SELECT id, branch_id, asset_code, title, category, acquisition_date, acquisition_cost,
-              salvage_value, useful_life_months, depreciation_method, accumulated_depreciation,
-              asset_account_id, accumulated_dep_account_id, dep_expense_account_id,
-              cost_center, status, disposal_date, notes, created_at, updated_at
-       FROM acc_fixed_assets
+      `SELECT id, branch_id, code, title, default_method, default_useful_life_months,
+              default_rate_percent, default_asset_account_id, default_accum_dep_account_id,
+              default_dep_expense_account_id, is_active, created_at, updated_at
+       FROM acc_fixed_asset_categories
        WHERE branch_id = $1
-       ORDER BY asset_code ASC`,
+       ORDER BY code ASC`,
       [branchId]
     );
-    return res.rows.map((r) => ({
-      id: r.id,
-      branchId: r.branch_id,
-      assetCode: r.asset_code,
-      title: r.title,
-      category: r.category,
-      acquisitionDate: r.acquisition_date,
-      acquisitionCost: Number(r.acquisition_cost || 0),
-      salvageValue: Number(r.salvage_value || 0),
-      usefulLifeMonths: Number(r.useful_life_months || 60),
-      depreciationMethod: 'straight_line',
-      accumulatedDepreciation: Number(r.accumulated_depreciation || 0),
-      assetAccountId: r.asset_account_id || '',
-      accumulatedDepAccountId: r.accumulated_dep_account_id || '',
-      depExpenseAccountId: r.dep_expense_account_id || '',
-      costCenter: r.cost_center || null,
-      status: (r.status === 'disposed' || r.status === 'fully_depreciated' ? r.status : 'active') as AccFixedAsset['status'],
-      disposalDate: r.disposal_date || null,
-      notes: r.notes || null,
-      createdAt: new Date(r.created_at).toISOString(),
-      updatedAt: new Date(r.updated_at).toISOString(),
-    }));
+    if (res.rows.length === 0 && !skipAutoSeed) {
+      const seeded = await seedDefaultFixedAssetCategories(branchId);
+      return seeded.categories;
+    }
+    return res.rows.map(mapAssetCategoryRow);
   }
 
-  return localStage2Store.fixedAssets
-    .filter((a) => a.branchId === branchId)
-    .sort((a, b) => a.assetCode.localeCompare(b.assetCode));
+  const local = localStage2Store.fixedAssetCategories
+    .filter((c) => c.branchId === branchId)
+    .sort((a, b) => a.code.localeCompare(b.code));
+  if (local.length === 0 && !skipAutoSeed) {
+    const seeded = await seedDefaultFixedAssetCategories(branchId);
+    return seeded.categories;
+  }
+  return local;
 }
 
-export async function saveFixedAsset(
+export async function saveFixedAssetCategory(
   branchId: string,
   payload: {
     id?: string;
-    assetCode: string;
+    code: string;
     title: string;
-    category: string;
-    acquisitionDate: string;
-    costAmount?: number;
-    acquisitionCost?: number;
-    salvageValue?: number;
-    usefulLifeMonths: number;
-    assetAccountId: string;
-    accumulatedDepAccountId: string;
-    depExpenseAccountId: string;
-    costCenter?: string | null;
-    notes?: string | null;
+    defaultMethod?: AccAssetDepreciationMethod;
+    defaultUsefulLifeMonths?: number;
+    defaultRatePercent?: number | null;
+    defaultAssetAccountId?: string | null;
+    defaultAccumDepAccountId?: string | null;
+    defaultDepExpenseAccountId?: string | null;
+    isActive?: boolean;
   },
   actor: Stage2Actor
-): Promise<AccFixedAsset> {
-  const code = String(payload.assetCode || '').trim();
+): Promise<AccFixedAssetCategory> {
+  const code = String(payload.code || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
   const title = String(payload.title || '').trim();
-  const cost = roundRial(payload.acquisitionCost ?? payload.costAmount ?? 0);
-  const salvage = Math.max(0, roundRial(payload.salvageValue || 0));
-  const life = Math.max(1, Math.round(Number(payload.usefulLifeMonths || 0)));
-  const acqDate = normalizeAccountingJalaliDate(payload.acquisitionDate) || payload.acquisitionDate;
+  const method: AccAssetDepreciationMethod =
+    payload.defaultMethod === 'declining_balance' ? 'declining_balance' : 'straight_line';
+  const life = Math.max(1, Math.round(Number(payload.defaultUsefulLifeMonths || 60)));
+  const rate =
+    payload.defaultRatePercent !== undefined && payload.defaultRatePercent !== null && String(payload.defaultRatePercent) !== ''
+      ? Math.max(0.01, Math.min(100, Number(payload.defaultRatePercent)))
+      : method === 'declining_balance'
+        ? Math.round((200 / life) * 100) / 100
+        : Math.round((1200 / life) * 100) / 100;
 
-  if (!code || !title) throw new Error('کد و عنوان دارایی ثابت الزامی است.');
-  if (!acqDate || !/^\d{4}\/\d{2}\/\d{2}$/.test(acqDate)) {
-    throw new Error('تاریخ تحصیل دارایی ثابت باید به فرمت معتبر شمسی (YYYY/MM/DD) باشد.');
-  }
-  if (cost <= 0) throw new Error('بهای تمام‌شده دارایی باید بزرگ‌تر از صفر باشد.');
-  if (salvage >= cost) throw new Error('ارزش اسقاط باید کمتر از بهای تمام‌شده باشد.');
-  if (!payload.assetAccountId || !payload.accumulatedDepAccountId || !payload.depExpenseAccountId) {
-    throw new Error('تعیین حساب‌های دارایی، استهلاک انباشته و هزینه استهلاک الزامی است.');
+  if (!code) throw new Error('کد گروه دارایی (لاتین کوتاه مثل MCH) الزامی است.');
+  if (!title) throw new Error('عنوان طبقه دارایی ثابت الزامی است.');
+
+  const existingList = await listFixedAssetCategories(branchId, true);
+  const existing = existingList.find((c) => (payload.id ? c.id === payload.id : false));
+  const dup = existingList.find((c) => c.code.toUpperCase() === code && c.id !== existing?.id);
+  if (dup) {
+    throw new Error(`کد گروه «${code}» قبلاً برای طبقه «${dup.title}» ثبت شده است.`);
   }
 
   const now = new Date().toISOString();
-  const existing = (await listFixedAssets(branchId)).find(
-    (a) => (payload.id && a.id === payload.id) || (!payload.id && a.assetCode === code)
-  );
-  const id = existing?.id || uid('fa');
-  const accumulated = existing?.accumulatedDepreciation || 0;
-  const depreciableBase = cost - salvage;
-  if (accumulated > depreciableBase) {
-    throw new Error('بهای تمام‌شده منهای ارزش اسقاط نمی‌تواند از استهلاک انباشته ثبت‌شده کمتر باشد.');
-  }
-  const status: AccFixedAsset['status'] =
-    existing?.status === 'disposed'
-      ? 'disposed'
-      : accumulated >= depreciableBase
-        ? 'fully_depreciated'
-        : 'active';
-
-  const rec: AccFixedAsset = {
-    id,
+  const rec: AccFixedAssetCategory = {
+    id: existing?.id || uid('facat'),
     branchId,
-    assetCode: code,
+    code,
     title,
-    category: payload.category?.trim() || 'تجهیزات و ماشین‌آلات',
-    acquisitionDate: acqDate,
-    acquisitionCost: cost,
-    salvageValue: salvage,
-    usefulLifeMonths: life,
-    depreciationMethod: 'straight_line',
-    accumulatedDepreciation: accumulated,
-    assetAccountId: payload.assetAccountId,
-    accumulatedDepAccountId: payload.accumulatedDepAccountId,
-    depExpenseAccountId: payload.depExpenseAccountId,
-    costCenter: payload.costCenter?.trim() || null,
-    status,
-    disposalDate: existing?.disposalDate || null,
-    notes: payload.notes?.trim() || null,
+    defaultMethod: method,
+    defaultUsefulLifeMonths: life,
+    defaultRatePercent: rate,
+    defaultAssetAccountId: payload.defaultAssetAccountId || null,
+    defaultAccumDepAccountId: payload.defaultAccumDepAccountId || null,
+    defaultDepExpenseAccountId: payload.defaultDepExpenseAccountId || null,
+    isActive: payload.isActive !== false,
     createdAt: existing?.createdAt || now,
     updatedAt: now,
   };
@@ -2135,148 +2433,1356 @@ export async function saveFixedAsset(
   const pool = await getStage2Pool(branchId);
   if (pool) {
     await pool.query(
-      `INSERT INTO acc_fixed_assets (
-         id, branch_id, asset_code, title, category, acquisition_date, acquisition_cost,
-         salvage_value, useful_life_months, depreciation_method, accumulated_depreciation,
-         asset_account_id, accumulated_dep_account_id, dep_expense_account_id,
-         cost_center, status, notes, created_by, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'straight_line',$10,$11,$12,$13,$14,$15,$16,$17,NOW(),NOW())
+      `INSERT INTO acc_fixed_asset_categories (
+         id, branch_id, code, title, default_method, default_useful_life_months,
+         default_rate_percent, default_asset_account_id, default_accum_dep_account_id,
+         default_dep_expense_account_id, is_active, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW(),NOW())
        ON CONFLICT (id) DO UPDATE SET
-         asset_code = EXCLUDED.asset_code,
+         code = EXCLUDED.code,
          title = EXCLUDED.title,
-         category = EXCLUDED.category,
-         acquisition_date = EXCLUDED.acquisition_date,
-         acquisition_cost = EXCLUDED.acquisition_cost,
-         salvage_value = EXCLUDED.salvage_value,
-         useful_life_months = EXCLUDED.useful_life_months,
-         asset_account_id = EXCLUDED.asset_account_id,
-         accumulated_dep_account_id = EXCLUDED.accumulated_dep_account_id,
-         dep_expense_account_id = EXCLUDED.dep_expense_account_id,
-         cost_center = EXCLUDED.cost_center,
-         status = EXCLUDED.status,
-         notes = EXCLUDED.notes,
+         default_method = EXCLUDED.default_method,
+         default_useful_life_months = EXCLUDED.default_useful_life_months,
+         default_rate_percent = EXCLUDED.default_rate_percent,
+         default_asset_account_id = EXCLUDED.default_asset_account_id,
+         default_accum_dep_account_id = EXCLUDED.default_accum_dep_account_id,
+         default_dep_expense_account_id = EXCLUDED.default_dep_expense_account_id,
+         is_active = EXCLUDED.is_active,
          updated_at = NOW()`,
       [
         rec.id,
         rec.branchId,
-        rec.assetCode,
+        rec.code,
         rec.title,
-        rec.category,
-        rec.acquisitionDate,
-        rec.acquisitionCost,
-        rec.salvageValue,
-        rec.usefulLifeMonths,
-        rec.accumulatedDepreciation,
-        rec.assetAccountId,
-        rec.accumulatedDepAccountId,
-        rec.depExpenseAccountId,
-        rec.costCenter,
-        rec.status,
-        rec.notes,
-        actor.name,
+        rec.defaultMethod,
+        rec.defaultUsefulLifeMonths,
+        rec.defaultRatePercent,
+        rec.defaultAssetAccountId,
+        rec.defaultAccumDepAccountId,
+        rec.defaultDepExpenseAccountId,
+        rec.isActive,
       ]
     );
   } else {
+    const idx = localStage2Store.fixedAssetCategories.findIndex((c) => c.id === rec.id);
+    if (idx >= 0) localStage2Store.fixedAssetCategories[idx] = rec;
+    else localStage2Store.fixedAssetCategories.push(rec);
+  }
+
+  await logAccountingAudit({
+    branchId,
+    entityType: 'fixed_asset_category',
+    entityId: rec.id,
+    action: existing ? 'update_category' : 'create_category',
+    actor: toAuthUser(actor),
+    details: { reason: `طبقه دارایی ${rec.code} — ${rec.title}` },
+  });
+
+  return rec;
+}
+
+// ---------- Asset Tag Suggestion (`<BRANCH_CODE>-<GROUP_CODE>-<SEQ>`) ----------
+
+export async function suggestNextAssetTag(
+  branchId: string,
+  categoryIdOrCode?: string | null
+): Promise<string> {
+  const categories = await listFixedAssetCategories(branchId);
+  const raw = String(categoryIdOrCode || '').trim();
+  const matchedCat =
+    categories.find((c) => c.id === raw) ||
+    categories.find((c) => c.code.toUpperCase() === raw.toUpperCase()) ||
+    categories.find((c) => c.title === raw);
+  const groupCode = (matchedCat?.code || raw || 'GEN')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6) || 'GEN';
+  const branchCode = normalizeBranchTagCode(branchId);
+  const prefix = `${branchCode}-${groupCode}-`;
+  const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)$`, 'i');
+
+  const assets = await listFixedAssets(branchId);
+  let maxSeq = 0;
+  for (const a of assets) {
+    for (const candidate of [a.assetTag, a.assetCode]) {
+      if (!candidate) continue;
+      const m = String(candidate).trim().match(re);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+  }
+  return formatFixedAssetTag(branchId, groupCode, maxSeq + 1);
+}
+
+// ---------- Fixed Assets List / Search / Card / CRUD ----------
+
+export interface FixedAssetFilters {
+  categoryId?: string;
+  status?: string;
+  costScope?: string;
+  departmentId?: string;
+  search?: string;
+}
+
+export async function listFixedAssets(
+  branchId: string,
+  filters?: FixedAssetFilters
+): Promise<AccFixedAsset[]> {
+  const pool = await getStage2Pool(branchId);
+  if (pool) {
+    const clauses: string[] = ['branch_id = $1'];
+    const params: any[] = [branchId];
+
+    if (filters?.categoryId) {
+      params.push(filters.categoryId);
+      clauses.push(`category_id = $${params.length}`);
+    }
+    if (filters?.status) {
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filters?.costScope) {
+      params.push(filters.costScope);
+      clauses.push(`cost_scope = $${params.length}`);
+    }
+    if (filters?.departmentId) {
+      params.push(filters.departmentId);
+      clauses.push(
+        `(department_id = $${params.length} OR EXISTS (
+           SELECT 1 FROM jsonb_array_elements(COALESCE(cost_allocations_json, '[]'::jsonb)) elem
+           WHERE elem->>'departmentId' = $${params.length}
+         ))`
+      );
+    }
+    if (filters?.search && filters.search.trim()) {
+      const q = `%${normalizePersianSearchParam(filters.search)}%`;
+      params.push(q);
+      const p = `$${params.length}`;
+      clauses.push(`(
+        ${pgNormalizePersianSql('title')} LIKE ${p}
+        OR ${pgNormalizePersianSql('asset_tag')} LIKE ${p}
+        OR ${pgNormalizePersianSql('asset_code')} LIKE ${p}
+        OR ${pgNormalizePersianSql('serial_number')} LIKE ${p}
+        OR ${pgNormalizePersianSql('brand_model')} LIKE ${p}
+        OR ${pgNormalizePersianSql('location_text')} LIKE ${p}
+        OR ${pgNormalizePersianSql('category')} LIKE ${p}
+      )`);
+    }
+
+    const res = await pool.query(
+      `SELECT ${FIXED_ASSET_SELECT_COLS}
+       FROM acc_fixed_assets
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY COALESCE(NULLIF(asset_tag, ''), asset_code) ASC`,
+      params
+    );
+    return res.rows.map(mapFixedAssetRow);
+  }
+
+  let list = localStage2Store.fixedAssets.filter((a) => a.branchId === branchId);
+  if (filters?.categoryId) list = list.filter((a) => a.categoryId === filters.categoryId);
+  if (filters?.status) list = list.filter((a) => a.status === filters.status);
+  if (filters?.costScope) list = list.filter((a) => a.costScope === filters.costScope);
+  if (filters?.departmentId) {
+    list = list.filter(
+      (a) =>
+        a.departmentId === filters.departmentId ||
+        (a.costAllocations || []).some((al) => al.departmentId === filters.departmentId)
+    );
+  }
+  if (filters?.search && filters.search.trim()) {
+    const q = filters.search.trim();
+    list = list.filter(
+      (a) =>
+        matchPersianString(a.title, q) ||
+        matchPersianString(a.assetTag || '', q) ||
+        matchPersianString(a.assetCode || '', q) ||
+        matchPersianString(a.serialNumber || '', q) ||
+        matchPersianString(a.brandModel || '', q) ||
+        matchPersianString(a.locationText || '', q) ||
+        matchPersianString(a.category || '', q)
+    );
+  }
+  return list.sort((a, b) => (a.assetTag || a.assetCode).localeCompare(b.assetTag || b.assetCode));
+}
+
+export async function getFixedAssetById(branchId: string, assetId: string): Promise<AccFixedAsset | null> {
+  const pool = await getStage2Pool(branchId);
+  if (pool) {
+    const res = await pool.query(
+      `SELECT ${FIXED_ASSET_SELECT_COLS} FROM acc_fixed_assets WHERE branch_id = $1 AND id = $2 LIMIT 1`,
+      [branchId, assetId]
+    );
+    return res.rows[0] ? mapFixedAssetRow(res.rows[0]) : null;
+  }
+  return localStage2Store.fixedAssets.find((a) => a.branchId === branchId && a.id === assetId) || null;
+}
+
+export async function listFixedAssetEvents(
+  branchId: string,
+  assetId: string
+): Promise<AccFixedAssetEvent[]> {
+  const pool = await getStage2Pool(branchId);
+  if (pool) {
+    const res = await pool.query(
+      `SELECT id, branch_id, asset_id, event_type, event_date, amount_rial,
+              from_cost_scope, to_cost_scope, from_dept_id, to_dept_id,
+              voucher_id, voucher_no, description, created_by, created_at
+       FROM acc_fixed_asset_events
+       WHERE branch_id = $1 AND asset_id = $2
+       ORDER BY event_date DESC, created_at DESC`,
+      [branchId, assetId]
+    );
+    return res.rows.map(mapAssetEventRow);
+  }
+  return localStage2Store.fixedAssetEvents
+    .filter((e) => e.branchId === branchId && e.assetId === assetId)
+    .sort((a, b) => b.eventDate.localeCompare(a.eventDate) || b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function getFixedAssetCard(branchId: string, assetId: string) {
+  const asset = await getFixedAssetById(branchId, assetId);
+  if (!asset) throw new Error('دارایی ثابت یافت نشد.');
+  const [categories, events, pool] = await Promise.all([
+    listFixedAssetCategories(branchId, true),
+    listFixedAssetEvents(branchId, assetId),
+    getStage2Pool(branchId),
+  ]);
+  let depreciationRuns: AccDepreciationRun[] = [];
+  if (pool) {
+    const res = await pool.query(
+      `SELECT id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_year, jalali_month,
+              depreciation_amount, cost_allocations_json, journal_voucher_id, journal_voucher_no, posted_by, posted_at
+       FROM acc_depreciation_runs
+       WHERE branch_id = $1 AND asset_id = $2
+       ORDER BY jalali_year DESC, jalali_month DESC`,
+      [branchId, assetId]
+    );
+    depreciationRuns = res.rows.map(mapDepreciationRunRow);
+  } else {
+    depreciationRuns = localStage2Store.depreciationRuns
+      .filter((r) => r.branchId === branchId && r.assetId === assetId)
+      .sort((a, b) => (b.jalaliYear || 0) - (a.jalaliYear || 0) || b.jalaliMonth - a.jalaliMonth);
+  }
+  const category = asset.categoryId ? categories.find((c) => c.id === asset.categoryId) || null : null;
+  const depreciableBase = Math.max(0, asset.acquisitionCost - asset.salvageValue);
+  const netBookValue = Math.max(0, asset.acquisitionCost - asset.accumulatedDepreciation);
+  const remainingDepreciable = Math.max(0, depreciableBase - asset.accumulatedDepreciation);
+  return {
+    asset,
+    category,
+    events,
+    depreciationRuns,
+    depreciableBase,
+    netBookValue,
+    remainingDepreciable,
+  };
+}
+
+export async function saveFixedAsset(
+  branchId: string,
+  payload: {
+    id?: string;
+    assetCode?: string;
+    assetTag?: string;
+    title: string;
+    category?: string;
+    categoryId?: string | null;
+    serialNumber?: string | null;
+    brandModel?: string | null;
+    locationText?: string | null;
+    acquisitionDate: string;
+    costAmount?: number;
+    acquisitionCost?: number;
+    salvageValue?: number;
+    usefulLifeMonths: number;
+    depreciationMethod?: AccAssetDepreciationMethod;
+    depreciationRatePercent?: number | null;
+    assetAccountId: string;
+    accumulatedDepAccountId: string;
+    depExpenseAccountId: string;
+    costScope?: AccAssetCostScope;
+    departmentId?: string | null;
+    costAllocations?: AccAssetCostAllocation[];
+    purchaseInvoiceId?: string | null;
+    supplierId?: string | null;
+    costCenter?: string | null;
+    notes?: string | null;
+    // Optional atomic GL acquisition voucher on creation
+    createAcquisitionVoucher?: boolean;
+    periodId?: string;
+    acquisitionVoucherDate?: string;
+    counterpartyAccountId?: string;
+  },
+  actor: Stage2Actor
+): Promise<{ asset: AccFixedAsset; acquisitionVoucherNo?: string | null }> {
+  const title = String(payload.title || '').trim();
+  const cost = roundRial(payload.acquisitionCost ?? payload.costAmount ?? 0);
+  const salvage = Math.max(0, roundRial(payload.salvageValue || 0));
+  const life = Math.max(1, Math.round(Number(payload.usefulLifeMonths || 0)));
+  const acqDate = normalizeAccountingJalaliDate(payload.acquisitionDate) || payload.acquisitionDate;
+
+  if (!title) throw new Error('عنوان دارایی ثابت الزامی است.');
+  if (!acqDate || !/^\d{4}\/\d{2}\/\d{2}$/.test(acqDate)) {
+    throw new Error('تاریخ خرید دارایی ثابت باید به فرمت معتبر شمسی (YYYY/MM/DD) باشد.');
+  }
+  if (cost <= 0) throw new Error('بهای تمام‌شده دارایی باید بزرگ‌تر از صفر باشد.');
+  if (salvage >= cost) throw new Error('ارزش اسقاط باید کمتر از بهای تمام‌شده باشد.');
+  if (!payload.assetAccountId || !payload.accumulatedDepAccountId || !payload.depExpenseAccountId) {
+    throw new Error('تعیین حساب‌های دارایی، استهلاک انباشته و هزینه استهلاک الزامی است.');
+  }
+
+  const categories = await listFixedAssetCategories(branchId);
+  const matchedCat = payload.categoryId
+    ? categories.find((c) => c.id === payload.categoryId) || null
+    : categories.find((c) => c.title === payload.category) || null;
+
+  const existingAll = await listFixedAssets(branchId);
+  const existing = payload.id ? existingAll.find((a) => a.id === payload.id) || null : null;
+
+  // Determine assetTag (manual override allowed; auto-generated `<BRANCH>-<GROUP>-<SEQ>` on create)
+  const rawTagInput = String(payload.assetTag ?? payload.assetCode ?? '').trim();
+  const resolvedTag = rawTagInput
+    ? rawTagInput.toUpperCase()
+    : existing?.assetTag || existing?.assetCode || (await suggestNextAssetTag(branchId, matchedCat?.id || payload.category));
+
+  // Enforce unique asset_tag per branch (case-insensitive)
+  const dupTag = existingAll.find(
+    (a) =>
+      a.id !== existing?.id &&
+      ((a.assetTag && a.assetTag.toUpperCase() === resolvedTag.toUpperCase()) ||
+        (a.assetCode && a.assetCode.toUpperCase() === resolvedTag.toUpperCase()))
+  );
+  if (dupTag) {
+    throw new Error(`تگ / شناسه یکتای اموال «${resolvedTag}» قبلاً برای دارایی «${dupTag.title}» در این شعبه ثبت شده است.`);
+  }
+
+  const costAllocations = normalizeAssetCostAllocations(payload.costAllocations);
+  const primaryScope: AccAssetCostScope =
+    costAllocations.length > 0
+      ? costAllocations[0].scope
+      : payload.costScope === 'shared_production' || payload.costScope === 'administrative'
+        ? payload.costScope
+        : 'department';
+  const primaryDeptId =
+    primaryScope === 'department'
+      ? (costAllocations.length > 0 ? costAllocations[0].departmentId : payload.departmentId) || null
+      : null;
+
+  if (primaryScope === 'department' && costAllocations.length === 0 && !primaryDeptId) {
+    throw new Error('وقتی مرکز هزینه «دپارتمان» انتخاب می‌شود، انتخاب دپارتمان الزامی است.');
+  }
+
+  const method: AccAssetDepreciationMethod =
+    payload.depreciationMethod === 'declining_balance'
+      ? 'declining_balance'
+      : payload.depreciationMethod === 'straight_line'
+        ? 'straight_line'
+        : matchedCat?.defaultMethod || 'straight_line';
+
+  const ratePct =
+    payload.depreciationRatePercent !== undefined && payload.depreciationRatePercent !== null && String(payload.depreciationRatePercent) !== ''
+      ? Math.max(0.01, Math.min(100, Number(payload.depreciationRatePercent)))
+      : method === 'declining_balance'
+        ? matchedCat?.defaultRatePercent || Math.round((200 / life) * 100) / 100
+        : Math.round((1200 / life) * 100) / 100;
+
+  const now = new Date().toISOString();
+  const id = existing?.id || uid('fa');
+  const accumulated = existing?.accumulatedDepreciation || 0;
+  const depreciableBase = cost - salvage;
+  if (accumulated > depreciableBase) {
+    throw new Error('بهای تمام‌شده منهای ارزش اسقاط نمی‌تواند از استهلاک انباشته ثبت‌شده کمتر باشد.');
+  }
+
+  const isPaused = Boolean(existing?.isDepreciationPaused);
+  const status: AccAssetStatus =
+    existing?.status === 'disposed' || existing?.status === 'scrapped'
+      ? existing.status
+      : accumulated >= depreciableBase
+        ? 'fully_depreciated'
+        : isPaused
+          ? 'paused'
+          : 'active';
+
+  const rec: AccFixedAsset = {
+    id,
+    branchId,
+    assetCode: existing?.assetCode || resolvedTag,
+    assetTag: resolvedTag,
+    title,
+    category: matchedCat?.title || payload.category?.trim() || 'ماشین‌آلات و تجهیزات تولید',
+    categoryId: matchedCat?.id || payload.categoryId || null,
+    serialNumber: payload.serialNumber?.trim() || null,
+    brandModel: payload.brandModel?.trim() || null,
+    locationText: payload.locationText?.trim() || null,
+    location: payload.locationText?.trim() || null,
+    acquisitionDate: acqDate,
+    acquisitionCost: cost,
+    salvageValue: salvage,
+    usefulLifeMonths: life,
+    depreciationMethod: method,
+    depreciationRatePercent: ratePct,
+    accumulatedDepreciation: accumulated,
+    assetAccountId: payload.assetAccountId,
+    accumulatedDepAccountId: payload.accumulatedDepAccountId,
+    depExpenseAccountId: payload.depExpenseAccountId,
+    costScope: primaryScope,
+    departmentId: primaryDeptId,
+    costAllocations,
+    costCenter: formatCostCenterKey(primaryScope, primaryDeptId),
+    purchaseInvoiceId: payload.purchaseInvoiceId?.trim() || null,
+    supplierId: payload.supplierId?.trim() || null,
+    acquisitionVoucherId: existing?.acquisitionVoucherId || null,
+    isDepreciationPaused: isPaused,
+    pauseReason: existing?.pauseReason || null,
+    status,
+    disposalDate: existing?.disposalDate || null,
+    disposalAmount: existing?.disposalAmount ?? null,
+    disposalType: existing?.disposalType || null,
+    disposalProceedsRial: existing?.disposalProceedsRial ?? null,
+    disposalGainLossRial: existing?.disposalGainLossRial ?? null,
+    disposalVoucherId: existing?.disposalVoucherId || null,
+    disposalNotes: existing?.disposalNotes || null,
+    notes: payload.notes?.trim() || null,
+    createdBy: existing?.createdBy || actor.name,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  const shouldCreateVoucher =
+    !existing && Boolean(payload.createAcquisitionVoucher) && Boolean(payload.counterpartyAccountId) && Boolean(payload.periodId);
+
+  if (shouldCreateVoucher && !payload.periodId) {
+    throw new Error('برای صدور خودکار سند تحصیل دارایی، شناسه دوره مالی الزامی است.');
+  }
+
+  let acquisitionVoucherNo: string | null = null;
+  const pool = await getStage2Pool(branchId);
+
+  if (!pool) {
+    if (shouldCreateVoucher) {
+      const vDate = normalizeAccountingJalaliDate(payload.acquisitionVoucherDate || acqDate) || acqDate;
+      const saved = await createOrUpdateJournalVoucher(
+        branchId,
+        payload.periodId!,
+        {
+          voucherDate: vDate,
+          effectiveDate: vDate,
+          voucherType: 'normal',
+          description: `سند تحصیل دارایی ثابت ${resolvedTag} — ${title}`,
+          sourceSystem: 'erp',
+          sourceType: 'fixed_asset_acquisition',
+          sourceDocumentId: rec.id,
+          sourceKey: `erp::fa_acq::${branchId}::${rec.id}`,
+          submitForApproval: true,
+          lines: [
+            {
+              accountId: rec.assetAccountId!,
+              costCenter: rec.costCenter,
+              description: `تحصیل دارایی ثابت ${resolvedTag} — ${title}`,
+              debit: cost,
+              credit: 0,
+            },
+            {
+              accountId: payload.counterpartyAccountId!,
+              costCenter: rec.costCenter,
+              description: `پرداخت / بدهی تحصیل دارایی ${resolvedTag} — ${title}`,
+              debit: 0,
+              credit: cost,
+            },
+          ],
+        },
+        toBridgeMakerUser('fixed_asset_acq')
+      );
+      const posted = await approveAndPostVoucher(branchId, payload.periodId!, saved.voucher.id, toAuthUser(actor));
+      rec.acquisitionVoucherId = posted.id;
+      acquisitionVoucherNo = String(posted.voucherNo);
+    }
+
     const idx = localStage2Store.fixedAssets.findIndex((x) => x.id === id);
     if (idx >= 0) localStage2Store.fixedAssets[idx] = rec;
     else localStage2Store.fixedAssets.push(rec);
+
+    if (!existing) {
+      await insertAssetEvent(null, {
+        branchId,
+        assetId: rec.id,
+        eventType: 'acquisition',
+        eventDate: acqDate,
+        amountRial: cost,
+        toCostScope: rec.costScope,
+        toDeptId: rec.departmentId,
+        voucherId: rec.acquisitionVoucherId,
+        voucherNo: acquisitionVoucherNo,
+        description: acquisitionVoucherNo
+          ? `ثبت اولیه و صدور سند تحصیل #${acquisitionVoucherNo}`
+          : `ثبت اولیه دارایی با تگ ${resolvedTag}`,
+        createdBy: actor.name,
+      });
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      if (shouldCreateVoucher) {
+        const vDate = normalizeAccountingJalaliDate(payload.acquisitionVoucherDate || acqDate) || acqDate;
+        const saved = await createOrUpdateJournalVoucher(
+          branchId,
+          payload.periodId!,
+          {
+            voucherDate: vDate,
+            effectiveDate: vDate,
+            voucherType: 'normal',
+            description: `سند تحصیل دارایی ثابت ${resolvedTag} — ${title}`,
+            sourceSystem: 'erp',
+            sourceType: 'fixed_asset_acquisition',
+            sourceDocumentId: rec.id,
+            sourceKey: `erp::fa_acq::${branchId}::${rec.id}`,
+            submitForApproval: true,
+            lines: [
+              {
+                accountId: rec.assetAccountId!,
+                costCenter: rec.costCenter,
+                description: `تحصیل دارایی ثابت ${resolvedTag} — ${title}`,
+                debit: cost,
+                credit: 0,
+              },
+              {
+                accountId: payload.counterpartyAccountId!,
+                costCenter: rec.costCenter,
+                description: `پرداخت / بدهی تحصیل دارایی ${resolvedTag} — ${title}`,
+                debit: 0,
+                credit: cost,
+              },
+            ],
+          },
+          toBridgeMakerUser('fixed_asset_acq'),
+          { txClient: client }
+        );
+        const posted = await approveAndPostVoucher(branchId, payload.periodId!, saved.voucher.id, toAuthUser(actor), {
+          txClient: client,
+        });
+        rec.acquisitionVoucherId = posted.id;
+        acquisitionVoucherNo = String(posted.voucherNo);
+      }
+
+      await client.query(
+        `INSERT INTO acc_fixed_assets (
+           id, branch_id, asset_code, asset_tag, title, category, category_id,
+           serial_number, brand_model, location_text, location,
+           acquisition_date, acquisition_cost, salvage_value, useful_life_months,
+           depreciation_method, depreciation_rate_percent, accumulated_depreciation,
+           asset_account_id, accumulated_dep_account_id, dep_expense_account_id,
+           cost_scope, department_id, cost_allocations_json, cost_center,
+           purchase_invoice_id, supplier_id, acquisition_voucher_id,
+           is_depreciation_paused, pause_reason, status, notes, created_by, created_at, updated_at
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+           $19,$20,$21,$22,$23,$24::jsonb,$25,$26,$27,$28,$29,$30,$31,$32,$33,NOW(),NOW()
+         )
+         ON CONFLICT (id) DO UPDATE SET
+           asset_tag = EXCLUDED.asset_tag,
+           title = EXCLUDED.title,
+           category = EXCLUDED.category,
+           category_id = EXCLUDED.category_id,
+           serial_number = EXCLUDED.serial_number,
+           brand_model = EXCLUDED.brand_model,
+           location_text = EXCLUDED.location_text,
+           location = EXCLUDED.location,
+           acquisition_date = EXCLUDED.acquisition_date,
+           acquisition_cost = EXCLUDED.acquisition_cost,
+           salvage_value = EXCLUDED.salvage_value,
+           useful_life_months = EXCLUDED.useful_life_months,
+           depreciation_method = EXCLUDED.depreciation_method,
+           depreciation_rate_percent = EXCLUDED.depreciation_rate_percent,
+           asset_account_id = EXCLUDED.asset_account_id,
+           accumulated_dep_account_id = EXCLUDED.accumulated_dep_account_id,
+           dep_expense_account_id = EXCLUDED.dep_expense_account_id,
+           cost_scope = EXCLUDED.cost_scope,
+           department_id = EXCLUDED.department_id,
+           cost_allocations_json = EXCLUDED.cost_allocations_json,
+           cost_center = EXCLUDED.cost_center,
+           purchase_invoice_id = EXCLUDED.purchase_invoice_id,
+           supplier_id = EXCLUDED.supplier_id,
+           status = EXCLUDED.status,
+           notes = EXCLUDED.notes,
+           updated_at = NOW()`,
+        [
+          rec.id,
+          rec.branchId,
+          rec.assetCode,
+          rec.assetTag,
+          rec.title,
+          rec.category,
+          rec.categoryId,
+          rec.serialNumber,
+          rec.brandModel,
+          rec.locationText,
+          rec.location,
+          rec.acquisitionDate,
+          rec.acquisitionCost,
+          rec.salvageValue,
+          rec.usefulLifeMonths,
+          rec.depreciationMethod,
+          rec.depreciationRatePercent,
+          rec.accumulatedDepreciation,
+          rec.assetAccountId,
+          rec.accumulatedDepAccountId,
+          rec.depExpenseAccountId,
+          rec.costScope,
+          rec.departmentId,
+          JSON.stringify(rec.costAllocations || []),
+          rec.costCenter,
+          rec.purchaseInvoiceId,
+          rec.supplierId,
+          rec.acquisitionVoucherId,
+          rec.isDepreciationPaused,
+          rec.pauseReason,
+          rec.status,
+          rec.notes,
+          actor.name,
+        ]
+      );
+
+      if (!existing) {
+        await insertAssetEvent(client, {
+          branchId,
+          assetId: rec.id,
+          eventType: 'acquisition',
+          eventDate: acqDate,
+          amountRial: cost,
+          toCostScope: rec.costScope,
+          toDeptId: rec.departmentId,
+          voucherId: rec.acquisitionVoucherId,
+          voucherNo: acquisitionVoucherNo,
+          description: acquisitionVoucherNo
+            ? `ثبت اولیه و صدور سند تحصیل #${acquisitionVoucherNo}`
+            : `ثبت اولیه دارایی با تگ ${resolvedTag}`,
+          createdBy: actor.name,
+        });
+      }
+
+      await client.query('COMMIT');
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      if (err?.code === '23505' && String(err?.constraint || '').includes('tag')) {
+        throw new Error(`تگ / شناسه یکتای اموال «${resolvedTag}» قبلاً در این شعبه ثبت شده است.`);
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId: payload.periodId || null,
+    entityType: 'fixed_asset',
+    entityId: rec.id,
+    action: existing ? 'update_asset' : 'create_asset',
+    actor: toAuthUser(actor),
+    details: { reason: `دارایی ${rec.assetTag} — ${rec.title}` },
+  });
+
+  return { asset: rec, acquisitionVoucherNo };
+}
+
+// ---------- Asset Lifecycle Operations ----------
+
+export async function recordAssetImprovement(
+  branchId: string,
+  assetId: string,
+  payload: {
+    periodId: string;
+    eventDate: string;
+    amountRial: number;
+    counterpartyAccountId: string;
+    newUsefulLifeMonths?: number | null;
+    description?: string;
+  },
+  actor: Stage2Actor
+): Promise<{ asset: AccFixedAsset; journalVoucherId: string; journalVoucherNo: string }> {
+  const asset = await getFixedAssetById(branchId, assetId);
+  if (!asset) throw new Error('دارایی ثابت یافت نشد.');
+  if (asset.status === 'disposed' || asset.status === 'scrapped') {
+    throw new Error('ثبت اضافات/بهسازی برای دارایی واگذار یا اسقاط‌شده مجاز نیست.');
+  }
+  const amount = roundRial(payload.amountRial || 0);
+  if (amount <= 0) throw new Error('مبلغ اضافات/بهسازی باید بزرگ‌تر از صفر باشد.');
+  const eventDate = normalizeAccountingJalaliDate(payload.eventDate);
+  if (!eventDate) throw new Error('تاریخ شمسی عملیات الزامی است.');
+  if (!payload.periodId) throw new Error('شناسه دوره مالی الزامی است.');
+  if (!payload.counterpartyAccountId) throw new Error('انتخاب حساب طرف مقابل (نقد/بانک/حساب پرداختنی) الزامی است.');
+  if (!asset.assetAccountId) throw new Error('حساب دارایی ثابت برای این قلم تعریف نشده است.');
+
+  const newCost = asset.acquisitionCost + amount;
+  const newLife =
+    payload.newUsefulLifeMonths && Number(payload.newUsefulLifeMonths) >= 1
+      ? Math.round(Number(payload.newUsefulLifeMonths))
+      : asset.usefulLifeMonths || 60;
+  const newStatus: AccAssetStatus = asset.isDepreciationPaused ? 'paused' : 'active';
+  const desc = String(payload.description || '').trim() || `اضافات و بهسازی دارایی ${asset.assetTag || asset.assetCode} — ${asset.title}`;
+  const sourceKey = `erp::fa_imp::${branchId}::${asset.id}::${eventDate}::${amount}::${Date.now()}`;
+
+  const pool = await getStage2Pool(branchId);
+  const lines = [
+    {
+      accountId: asset.assetAccountId,
+      costCenter: asset.costCenter,
+      description: desc,
+      debit: amount,
+      credit: 0,
+    },
+    {
+      accountId: payload.counterpartyAccountId,
+      costCenter: asset.costCenter,
+      description: `بهای اضافات/بهسازی — ${asset.assetTag || asset.assetCode}`,
+      debit: 0,
+      credit: amount,
+    },
+  ];
+
+  if (!pool) {
+    const saved = await createOrUpdateJournalVoucher(
+      branchId,
+      payload.periodId,
+      {
+        voucherDate: eventDate,
+        effectiveDate: eventDate,
+        voucherType: 'normal',
+        description: desc,
+        sourceSystem: 'erp',
+        sourceType: 'fixed_asset_improvement',
+        sourceDocumentId: asset.id,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('fixed_asset_imp')
+    );
+    const posted = await approveAndPostVoucher(branchId, payload.periodId, saved.voucher.id, toAuthUser(actor));
+    const voucherNoStr = String(posted.voucherNo);
+    const updated = {
+      ...asset,
+      acquisitionCost: newCost,
+      usefulLifeMonths: newLife,
+      status: newStatus,
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = localStage2Store.fixedAssets.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) localStage2Store.fixedAssets[idx] = updated;
+    await insertAssetEvent(null, {
+      branchId,
+      assetId: asset.id,
+      eventType: 'improvement',
+      eventDate,
+      amountRial: amount,
+      voucherId: posted.id,
+      voucherNo: voucherNoStr,
+      description: desc,
+      createdBy: actor.name,
+    });
+    return { asset: updated, journalVoucherId: posted.id, journalVoucherNo: voucherNoStr };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const saved = await createOrUpdateJournalVoucher(
+      branchId,
+      payload.periodId,
+      {
+        voucherDate: eventDate,
+        effectiveDate: eventDate,
+        voucherType: 'normal',
+        description: desc,
+        sourceSystem: 'erp',
+        sourceType: 'fixed_asset_improvement',
+        sourceDocumentId: asset.id,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('fixed_asset_imp'),
+      { txClient: client }
+    );
+    const posted = await approveAndPostVoucher(branchId, payload.periodId, saved.voucher.id, toAuthUser(actor), {
+      txClient: client,
+    });
+    const voucherNoStr = String(posted.voucherNo);
+
+    const updRes = await client.query(
+      `UPDATE acc_fixed_assets
+       SET acquisition_cost = $1, useful_life_months = $2, status = $3, updated_at = NOW()
+       WHERE id = $4 AND branch_id = $5
+       RETURNING ${FIXED_ASSET_SELECT_COLS}`,
+      [newCost, newLife, newStatus, asset.id, branchId]
+    );
+    await insertAssetEvent(client, {
+      branchId,
+      assetId: asset.id,
+      eventType: 'improvement',
+      eventDate,
+      amountRial: amount,
+      voucherId: posted.id,
+      voucherNo: voucherNoStr,
+      description: desc,
+      createdBy: actor.name,
+    });
+    await client.query('COMMIT');
+    return {
+      asset: mapFixedAssetRow(updRes.rows[0]),
+      journalVoucherId: posted.id,
+      journalVoucherNo: voucherNoStr,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function transferFixedAsset(
+  branchId: string,
+  assetId: string,
+  payload: {
+    eventDate: string;
+    costScope: AccAssetCostScope;
+    departmentId?: string | null;
+    costAllocations?: AccAssetCostAllocation[];
+    locationText?: string | null;
+    description?: string;
+  },
+  actor: Stage2Actor
+): Promise<AccFixedAsset> {
+  const asset = await getFixedAssetById(branchId, assetId);
+  if (!asset) throw new Error('دارایی ثابت یافت نشد.');
+  if (asset.status === 'disposed' || asset.status === 'scrapped') {
+    throw new Error('انتقال دارایی واگذار یا اسقاط‌شده مجاز نیست.');
+  }
+  const eventDate = normalizeAccountingJalaliDate(payload.eventDate) || getTodayJalali();
+  const costAllocations = normalizeAssetCostAllocations(payload.costAllocations);
+  const toScope: AccAssetCostScope =
+    costAllocations.length > 0
+      ? costAllocations[0].scope
+      : payload.costScope === 'shared_production' || payload.costScope === 'administrative'
+        ? payload.costScope
+        : 'department';
+  const toDeptId =
+    toScope === 'department'
+      ? (costAllocations.length > 0 ? costAllocations[0].departmentId : payload.departmentId) || null
+      : null;
+  if (toScope === 'department' && costAllocations.length === 0 && !toDeptId) {
+    throw new Error('انتخاب دپارتمان مقصد الزامی است.');
+  }
+  const nextLoc = payload.locationText !== undefined ? payload.locationText?.trim() || null : asset.locationText || null;
+  const nextCc = formatCostCenterKey(toScope, toDeptId);
+  const desc = String(payload.description || '').trim() || `انتقال مرکز هزینه / محل استقرار دارایی ${asset.assetTag || asset.assetCode}`;
+
+  const pool = await getStage2Pool(branchId);
+  let updated: AccFixedAsset;
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updRes = await client.query(
+        `UPDATE acc_fixed_assets
+         SET cost_scope = $1, department_id = $2, cost_allocations_json = $3::jsonb,
+             cost_center = $4, location_text = $5, location = $5, updated_at = NOW()
+         WHERE id = $6 AND branch_id = $7
+         RETURNING ${FIXED_ASSET_SELECT_COLS}`,
+        [toScope, toDeptId, JSON.stringify(costAllocations), nextCc, nextLoc, asset.id, branchId]
+      );
+      await insertAssetEvent(client, {
+        branchId,
+        assetId: asset.id,
+        eventType: 'transfer',
+        eventDate,
+        amountRial: 0,
+        fromCostScope: asset.costScope,
+        toCostScope: toScope,
+        fromDeptId: asset.departmentId || null,
+        toDeptId,
+        description: desc,
+        createdBy: actor.name,
+      });
+      await client.query('COMMIT');
+      updated = mapFixedAssetRow(updRes.rows[0]);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    updated = {
+      ...asset,
+      costScope: toScope,
+      departmentId: toDeptId,
+      costAllocations,
+      costCenter: nextCc,
+      locationText: nextLoc,
+      location: nextLoc,
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = localStage2Store.fixedAssets.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) localStage2Store.fixedAssets[idx] = updated;
+    await insertAssetEvent(null, {
+      branchId,
+      assetId: asset.id,
+      eventType: 'transfer',
+      eventDate,
+      amountRial: 0,
+      fromCostScope: asset.costScope,
+      toCostScope: toScope,
+      fromDeptId: asset.departmentId || null,
+      toDeptId,
+      description: desc,
+      createdBy: actor.name,
+    });
   }
 
   await logAccountingAudit({
     branchId,
     entityType: 'fixed_asset',
-    entityId: rec.id,
-    action: existing ? 'update_asset' : 'create_asset',
+    entityId: asset.id,
+    action: 'transfer_asset',
     actor: toAuthUser(actor),
-    details: { reason: `دارایی ${rec.assetCode} — ${rec.title}` },
+    details: { reason: desc, fromScope: asset.costScope, toScope, toDeptId },
   });
+  return updated;
+}
 
-  return rec;
+export async function toggleFixedAssetPause(
+  branchId: string,
+  assetId: string,
+  payload: {
+    paused: boolean;
+    reason?: string;
+    eventDate?: string;
+  },
+  actor: Stage2Actor
+): Promise<AccFixedAsset> {
+  const asset = await getFixedAssetById(branchId, assetId);
+  if (!asset) throw new Error('دارایی ثابت یافت نشد.');
+  if (asset.status === 'disposed' || asset.status === 'scrapped') {
+    throw new Error('تغییر وضعیت توقف برای دارایی واگذار یا اسقاط‌شده مجاز نیست.');
+  }
+  const eventDate = normalizeAccountingJalaliDate(payload.eventDate || getTodayJalali()) || getTodayJalali();
+  const paused = Boolean(payload.paused);
+  const reason = paused ? String(payload.reason || '').trim() || 'توقف موقت بهره‌برداری' : null;
+  const depreciableBase = Math.max(0, asset.acquisitionCost - asset.salvageValue);
+  const nextStatus: AccAssetStatus = paused
+    ? 'paused'
+    : asset.accumulatedDepreciation >= depreciableBase
+      ? 'fully_depreciated'
+      : 'active';
+  const desc = paused
+    ? `توقف استهلاک: ${reason}`
+    : `ازسرگیری استهلاک${payload.reason ? `: ${payload.reason.trim()}` : ''}`;
+
+  const pool = await getStage2Pool(branchId);
+  let updated: AccFixedAsset;
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updRes = await client.query(
+        `UPDATE acc_fixed_assets
+         SET is_depreciation_paused = $1, pause_reason = $2, status = $3, updated_at = NOW()
+         WHERE id = $4 AND branch_id = $5
+         RETURNING ${FIXED_ASSET_SELECT_COLS}`,
+        [paused, reason, nextStatus, asset.id, branchId]
+      );
+      await insertAssetEvent(client, {
+        branchId,
+        assetId: asset.id,
+        eventType: paused ? 'pause' : 'resume',
+        eventDate,
+        amountRial: 0,
+        description: desc,
+        createdBy: actor.name,
+      });
+      await client.query('COMMIT');
+      updated = mapFixedAssetRow(updRes.rows[0]);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    updated = {
+      ...asset,
+      isDepreciationPaused: paused,
+      pauseReason: reason,
+      status: nextStatus,
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = localStage2Store.fixedAssets.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) localStage2Store.fixedAssets[idx] = updated;
+    await insertAssetEvent(null, {
+      branchId,
+      assetId: asset.id,
+      eventType: paused ? 'pause' : 'resume',
+      eventDate,
+      amountRial: 0,
+      description: desc,
+      createdBy: actor.name,
+    });
+  }
+  return updated;
+}
+
+export async function disposeFixedAsset(
+  branchId: string,
+  assetId: string,
+  payload: {
+    periodId: string;
+    disposalDate: string;
+    disposalType: AccAssetDisposalType;
+    proceedsRial?: number;
+    proceedsAccountId?: string | null;
+    gainAccountId?: string | null;
+    lossAccountId?: string | null;
+    disposalNotes?: string | null;
+  },
+  actor: Stage2Actor
+): Promise<{
+  asset: AccFixedAsset;
+  journalVoucherId: string;
+  journalVoucherNo: string;
+  netBookValue: number;
+  gainLossRial: number;
+}> {
+  const asset = await getFixedAssetById(branchId, assetId);
+  if (!asset) throw new Error('دارایی ثابت یافت نشد.');
+  if (asset.status === 'disposed' || asset.status === 'scrapped') {
+    throw new Error('این دارایی قبلاً واگذار یا اسقاط شده است.');
+  }
+  const disposalDate = normalizeAccountingJalaliDate(payload.disposalDate);
+  if (!disposalDate) throw new Error('تاریخ شمسی واگذاری / اسقاط الزامی است.');
+  if (!payload.periodId) throw new Error('شناسه دوره مالی الزامی است.');
+  const disposalType: AccAssetDisposalType =
+    payload.disposalType === 'scrap' || payload.disposalType === 'loss' ? payload.disposalType : 'sale';
+  const proceeds = Math.max(0, roundRial(payload.proceedsRial || 0));
+  const cost = roundRial(asset.acquisitionCost);
+  const accum = Math.min(cost, Math.max(0, roundRial(asset.accumulatedDepreciation)));
+  const netBookValue = Math.max(0, cost - accum);
+  const gainLoss = proceeds - netBookValue;
+
+  if (!asset.assetAccountId) throw new Error('حساب دارایی ثابت تعریف نشده است.');
+  if (accum > 0 && !asset.accumulatedDepAccountId) {
+    throw new Error('حساب استهلاک انباشته برای حذف مانده تعریف نشده است.');
+  }
+  if (proceeds > 0 && !payload.proceedsAccountId) {
+    throw new Error('برای ثبت مبلغ فروش، انتخاب حساب دریافت (نقد/بانک/حساب دریافتنی) الزامی است.');
+  }
+  if (gainLoss > 0 && !payload.gainAccountId) {
+    throw new Error('برای ثبت سود واگذاری، انتخاب حساب سود فروش دارایی ثابت الزامی است.');
+  }
+  if (gainLoss < 0 && !payload.lossAccountId) {
+    throw new Error('برای ثبت زیان واگذاری/اسقاط، انتخاب حساب زیان فروش/اسقاط دارایی ثابت الزامی است.');
+  }
+
+  const label = disposalType === 'scrap' ? 'اسقاط' : disposalType === 'loss' ? 'حذف/مفقودی' : 'واگذاری/فروش';
+  const desc = `${label} دارایی ثابت ${asset.assetTag || asset.assetCode} — ${asset.title}${
+    payload.disposalNotes ? ` (${payload.disposalNotes.trim()})` : ''
+  }`;
+
+  const lines: Array<{ accountId: string; costCenter?: string | null; description: string; debit: number; credit: number }> = [];
+  if (accum > 0) {
+    lines.push({
+      accountId: asset.accumulatedDepAccountId!,
+      costCenter: asset.costCenter,
+      description: `بستن استهلاک انباشته — ${asset.assetTag || asset.assetCode}`,
+      debit: accum,
+      credit: 0,
+    });
+  }
+  if (proceeds > 0) {
+    lines.push({
+      accountId: payload.proceedsAccountId!,
+      costCenter: asset.costCenter,
+      description: `دریافتی حاصل از ${label} — ${asset.assetTag || asset.assetCode}`,
+      debit: proceeds,
+      credit: 0,
+    });
+  }
+  if (gainLoss < 0) {
+    lines.push({
+      accountId: payload.lossAccountId!,
+      costCenter: asset.costCenter,
+      description: `زیان ${label} دارایی — ${asset.assetTag || asset.assetCode}`,
+      debit: Math.abs(gainLoss),
+      credit: 0,
+    });
+  }
+  lines.push({
+    accountId: asset.assetAccountId,
+    costCenter: asset.costCenter,
+    description: `خروج بهای تمام‌شده دارایی — ${asset.assetTag || asset.assetCode}`,
+    debit: 0,
+    credit: cost,
+  });
+  if (gainLoss > 0) {
+    lines.push({
+      accountId: payload.gainAccountId!,
+      costCenter: asset.costCenter,
+      description: `سود ${label} دارایی — ${asset.assetTag || asset.assetCode}`,
+      debit: 0,
+      credit: gainLoss,
+    });
+  }
+
+  const totalDr = lines.reduce((s, l) => s + l.debit, 0);
+  const totalCr = lines.reduce((s, l) => s + l.credit, 0);
+  if (totalDr !== totalCr) {
+    throw new Error(`سند واگذاری تراز نیست (بدهکار: ${totalDr} | بستانکار: ${totalCr}).`);
+  }
+
+  const nextStatus: AccAssetStatus = disposalType === 'scrap' ? 'scrapped' : 'disposed';
+  const sourceKey = `erp::fa_disp::${branchId}::${asset.id}`;
+  const pool = await getStage2Pool(branchId);
+
+  if (!pool) {
+    const saved = await createOrUpdateJournalVoucher(
+      branchId,
+      payload.periodId,
+      {
+        voucherDate: disposalDate,
+        effectiveDate: disposalDate,
+        voucherType: 'normal',
+        description: desc,
+        sourceSystem: 'erp',
+        sourceType: 'fixed_asset_disposal',
+        sourceDocumentId: asset.id,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('fixed_asset_disp')
+    );
+    const posted = await approveAndPostVoucher(branchId, payload.periodId, saved.voucher.id, toAuthUser(actor));
+    const voucherNoStr = String(posted.voucherNo);
+    const updated: AccFixedAsset = {
+      ...asset,
+      status: nextStatus,
+      isDepreciationPaused: false,
+      disposalDate,
+      disposalAmount: proceeds,
+      disposalType,
+      disposalProceedsRial: proceeds,
+      disposalGainLossRial: gainLoss,
+      disposalVoucherId: posted.id,
+      disposalNotes: payload.disposalNotes?.trim() || null,
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = localStage2Store.fixedAssets.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) localStage2Store.fixedAssets[idx] = updated;
+    await insertAssetEvent(null, {
+      branchId,
+      assetId: asset.id,
+      eventType: disposalType === 'scrap' ? 'scrap' : 'disposal',
+      eventDate: disposalDate,
+      amountRial: proceeds,
+      voucherId: posted.id,
+      voucherNo: voucherNoStr,
+      description: `${desc} | سود/زیان: ${gainLoss}`,
+      createdBy: actor.name,
+    });
+    return { asset: updated, journalVoucherId: posted.id, journalVoucherNo: voucherNoStr, netBookValue, gainLossRial: gainLoss };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const saved = await createOrUpdateJournalVoucher(
+      branchId,
+      payload.periodId,
+      {
+        voucherDate: disposalDate,
+        effectiveDate: disposalDate,
+        voucherType: 'normal',
+        description: desc,
+        sourceSystem: 'erp',
+        sourceType: 'fixed_asset_disposal',
+        sourceDocumentId: asset.id,
+        sourceKey,
+        submitForApproval: true,
+        lines,
+      },
+      toBridgeMakerUser('fixed_asset_disp'),
+      { txClient: client }
+    );
+    const posted = await approveAndPostVoucher(branchId, payload.periodId, saved.voucher.id, toAuthUser(actor), {
+      txClient: client,
+    });
+    const voucherNoStr = String(posted.voucherNo);
+
+    const updRes = await client.query(
+      `UPDATE acc_fixed_assets
+       SET status = $1, is_depreciation_paused = FALSE,
+           disposal_date = $2, disposal_amount = $3, disposal_type = $4,
+           disposal_proceeds_rial = $3, disposal_gain_loss_rial = $5,
+           disposal_voucher_id = $6, disposal_notes = $7, updated_at = NOW()
+       WHERE id = $8 AND branch_id = $9
+       RETURNING ${FIXED_ASSET_SELECT_COLS}`,
+      [
+        nextStatus,
+        disposalDate,
+        proceeds,
+        disposalType,
+        gainLoss,
+        posted.id,
+        payload.disposalNotes?.trim() || null,
+        asset.id,
+        branchId,
+      ]
+    );
+    await insertAssetEvent(client, {
+      branchId,
+      assetId: asset.id,
+      eventType: disposalType === 'scrap' ? 'scrap' : 'disposal',
+      eventDate: disposalDate,
+      amountRial: proceeds,
+      voucherId: posted.id,
+      voucherNo: voucherNoStr,
+      description: `${desc} | سود/زیان: ${gainLoss}`,
+      createdBy: actor.name,
+    });
+    await client.query('COMMIT');
+    return {
+      asset: mapFixedAssetRow(updRes.rows[0]),
+      journalVoucherId: posted.id,
+      journalVoucherNo: voucherNoStr,
+      netBookValue,
+      gainLossRial: gainLoss,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// ---------- Depreciation Engine (Single Unified Schedule, From acquisition_date) ----------
+
+function mapDepreciationRunRow(r: any): AccDepreciationRun {
+  return {
+    id: r.id,
+    branchId: r.branch_id,
+    periodId: r.period_id,
+    assetId: r.asset_id,
+    assetCode: r.asset_code,
+    assetTitle: r.asset_title,
+    jalaliYear: Number(r.jalali_year || 0),
+    jalaliMonth: Number(r.jalali_month),
+    depreciationAmount: Number(r.depreciation_amount),
+    costAllocations: parseJsonArray<AccAssetCostAllocation>(r.cost_allocations_json),
+    journalVoucherId: r.journal_voucher_id,
+    journalVoucherNo: r.journal_voucher_no,
+    postedBy: r.posted_by,
+    postedAt: new Date(r.posted_at).toISOString(),
+  };
 }
 
 export async function listDepreciationRuns(branchId: string, periodId: string): Promise<AccDepreciationRun[]> {
   const pool = await getStage2Pool(branchId);
   if (pool) {
     const res = await pool.query(
-      `SELECT id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_month,
-              depreciation_amount, journal_voucher_id, journal_voucher_no, posted_by, posted_at
+      `SELECT id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_year, jalali_month,
+              depreciation_amount, cost_allocations_json, journal_voucher_id, journal_voucher_no, posted_by, posted_at
        FROM acc_depreciation_runs
        WHERE branch_id = $1 AND period_id = $2
-       ORDER BY jalali_month DESC, asset_code ASC`,
+       ORDER BY jalali_year DESC, jalali_month DESC, asset_code ASC`,
       [branchId, periodId]
     );
-    return res.rows.map((r) => ({
-      id: r.id,
-      branchId: r.branch_id,
-      periodId: r.period_id,
-      assetId: r.asset_id,
-      assetCode: r.asset_code,
-      assetTitle: r.asset_title,
-      jalaliMonth: Number(r.jalali_month),
-      depreciationAmount: Number(r.depreciation_amount),
-      journalVoucherId: r.journal_voucher_id,
-      journalVoucherNo: r.journal_voucher_no,
-      postedBy: r.posted_by,
-      postedAt: new Date(r.posted_at).toISOString(),
-    }));
+    return res.rows.map(mapDepreciationRunRow);
   }
 
   return localStage2Store.depreciationRuns
     .filter((r) => r.branchId === branchId && r.periodId === periodId)
-    .sort((a, b) => b.jalaliMonth - a.jalaliMonth);
+    .sort((a, b) => (b.jalaliYear || 0) - (a.jalaliYear || 0) || b.jalaliMonth - a.jalaliMonth);
 }
 
 export async function previewMonthlyDepreciation(
   branchId: string,
   periodId: string,
-  jalaliMonth: number
+  jalaliMonth: number,
+  explicitYear?: number
 ): Promise<
   Array<{
     assetId: string;
     assetCode: string;
+    assetTag: string;
     assetTitle: string;
+    depreciationMethod: AccFixedAsset['depreciationMethod'];
+    acquisitionDate: string;
     remainingDepreciable: number;
     monthlyAmount: number;
     alreadyPosted: boolean;
+    eligible: boolean;
+    skipReason?: string;
     depExpenseAccountId: string;
     accumulatedDepAccountId: string;
+    costScope: AccAssetCostScope;
+    departmentId: string | null;
     costCenter: string | null;
+    allocations: ReturnType<typeof allocateRialByCostAllocations>;
   }>
 > {
   const month = Math.min(12, Math.max(1, Math.round(Number(jalaliMonth || 1))));
+  const year = resolveJalaliYear(periodId, undefined, explicitYear);
   const [assets, runs] = await Promise.all([
     listFixedAssets(branchId),
     listDepreciationRuns(branchId, periodId),
   ]);
-  const postedAssetIds = new Set(runs.filter((r) => r.jalaliMonth === month).map((r) => r.assetId));
+  const postedAssetIds = new Set(
+    runs
+      .filter((r) => r.jalaliMonth === month && (!r.jalaliYear || r.jalaliYear === year))
+      .map((r) => r.assetId)
+  );
 
   return assets
-    .filter((a) => a.status === 'active')
+    .filter((a) => a.status !== 'disposed' && a.status !== 'scrapped')
     .map((a) => {
       const depreciableBase = Math.max(0, a.acquisitionCost - a.salvageValue);
       const remaining = Math.max(0, depreciableBase - a.accumulatedDepreciation);
-      const life = Math.max(1, Number(a.usefulLifeMonths || 60));
-      let rawMonthly = 0;
-      if (a.depreciationMethod === 'declining_balance') {
-        const bookValue = Math.max(0, a.acquisitionCost - a.accumulatedDepreciation);
-        rawMonthly = Math.round(bookValue * (2 / life));
-      } else {
-        rawMonthly = Math.round(depreciableBase / life);
-      }
-      const monthly = Math.min(remaining, Math.max(0, rawMonthly));
+      const calc = computeAssetMonthlyDepreciation(a, year, month);
+      const alreadyPosted = postedAssetIds.has(a.id);
+      const allocations = allocateRialByCostAllocations(
+        calc.monthlyAmount,
+        a.costScope,
+        a.departmentId,
+        a.costAllocations
+      );
       return {
         assetId: a.id,
         assetCode: a.assetCode,
+        assetTag: a.assetTag || a.assetCode,
         assetTitle: a.title,
+        depreciationMethod: a.depreciationMethod,
+        acquisitionDate: a.acquisitionDate,
         remainingDepreciable: remaining,
-        monthlyAmount: monthly,
-        alreadyPosted: postedAssetIds.has(a.id),
+        monthlyAmount: calc.monthlyAmount,
+        alreadyPosted,
+        eligible: !alreadyPosted && calc.eligible,
+        skipReason: alreadyPosted ? 'قبلاً ثبت شده' : calc.skipReason,
         depExpenseAccountId: a.depExpenseAccountId || '',
         accumulatedDepAccountId: a.accumulatedDepAccountId || '',
+        costScope: a.costScope,
+        departmentId: a.departmentId || null,
         costCenter: a.costCenter || null,
+        allocations,
       };
-    })
-    .filter((x) => x.monthlyAmount > 0 || x.alreadyPosted);
+    });
 }
 
 export async function postMonthlyDepreciation(
@@ -2284,48 +3790,99 @@ export async function postMonthlyDepreciation(
   periodId: string,
   jalaliMonth: number,
   voucherDate: string,
-  actor: Stage2Actor
+  actor: Stage2Actor,
+  explicitYear?: number
 ): Promise<{ postedAssets: number; totalAmount: number; journalVoucherId: string; journalVoucherNo: string }> {
   const rawMonth = Number(jalaliMonth);
   if (!Number.isInteger(rawMonth) || rawMonth < 1 || rawMonth > 12) {
     throw new Error('ماه شمسی برای ثبت استهلاک باید عددی صحیح بین ۱ تا ۱۲ باشد.');
   }
   const month = rawMonth;
-  const preview = await previewMonthlyDepreciation(branchId, periodId, month);
-  const eligible = preview.filter((p) => !p.alreadyPosted && p.monthlyAmount > 0);
+  const normalizedDate = normalizeAccountingJalaliDate(voucherDate) || voucherDate;
+  const dateMatch = String(normalizedDate).match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (!dateMatch) {
+    throw new Error('تاریخ سند استهلاک باید به فرمت معتبر شمسی (YYYY/MM/DD) باشد.');
+  }
+  const voucherYear = Number(dateMatch[1]);
+  const voucherMonth = Number(dateMatch[2]);
+  if (voucherMonth !== month) {
+    throw new Error(`ماه تاریخ سند (${voucherMonth}) با ماه انتخابی استهلاک (${month}) مطابقت ندارد.`);
+  }
+  const year = resolveJalaliYear(periodId, normalizedDate, explicitYear || voucherYear);
+
+  const preview = await previewMonthlyDepreciation(branchId, periodId, month, year);
+  const eligible = preview.filter((p) => p.eligible && !p.alreadyPosted && p.monthlyAmount > 0);
   if (eligible.length === 0) {
-    throw new Error(`برای ماه ${month} دارایی قابل استهلاک ثبت‌نشده‌ای وجود ندارد.`);
+    throw new Error(`برای ماه ${month} سال ${year} دارایی قابل استهلاک ثبت‌نشده‌ای وجود ندارد.`);
   }
 
-  const lines: Array<{
-    accountId: string;
-    costCenter?: string | null;
-    description: string;
-    debit: number;
-    credit: number;
-  }> = [];
+  // Group GL debit lines by (depExpenseAccountId, costCenter) and credit lines by accumulatedDepAccountId
+  const debitGroups = new Map<string, { accountId: string; costCenter: string; amount: number; labels: string[] }>();
+  const creditGroups = new Map<string, { accountId: string; amount: number; labels: string[] }>();
   let totalAmount = 0;
 
   for (const item of eligible) {
+    if (!item.depExpenseAccountId || !item.accumulatedDepAccountId) {
+      throw new Error(`حساب‌های استهلاک برای دارایی «${item.assetTag} — ${item.assetTitle}» کامل نیست.`);
+    }
     totalAmount += item.monthlyAmount;
+    for (const slice of item.allocations) {
+      if (slice.amountRial <= 0) continue;
+      const dKey = `${item.depExpenseAccountId}::${slice.costCenter}`;
+      const prev = debitGroups.get(dKey);
+      const label = `${item.assetTag}`;
+      if (prev) {
+        prev.amount += slice.amountRial;
+        if (!prev.labels.includes(label)) prev.labels.push(label);
+      } else {
+        debitGroups.set(dKey, {
+          accountId: item.depExpenseAccountId,
+          costCenter: slice.costCenter,
+          amount: slice.amountRial,
+          labels: [label],
+        });
+      }
+    }
+    const cPrev = creditGroups.get(item.accumulatedDepAccountId);
+    if (cPrev) {
+      cPrev.amount += item.monthlyAmount;
+      cPrev.labels.push(item.assetTag);
+    } else {
+      creditGroups.set(item.accumulatedDepAccountId, {
+        accountId: item.accumulatedDepAccountId,
+        amount: item.monthlyAmount,
+        labels: [item.assetTag],
+      });
+    }
+  }
+
+  const scopeTitle = (cc: string) => {
+    if (cc === 'shared_production') return 'تولیدی مشترک';
+    if (cc === 'administrative') return 'بخش اداری';
+    return cc;
+  };
+
+  const lines: Array<{ accountId: string; costCenter?: string | null; description: string; debit: number; credit: number }> = [];
+  for (const g of debitGroups.values()) {
     lines.push({
-      accountId: item.depExpenseAccountId,
-      costCenter: item.costCenter,
-      description: `هزینه استهلاک ماه ${month} — ${item.assetCode} (${item.assetTitle})`,
-      debit: item.monthlyAmount,
+      accountId: g.accountId,
+      costCenter: g.costCenter,
+      description: `هزینه استهلاک ${year}/${String(month).padStart(2, '0')} (${scopeTitle(g.costCenter)}) — ${g.labels.slice(0, 4).join('، ')}${g.labels.length > 4 ? ` (+${g.labels.length - 4})` : ''}`,
+      debit: g.amount,
       credit: 0,
     });
+  }
+  for (const g of creditGroups.values()) {
     lines.push({
-      accountId: item.accumulatedDepAccountId,
-      costCenter: item.costCenter,
-      description: `استهلاک انباشته ماه ${month} — ${item.assetCode} (${item.assetTitle})`,
+      accountId: g.accountId,
+      costCenter: null,
+      description: `استهلاک انباشته ${year}/${String(month).padStart(2, '0')} — ${g.labels.slice(0, 4).join('، ')}${g.labels.length > 4 ? ` (+${g.labels.length - 4})` : ''}`,
       debit: 0,
-      credit: item.monthlyAmount,
+      credit: g.amount,
     });
   }
 
-  const normalizedDate = normalizeAccountingJalaliDate(voucherDate) || voucherDate;
-  const sourceKey = `erp::depreciation::${branchId}::${periodId}::m${month}::${eligible.map((e) => e.assetId).sort().join(',')}`;
+  const sourceKey = `erp::depreciation::${branchId}::${periodId}::y${year}m${month}::${eligible.map((e) => e.assetId).sort().join(',')}`;
   const pool = await getStage2Pool(branchId);
   const now = new Date().toISOString();
 
@@ -2337,10 +3894,10 @@ export async function postMonthlyDepreciation(
         voucherDate: normalizedDate,
         effectiveDate: normalizedDate,
         voucherType: 'depreciation',
-        description: `سند استهلاک ماه ${month} (${eligible.length} قلم دارایی ثابت)`,
+        description: `سند استهلاک ${year}/${String(month).padStart(2, '0')} (${eligible.length} قلم دارایی ثابت)`,
         sourceSystem: 'erp',
         sourceType: 'depreciation_run',
-        sourceDocumentId: `m${month}`,
+        sourceDocumentId: `${year}-m${month}`,
         sourceKey,
         submitForApproval: true,
         lines,
@@ -2350,15 +3907,23 @@ export async function postMonthlyDepreciation(
     const posted = await approveAndPostVoucher(branchId, periodId, saved.voucher.id, toAuthUser(actor));
     const voucherNoStr = String(posted.voucherNo);
     for (const item of eligible) {
+      const allocSnapshot: AccAssetCostAllocation[] = item.allocations.map((s) => ({
+        scope: s.scope,
+        departmentId: s.departmentId,
+        departmentName: s.departmentName,
+        percent: s.percent,
+      }));
       localStage2Store.depreciationRuns.push({
         id: uid('deprun'),
         branchId,
         periodId,
         assetId: item.assetId,
-        assetCode: item.assetCode,
+        assetCode: item.assetTag,
         assetTitle: item.assetTitle,
+        jalaliYear: year,
         jalaliMonth: month,
         depreciationAmount: item.monthlyAmount,
+        costAllocations: allocSnapshot,
         journalVoucherId: posted.id,
         journalVoucherNo: voucherNoStr,
         postedBy: actor.name,
@@ -2372,13 +3937,21 @@ export async function postMonthlyDepreciation(
         }
         asset.updatedAt = now;
       }
+      await insertAssetEvent(null, {
+        branchId,
+        assetId: item.assetId,
+        eventType: 'depreciation',
+        eventDate: normalizedDate,
+        amountRial: item.monthlyAmount,
+        toCostScope: item.costScope,
+        toDeptId: item.departmentId,
+        voucherId: posted.id,
+        voucherNo: voucherNoStr,
+        description: `ثبت استهلاک ماه ${month} سال ${year}`,
+        createdBy: actor.name,
+      });
     }
-    return {
-      postedAssets: eligible.length,
-      totalAmount,
-      journalVoucherId: posted.id,
-      journalVoucherNo: voucherNoStr,
-    };
+    return { postedAssets: eligible.length, totalAmount, journalVoucherId: posted.id, journalVoucherNo: voucherNoStr };
   }
 
   const client = await pool.connect();
@@ -2391,10 +3964,10 @@ export async function postMonthlyDepreciation(
         voucherDate: normalizedDate,
         effectiveDate: normalizedDate,
         voucherType: 'depreciation',
-        description: `سند استهلاک ماه ${month} (${eligible.length} قلم دارایی ثابت)`,
+        description: `سند استهلاک ${year}/${String(month).padStart(2, '0')} (${eligible.length} قلم دارایی ثابت)`,
         sourceSystem: 'erp',
         sourceType: 'depreciation_run',
-        sourceDocumentId: `m${month}`,
+        sourceDocumentId: `${year}-m${month}`,
         sourceKey,
         submitForApproval: true,
         lines,
@@ -2402,48 +3975,41 @@ export async function postMonthlyDepreciation(
       toBridgeMakerUser('depreciation'),
       { txClient: client }
     );
-
     const posted = await approveAndPostVoucher(branchId, periodId, saved.voucher.id, toAuthUser(actor), {
       txClient: client,
     });
     const voucherNoStr = String(posted.voucherNo);
 
     for (const item of eligible) {
-      const runRec: AccDepreciationRun = {
-        id: uid('deprun'),
-        branchId,
-        periodId,
-        assetId: item.assetId,
-        assetCode: item.assetCode,
-        assetTitle: item.assetTitle,
-        jalaliMonth: month,
-        depreciationAmount: item.monthlyAmount,
-        journalVoucherId: posted.id,
-        journalVoucherNo: voucherNoStr,
-        postedBy: actor.name,
-        postedAt: now,
-      };
+      const allocSnapshot: AccAssetCostAllocation[] = item.allocations.map((s) => ({
+        scope: s.scope,
+        departmentId: s.departmentId,
+        departmentName: s.departmentName,
+        percent: s.percent,
+      }));
       await client.query(
         `INSERT INTO acc_depreciation_runs (
-           id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_month,
-           depreciation_amount, journal_voucher_id, journal_voucher_no, posted_by, posted_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+           id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_year, jalali_month,
+           depreciation_amount, cost_allocations_json, journal_voucher_id, journal_voucher_no, posted_by, posted_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14)`,
         [
-          runRec.id,
-          runRec.branchId,
-          runRec.periodId,
-          runRec.assetId,
-          runRec.assetCode,
-          runRec.assetTitle,
-          runRec.jalaliMonth,
-          runRec.depreciationAmount,
-          runRec.journalVoucherId,
-          runRec.journalVoucherNo,
-          runRec.postedBy,
-          runRec.postedAt,
+          uid('deprun'),
+          branchId,
+          periodId,
+          item.assetId,
+          item.assetTag,
+          item.assetTitle,
+          year,
+          month,
+          item.monthlyAmount,
+          JSON.stringify(allocSnapshot),
+          posted.id,
+          voucherNoStr,
+          actor.name,
+          now,
         ]
       );
-      await client.query(
+      const upd = await client.query(
         `UPDATE acc_fixed_assets
          SET accumulated_depreciation = accumulated_depreciation + $1,
              status = CASE WHEN (accumulated_depreciation + $1) >= (acquisition_cost - salvage_value) THEN 'fully_depreciated' ELSE status END,
@@ -2451,21 +4017,219 @@ export async function postMonthlyDepreciation(
          WHERE id = $2 AND branch_id = $3 AND (accumulated_depreciation + $1) <= (acquisition_cost - salvage_value)`,
         [item.monthlyAmount, item.assetId, branchId]
       );
+      if ((upd.rowCount || 0) === 0) {
+        throw new Error(`استهلاک تجمعی دارایی «${item.assetTag}» از ارزش استهلاک‌پذیر آن فراتر رفت.`);
+      }
+      await insertAssetEvent(client, {
+        branchId,
+        assetId: item.assetId,
+        eventType: 'depreciation',
+        eventDate: normalizedDate,
+        amountRial: item.monthlyAmount,
+        toCostScope: item.costScope,
+        toDeptId: item.departmentId,
+        voucherId: posted.id,
+        voucherNo: voucherNoStr,
+        description: `ثبت استهلاک ماه ${month} سال ${year}`,
+        createdBy: actor.name,
+      });
     }
 
     await client.query('COMMIT');
-    return {
-      postedAssets: eligible.length,
-      totalAmount,
-      journalVoucherId: posted.id,
-      journalVoucherNo: voucherNoStr,
-    };
+    return { postedAssets: eligible.length, totalAmount, journalVoucherId: posted.id, journalVoucherNo: voucherNoStr };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
   } finally {
     client.release();
   }
+}
+
+export async function getAnnualDepreciationSchedule(
+  branchId: string,
+  periodId: string,
+  explicitYear?: number
+) {
+  const year = resolveJalaliYear(periodId, undefined, explicitYear);
+  const [assets, pool] = await Promise.all([
+    listFixedAssets(branchId),
+    getStage2Pool(branchId),
+  ]);
+  let runs: AccDepreciationRun[] = [];
+  if (pool) {
+    const res = await pool.query(
+      `SELECT id, branch_id, period_id, asset_id, asset_code, asset_title, jalali_year, jalali_month,
+              depreciation_amount, cost_allocations_json, journal_voucher_id, journal_voucher_no, posted_by, posted_at
+       FROM acc_depreciation_runs
+       WHERE branch_id = $1 AND (jalali_year = $2 OR (jalali_year = 0 AND period_id = $3))`,
+      [branchId, year, periodId]
+    );
+    runs = res.rows.map(mapDepreciationRunRow);
+  } else {
+    runs = localStage2Store.depreciationRuns.filter(
+      (r) => r.branchId === branchId && (r.jalaliYear === year || (!r.jalaliYear && r.periodId === periodId))
+    );
+  }
+
+  const runMap = new Map<string, AccDepreciationRun>();
+  for (const r of runs) {
+    runMap.set(`${r.assetId}:${r.jalaliMonth}`, r);
+  }
+
+  const rows = assets
+    .filter((a) => a.status !== 'disposed' && a.status !== 'scrapped')
+    .map((a) => {
+      let runningAccum = a.accumulatedDepreciation;
+      // Compute projected starting accumulated by subtracting posted runs of THIS year if we want exact replay
+      const months: Array<{ month: number; amount: number; isActual: boolean; voucherNo?: string | null }> = [];
+      let annualTotal = 0;
+      for (let m = 1; m <= 12; m++) {
+        const actual = runMap.get(`${a.id}:${m}`);
+        if (actual) {
+          months.push({
+            month: m,
+            amount: actual.depreciationAmount,
+            isActual: true,
+            voucherNo: actual.journalVoucherNo,
+          });
+          annualTotal += actual.depreciationAmount;
+        } else {
+          const calc = computeAssetMonthlyDepreciation(a, year, m, runningAccum);
+          months.push({ month: m, amount: calc.monthlyAmount, isActual: false });
+          annualTotal += calc.monthlyAmount;
+          runningAccum += calc.monthlyAmount;
+        }
+      }
+      return {
+        assetId: a.id,
+        assetTag: a.assetTag || a.assetCode,
+        title: a.title,
+        category: a.category,
+        depreciationMethod: a.depreciationMethod,
+        acquisitionDate: a.acquisitionDate,
+        costScope: a.costScope,
+        departmentId: a.departmentId || null,
+        acquisitionCost: a.acquisitionCost,
+        accumulatedDepreciation: a.accumulatedDepreciation,
+        netBookValue: Math.max(0, a.acquisitionCost - a.accumulatedDepreciation),
+        months,
+        annualTotal,
+      };
+    });
+
+  const monthlyTotals = Array.from({ length: 12 }, (_, idx) =>
+    rows.reduce((s, r) => s + (r.months[idx]?.amount || 0), 0)
+  );
+  return {
+    year,
+    rows,
+    monthlyTotals,
+    grandTotal: monthlyTotals.reduce((s, n) => s + n, 0),
+  };
+}
+
+export async function getFixedAssetsRegisterReport(
+  branchId: string,
+  periodId: string,
+  explicitYear?: number
+) {
+  const year = resolveJalaliYear(periodId, undefined, explicitYear);
+  const [assets, runs] = await Promise.all([
+    listFixedAssets(branchId),
+    listDepreciationRuns(branchId, periodId),
+  ]);
+
+  const activeAssets = assets.filter((a) => a.status !== 'disposed' && a.status !== 'scrapped');
+  const totalAcquisitionCost = activeAssets.reduce((s, a) => s + a.acquisitionCost, 0);
+  const totalAccumulatedDepreciation = activeAssets.reduce((s, a) => s + a.accumulatedDepreciation, 0);
+  const totalNetBookValue = Math.max(0, totalAcquisitionCost - totalAccumulatedDepreciation);
+
+  // Aggregate depreciation by cost center (department / shared_production / administrative)
+  const summaryMap = new Map<
+    string,
+    {
+      costCenter: string;
+      scope: AccAssetCostScope;
+      departmentId: string | null;
+      assetCount: number;
+      acquisitionCost: number;
+      accumulatedDepreciation: number;
+      netBookValue: number;
+      postedPeriodDepreciation: number;
+      projectedMonthlyDepreciation: number;
+    }
+  >();
+
+  const ensureSummary = (scope: AccAssetCostScope, departmentId: string | null) => {
+    const cc = formatCostCenterKey(scope, departmentId);
+    let rec = summaryMap.get(cc);
+    if (!rec) {
+      rec = {
+        costCenter: cc,
+        scope,
+        departmentId,
+        assetCount: 0,
+        acquisitionCost: 0,
+        accumulatedDepreciation: 0,
+        netBookValue: 0,
+        postedPeriodDepreciation: 0,
+        projectedMonthlyDepreciation: 0,
+      };
+      summaryMap.set(cc, rec);
+    }
+    return rec;
+  };
+
+  const todayMonth = Number((getTodayJalali().match(/^\d{4}\/(\d{2})\//) || [])[1] || 1);
+  for (const a of activeAssets) {
+    const costSplits = allocateRialByCostAllocations(a.acquisitionCost, a.costScope, a.departmentId, a.costAllocations);
+    const accumSplits = allocateRialByCostAllocations(a.accumulatedDepreciation, a.costScope, a.departmentId, a.costAllocations);
+    const calc = computeAssetMonthlyDepreciation(a, year, todayMonth);
+    const depSplits = allocateRialByCostAllocations(calc.monthlyAmount, a.costScope, a.departmentId, a.costAllocations);
+
+    for (let i = 0; i < costSplits.length; i++) {
+      const s = ensureSummary(costSplits[i].scope, costSplits[i].departmentId);
+      s.assetCount += 1;
+      s.acquisitionCost += costSplits[i].amountRial;
+      s.accumulatedDepreciation += accumSplits[i]?.amountRial || 0;
+      s.netBookValue += Math.max(0, costSplits[i].amountRial - (accumSplits[i]?.amountRial || 0));
+      s.projectedMonthlyDepreciation += depSplits[i]?.amountRial || 0;
+    }
+  }
+
+  const assetById = new Map(assets.map((a) => [a.id, a]));
+  for (const r of runs) {
+    const asset = assetById.get(r.assetId);
+    const splits = allocateRialByCostAllocations(
+      r.depreciationAmount,
+      asset?.costScope || 'department',
+      asset?.departmentId || null,
+      (r.costAllocations && r.costAllocations.length > 0 ? r.costAllocations : asset?.costAllocations) || null
+    );
+    for (const sp of splits) {
+      const s = ensureSummary(sp.scope, sp.departmentId);
+      s.postedPeriodDepreciation += sp.amountRial;
+    }
+  }
+
+  return {
+    year,
+    kpis: {
+      totalAssets: assets.length,
+      activeAssets: activeAssets.length,
+      totalAcquisitionCost,
+      totalAccumulatedDepreciation,
+      totalNetBookValue,
+      periodPostedDepreciation: runs.reduce((s, r) => s + r.depreciationAmount, 0),
+    },
+    assets: assets.map((a) => ({
+      ...a,
+      depreciableBase: Math.max(0, a.acquisitionCost - a.salvageValue),
+      netBookValue: Math.max(0, a.acquisitionCost - a.accumulatedDepreciation),
+      remainingDepreciable: Math.max(0, a.acquisitionCost - a.salvageValue - a.accumulatedDepreciation),
+    })),
+    costAllocationSummary: Array.from(summaryMap.values()).sort((a, b) => b.projectedMonthlyDepreciation - a.projectedMonthlyDepreciation),
+  };
 }
 
 export async function getTaxSettings(branchId: string, periodId: string): Promise<AccTaxSettings> {

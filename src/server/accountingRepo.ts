@@ -2973,6 +2973,23 @@ export async function reversePostedVoucher(
              WHERE id = $2 AND branch_id = $3`,
             [amt, dr.asset_id, branchId]
           );
+          await client.query(
+            `INSERT INTO acc_fixed_asset_events (
+               id, branch_id, asset_id, event_type, event_date, amount_rial,
+               voucher_id, voucher_no, description, created_by, created_at
+             ) VALUES ($1,$2,$3,'depreciation',$4,$5,$6,$7,$8,$9,NOW())`,
+            [
+              `fae_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+              branchId,
+              dr.asset_id,
+              revDate,
+              -amt,
+              postedRev.id,
+              String(postedRev.voucherNo),
+              `برگشت سند استهلاک #${orig.voucherNo}: ${cleanReason}`,
+              actor.fullName || actor.username || 'system',
+            ]
+          );
         }
       }
 

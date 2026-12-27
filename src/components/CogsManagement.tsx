@@ -5,6 +5,7 @@
 
 import React, { useState, useMemo } from 'react';
 import { useErpFeedback } from './ui/ToastContext';
+import { RialInput } from './ui/RialInput';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   AppDatabase, Product, ProductSale, Item, ItemRecipeConsumptionUnit, ProductFormula, ProductFormulaItem, ProductFormulaBatchSpec, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
@@ -6363,11 +6364,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                 </div>
                                 {isEditingPurchaseCost && canManualEditBase ? (
                                   <div className="flex items-center gap-1">
-                                    <input
-                                      type="text"
-                                      inputMode="numeric"
+                                    <RialInput
                                       value={tempPurchaseCost}
-                                      onChange={(e) => setTempPurchaseCost(e.target.value)}
+                                      onRawChange={setTempPurchaseCost}
+                                      allowDecimal
                                       onKeyDown={(e) => {
                                         if (e.key === 'Enter') handleSavePurchaseCost();
                                         if (e.key === 'Escape') setIsEditingPurchaseCost(false);
@@ -9049,13 +9049,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 font-mono">
                     {searchedLossyProductsList.map((x, idx) => (
-                      <div key={x.sale?.id || `${x.prod.id}-${idx}`} className="bg-slate-900/80 border border-rose-900/30 p-3 rounded-xl text-xs flex justify-between items-center shadow-sm">
-                        <div>
-                          <strong className="block text-white font-sans mb-1">{x.prod.name}</strong>
-                          <span className="text-slate-400">فروش: {formatWithCommas(x.prod.salePrice)} <span className="text-slate-700 font-normal">| تمام شده: {formatWithCommas(x.unitCogs ?? x.prod.cogsPrice)}</span></span>
+                      <div key={x.sale?.id || `${x.prod.id}-${idx}`} className="bg-slate-900/80 border border-rose-900/30 p-3 rounded-xl text-xs flex flex-wrap justify-between items-center gap-2 shadow-sm min-w-0">
+                        <div className="min-w-0 break-words">
+                          <strong className="block text-white font-sans mb-1 truncate">{x.prod.name}</strong>
+                          <span className="text-slate-400 break-words">فروش: <span dir="ltr" className="tabular-nums inline-block">{formatWithCommas(x.prod.salePrice)}</span> <span className="text-slate-700 font-normal">| تمام شده: <span dir="ltr" className="tabular-nums inline-block">{formatWithCommas(x.unitCogs ?? x.prod.cogsPrice)}</span></span></span>
                         </div>
-                        <div className="text-rose-400 font-bold">
-                          ضرر: {formatWithCommas(Math.abs(x.profitValue))} ریال
+                        <div className="text-rose-400 font-bold break-words shrink-0">
+                          ضرر: <span dir="ltr" className="tabular-nums inline-block">{formatWithCommas(Math.abs(x.profitValue))}</span> ریال
                         </div>
                       </div>
                     ))}
@@ -9279,7 +9279,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               <span className="text-xs text-slate-400 font-medium">تغییر ریالی درآمد کل</span>
               <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 min-w-0">
                 <div className="flex flex-wrap items-baseline gap-1 min-w-0">
-                  <span className={`text-xs sm:text-sm font-black font-mono tabular-nums tracking-tight break-words ${processedComparisonTotals.revGrowthSum >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  <span dir="ltr" className={`text-xs sm:text-sm font-black font-mono tabular-nums tracking-tight break-words inline-block ${processedComparisonTotals.revGrowthSum >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {processedComparisonTotals.revGrowthSum >= 0 ? '+' : ''}{formatWithCommas(Math.round(processedComparisonTotals.revGrowthSum))}
                   </span>
                   <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
@@ -9290,9 +9290,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
             </div>
             <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
-              <span className="text-xs text-slate-400 font-medium">نسبت درصد ارتقای فروش ریالی</span>
-              <div className="mt-2 flex items-baseline gap-1">
-                <span className={`text-xs sm:text-sm font-black font-mono tabular-nums tracking-tight ${processedComparisonTotals.revGrowthSum >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              <span className="text-xs text-slate-400 font-medium truncate">نسبت درصد ارتقای فروش ریالی</span>
+              <div className="mt-2 flex items-baseline gap-1 min-w-0">
+                <span dir="ltr" className={`text-xs sm:text-sm font-black font-mono tabular-nums tracking-tight inline-block ${processedComparisonTotals.revGrowthSum >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                   {processedComparisonTotals.revGrowthSum >= 0 ? '+' : ''}
                   {processedComparisonTotals.priorRevSum > 0 
                     ? (processedComparisonTotals.revGrowthSum / processedComparisonTotals.priorRevSum * 100).toFixed(1) 

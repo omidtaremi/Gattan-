@@ -207,12 +207,12 @@ export const SepidarGlReadinessPanel: React.FC<Props> = ({
           {summaries.map((s) => (
             <div
               key={s.kind}
-              className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2 text-xs"
+              className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2 text-xs min-w-0"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-black text-slate-900 dark:text-slate-100">{s.title}</span>
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <span className="font-black text-slate-900 dark:text-slate-100 truncate">{s.title}</span>
                 <span
-                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
                     s.ownershipAllowed && s.bridgeEnabled
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                       : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -222,30 +222,30 @@ export const SepidarGlReadinessPanel: React.FC<Props> = ({
                 </span>
               </div>
 
-              <div className="font-mono font-black text-sm text-cyan-700 dark:text-cyan-400">
+              <div dir="ltr" className="font-mono font-black tabular-nums break-words text-right text-sm text-cyan-700 dark:text-cyan-400">
                 {formatRial(s.totalNetRial)}
               </div>
 
               {(s.kind === 'sepidar_receipts' || s.kind === 'sepidar_payments') && s.totalNetRial > 0 && (
-                <div className="text-[10px] text-slate-500 font-mono leading-4">
-                  نقد: {toPersianDigits(formatWithCommas(s.cashRial))} | POS:{' '}
-                  {toPersianDigits(formatWithCommas(s.posRial))} | بانک:{' '}
-                  {toPersianDigits(formatWithCommas(s.bankRial))}
+                <div className="text-[10px] text-slate-500 font-mono tabular-nums leading-4 break-words">
+                  نقد: <span dir="ltr" className="inline-block">{toPersianDigits(formatWithCommas(s.cashRial))}</span> | POS:{' '}
+                  <span dir="ltr" className="inline-block">{toPersianDigits(formatWithCommas(s.posRial))}</span> | بانک:{' '}
+                  <span dir="ltr" className="inline-block">{toPersianDigits(formatWithCommas(s.bankRial))}</span>
                 </div>
               )}
 
               <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px] border-t border-slate-200/70 dark:border-slate-800">
-                <span className="text-slate-600 dark:text-slate-400">
-                  کل اسناد: <strong>{toPersianDigits(String(s.totalCount))}</strong>
+                <span className="text-slate-600 dark:text-slate-400 truncate">
+                  کل اسناد: <strong className="font-mono tabular-nums">{toPersianDigits(String(s.totalCount))}</strong>
                 </span>
-                <span className="text-emerald-600 dark:text-emerald-400">
-                  ثبت‌شده: <strong>{toPersianDigits(String(s.postedCount))}</strong>
+                <span className="text-emerald-600 dark:text-emerald-400 truncate">
+                  ثبت‌شده: <strong className="font-mono tabular-nums">{toPersianDigits(String(s.postedCount))}</strong>
                 </span>
-                <span className="text-sky-600 dark:text-sky-400">
-                  آماده ثبت: <strong>{toPersianDigits(String(s.readyCount))}</strong>
+                <span className="text-sky-600 dark:text-sky-400 truncate">
+                  آماده ثبت: <strong className="font-mono tabular-nums">{toPersianDigits(String(s.readyCount))}</strong>
                 </span>
-                <span className={s.quarantinedUnknownStatusCount > 0 ? 'text-amber-600 dark:text-amber-400 font-bold' : 'text-slate-500'}>
-                  قرنطینه وضعیت: <strong>{toPersianDigits(String(s.quarantinedUnknownStatusCount))}</strong>
+                <span className={`truncate ${s.quarantinedUnknownStatusCount > 0 ? 'text-amber-600 dark:text-amber-400 font-bold' : 'text-slate-500'}`}>
+                  قرنطینه وضعیت: <strong className="font-mono tabular-nums">{toPersianDigits(String(s.quarantinedUnknownStatusCount))}</strong>
                 </span>
               </div>
 

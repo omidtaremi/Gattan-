@@ -46,6 +46,7 @@ const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: stri
   { version: '017', filename: '017_cashback_clawback_and_numeric_precision.sql' },
   { version: '018', filename: '018_collection_period_index.sql' },
   { version: '019', filename: '019_pos_invoices_perf_indexes.sql' },
+  { version: '020', filename: '020_fixed_assets_module.sql' },
 ];
 
 const completedBranchRuns = new Set<string>();

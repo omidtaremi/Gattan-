@@ -513,58 +513,58 @@ export default function CustomerPhoneDirectoryPanel({
     <div className="space-y-5 font-sans text-right" dir="rtl">
       {/* 4 SUMMARY KPI CARDS */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-            <span>کل موبایل‌های یکتا</span>
-            <Phone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+            <span className="truncate">کل موبایل‌های یکتا</span>
+            <Phone className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums">
+          <div dir="ltr" className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums text-right">
             {toPersianDigits(formatWithCommas(kpi.totalUnique))}
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 break-words">
             {toPersianDigits(formatWithCommas(kpi.eligibleCount))} مجاز پیامک
             {kpi.optedOutCount > 0 && ` · ${toPersianDigits(kpi.optedOutCount)} لغو عضویت`}
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-            <span>صندوق فروش و سپیدار</span>
-            <Users className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+            <span className="truncate">صندوق فروش و سپیدار</span>
+            <Users className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
           </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums">
+          <div dir="ltr" className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums text-right">
             {toPersianDigits(formatWithCommas(kpi.posAndSepidarCount))}
           </div>
-          <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 font-medium">
+          <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 font-medium break-words">
             شامل {toPersianDigits(formatWithCommas(kpi.sepidarWalkInCount))} مشتری متفرقه سپیدار
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-            <span>فروشگاه آنلاین و سفارش تولید</span>
-            <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+            <span className="truncate">فروشگاه آنلاین و سفارش تولید</span>
+            <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
           </div>
-          <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums">
+          <div dir="ltr" className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums text-right">
             {toPersianDigits(formatWithCommas(kpi.onlineAndProdCount))}
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 break-words">
             آنلاین: {toPersianDigits(formatWithCommas(channelCounts.online_store))} · تولیدی:{' '}
             {toPersianDigits(formatWithCommas(channelCounts.production_order))}
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-500/30 rounded-2xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-300 font-bold mb-1.5">
-            <span>
+        <div className="bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-500/30 rounded-2xl p-4 shadow-sm min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300 font-bold mb-1.5">
+            <span className="truncate">
               {selectedMobiles.size > 0 ? 'مخاطبان انتخاب‌شده' : 'مخاطبان فیلتر فعلی'}
             </span>
-            <MessageSquareText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <MessageSquareText className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           </div>
-          <div className="text-xl sm:text-2xl font-black text-emerald-700 dark:text-emerald-300 tabular-nums">
+          <div dir="ltr" className="text-xl sm:text-2xl font-black text-emerald-700 dark:text-emerald-300 tabular-nums text-right">
             {toPersianDigits(formatWithCommas(kpi.targetCount))}
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">
             آماده ارسال پیامک یا خروجی اکسل
           </div>
         </div>

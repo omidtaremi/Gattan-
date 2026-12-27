@@ -129,22 +129,24 @@ function safeImportData(data: any[]): any[] {
 
 export function exportDatabaseToExcel(db: AppDatabase) {
   const wb = XLSX.utils.book_new();
-  const addedSheetNames = new Set<string>();
+  wb.Workbook = { Views: [{ RTL: true }] };
+  const addedSheetNamesLower = new Set<string>();
 
   // Helper to add sheet safely (with automatic chunking for huge tables > MAX_ROWS_PER_SHEET)
   const addSheet = (data: any[], sheetName: string) => {
     const reserveUniqueSheetName = (rawName: string): string => {
       let safeName = rawName.slice(0, 31).replace(/[:\\\/\?\*\[\]]/g, '_');
-      if (addedSheetNames.has(safeName)) {
-        safeName = `${safeName.slice(0, 27)}_${addedSheetNames.size}`;
+      if (addedSheetNamesLower.has(safeName.toLowerCase())) {
+        safeName = `${safeName.slice(0, 27)}_${addedSheetNamesLower.size}`;
       }
-      addedSheetNames.add(safeName);
+      addedSheetNamesLower.add(safeName.toLowerCase());
       return safeName;
     };
 
     if (!data || !Array.isArray(data) || data.length === 0) {
       const safeName = reserveUniqueSheetName(sheetName);
       const ws = XLSX.utils.aoa_to_sheet([['خالی']]);
+      ws['!views'] = [{ RTL: true }];
       XLSX.utils.book_append_sheet(wb, ws, safeName);
       return;
     }
@@ -153,6 +155,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
       const safeName = reserveUniqueSheetName(sheetName);
       const safeData = safeExportData(data);
       const ws = XLSX.utils.json_to_sheet(safeData);
+      ws['!views'] = [{ RTL: true }];
       XLSX.utils.book_append_sheet(wb, ws, safeName);
       return;
     }
@@ -168,6 +171,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
       const safeName = reserveUniqueSheetName(partName);
       const safeChunk = safeExportData(data.slice(start, end));
       const ws = XLSX.utils.json_to_sheet(safeChunk);
+      ws['!views'] = [{ RTL: true }];
       XLSX.utils.book_append_sheet(wb, ws, safeName);
     }
   };
@@ -682,7 +686,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
 
   if (Array.isArray(db.customerOrderPurposes) && db.customerOrderPurposes.length > 0) {
     addSheet(
-      db.customerOrderPurposes.map((title) => ({ title })),
+      db.customerOrderPurposes.map((purpose, idx) => ({ id: String(idx + 1), purpose, title: purpose })),
       "Customer_Order_Purposes"
     );
   }
@@ -1620,12 +1624,16 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   addPayloadCollectionSheet(db.counterpartySettlements, "Counterparty_Settlements");
   addPayloadCollectionSheet(db.cashierShiftCloseouts, "Cashier_Shift_Closeouts");
 
-  // 73–75. Units, Packaging, Leave Buyout Items
+  // 73–74. Units, Packaging (Leave_Buyout_Salary_Items already exported once above)
   addPayloadCollectionSheet(db.unitsOfMeasurement, "Units_Of_Measurement");
   addPayloadCollectionSheet(db.packagingTypes, "Packaging_Types");
-  addPayloadCollectionSheet(db.leaveBuyoutSalaryItems, "Leave_Buyout_Items");
 
-  // 76–81. Barcode, Production Planning, Daily Orders, EOD Surplus & Customer Orders
+  // 75. Conversion Audits & Waste Standards
+  addPayloadCollectionSheet(db.itemConversionAudits, "Item_Conversion_Audits");
+  addPayloadCollectionSheet(db.wasteConversionStandards, "Waste_Conversion_Standards");
+
+  // 76–78. Barcode, Production Planning Settings & Orders
+  // (Daily_Dept_Orders, EOD_Surplus_Records, and Customer_Order_Purposes already exported once above)
   if (db.barcodeSettings || (db.barcodeSettingsByPeriod && Object.keys(db.barcodeSettingsByPeriod).length > 0)) {
     addSheet(
       [{
@@ -1650,14 +1658,6 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     );
   }
   addPayloadCollectionSheet(db.productionPlanningOrders, "Prod_Planning_Orders");
-  addPayloadCollectionSheet(db.dailyDepartmentOrders, "Daily_Department_Orders");
-  addPayloadCollectionSheet(db.endOfDaySurplusRecords, "Eod_Surplus_Records");
-  if (Array.isArray(db.customerOrderPurposes) && db.customerOrderPurposes.length > 0) {
-    addSheet(
-      db.customerOrderPurposes.map((purpose, idx) => ({ id: String(idx + 1), purpose })),
-      "Customer_Order_Purposes"
-    );
-  }
 
   // 83. Period-Scoped Extra Configs (قابلیت‌های پرسنل، قالب قرارداد و قوانین حقوق به تفکیک دوره)
   const hasPeriodScopedConfigs =
@@ -1734,9 +1734,10 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     'sql_server_config', 'bank_accounts', 'cash_drawers', 'pos_terminals', 'cashiers',
     'cheque_books', 'cheque_leaves', 'treasury_receipts', 'treasury_payments',
     'barter_transactions', 'counterparty_settlements', 'cashier_shift_closeouts',
-    'units_of_measurement', 'packaging_types', 'leave_buyout_items', 'barcode_settings',
-    'prod_planning_settings', 'prod_planning_orders', 'daily_department_orders',
-    'eod_surplus_records', 'customer_prod_orders', 'customer_order_purposes',
+    'units_of_measurement', 'packaging_types', 'leave_buyout_items', 'leave_buyout_salary_items',
+    'item_conversion_audits', 'waste_conversion_standards', 'barcode_settings',
+    'prod_planning_settings', 'prod_planning_orders', 'daily_department_orders', 'daily_dept_orders',
+    'eod_surplus_records', 'customer_production_orders', 'customer_order_purposes',
     'digital_menu_config', 'period_scoped_configs', 'backup_meta',
     'لیست حقوق', 'دوره های حقوق', 'محاسبه حقوق و دستمزد',
     'ریز اقلام حقوق', 'تایید مغایرت ها', 'تاییدات مغایرت شیفت', 'approvedmismatches',
@@ -2268,11 +2269,13 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   const customerOrderPurposesRows = getSheetData("Customer_Order_Purposes");
   if (customerOrderPurposesRows && customerOrderPurposesRows.length > 0) {
     const parsedPurposes = customerOrderPurposesRows
-      .map(r => String(r.title || '').trim())
+      .map(r => String(r.purpose || r.title || '').trim())
       .filter(Boolean);
     if (parsedPurposes.length > 0) {
       result.customerOrderPurposes = parsedPurposes;
     }
+  } else if (currentDb.customerOrderPurposes) {
+    result.customerOrderPurposes = currentDb.customerOrderPurposes;
   }
 
   // 16b2. Daily Department Production Orders
@@ -3256,10 +3259,17 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   result.counterpartySettlements = restorePayloadCollection("Counterparty_Settlements", currentDb.counterpartySettlements);
   result.cashierShiftCloseouts = restorePayloadCollection("Cashier_Shift_Closeouts", currentDb.cashierShiftCloseouts);
 
-  // 73–75. Units, Packaging, Leave Buyout Items
+  // 73–75. Units, Packaging, Conversion Audits, Waste Standards & Legacy Aliases
   result.unitsOfMeasurement = restorePayloadCollection("Units_Of_Measurement", currentDb.unitsOfMeasurement);
   result.packagingTypes = restorePayloadCollection("Packaging_Types", currentDb.packagingTypes);
-  result.leaveBuyoutSalaryItems = restorePayloadCollection("Leave_Buyout_Items", currentDb.leaveBuyoutSalaryItems);
+  result.itemConversionAudits = restorePayloadCollection("Item_Conversion_Audits", currentDb.itemConversionAudits);
+  result.wasteConversionStandards = restorePayloadCollection("Waste_Conversion_Standards", currentDb.wasteConversionStandards);
+  if (!leaveBuyoutSalaryItemsRows) {
+    const legacyLeaveRows = getSheetData("Leave_Buyout_Items");
+    if (legacyLeaveRows) {
+      result.leaveBuyoutSalaryItems = restorePayloadCollection("Leave_Buyout_Items", currentDb.leaveBuyoutSalaryItems);
+    }
+  }
 
   // 76. Barcode Settings
   const barcodeRows = getSheetData("Barcode_Settings");
@@ -3297,18 +3307,19 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     }
   }
 
-  // 78–80. Production Planning Orders, Daily Orders, EOD Surplus & Customer Order Purposes
+  // 78. Production Planning Orders (+ backward-compat fallbacks for old duplicate sheet names)
   result.productionPlanningOrders = restorePayloadCollection("Prod_Planning_Orders", currentDb.productionPlanningOrders);
-  result.dailyDepartmentOrders = restorePayloadCollection("Daily_Department_Orders", currentDb.dailyDepartmentOrders);
-  result.endOfDaySurplusRecords = restorePayloadCollection("Eod_Surplus_Records", currentDb.endOfDaySurplusRecords);
-
-  const purposesRows = getSheetData("Customer_Order_Purposes");
-  if (purposesRows && purposesRows.length > 0) {
-    result.customerOrderPurposes = purposesRows
-      .map((r: any) => String(r.purpose || '').trim())
-      .filter(Boolean);
-  } else if (currentDb.customerOrderPurposes) {
-    result.customerOrderPurposes = currentDb.customerOrderPurposes;
+  if (!dailyDeptOrdersRows) {
+    const legacyDailyDeptRows = getSheetData("Daily_Department_Orders");
+    if (legacyDailyDeptRows) {
+      result.dailyDepartmentOrders = restorePayloadCollection("Daily_Department_Orders", currentDb.dailyDepartmentOrders);
+    }
+  }
+  if (!eodSurplusRows) {
+    const legacyEodRows = getSheetData("Eod_Surplus_Records");
+    if (legacyEodRows) {
+      result.endOfDaySurplusRecords = restorePayloadCollection("Eod_Surplus_Records", currentDb.endOfDaySurplusRecords);
+    }
   }
 
   // 83. Period-Scoped Extra Configs

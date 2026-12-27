@@ -619,57 +619,61 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         {/* Total Debit */}
-        <div className="rounded-2xl border border-rose-200/70 dark:border-rose-500/25 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-bold text-rose-700 dark:text-rose-400">
-            <span>جمع کل بدهکار (ریال)</span>
-            <ArrowUpRight className="w-4 h-4" />
+        <div className="rounded-2xl border border-rose-200/70 dark:border-rose-500/25 bg-white dark:bg-slate-900 p-4 space-y-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-bold text-rose-700 dark:text-rose-400">
+            <span className="truncate">جمع کل بدهکار (ریال)</span>
+            <ArrowUpRight className="w-4 h-4 shrink-0" />
           </div>
-          <div className="text-lg font-black font-mono tabular-nums text-slate-900 dark:text-white">
-            {fmtRialNum(filteredTotals.totalDebitRial)}
-            <span className="text-[11px] font-sans font-bold text-slate-400 mr-1">ریال</span>
+          <div className="flex flex-wrap items-baseline gap-1 min-w-0">
+            <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-slate-900 dark:text-white">
+              {fmtRialNum(filteredTotals.totalDebitRial)}
+            </span>
+            <span className="text-[11px] font-sans font-bold text-slate-400 shrink-0">ریال</span>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
             تعداد حساب‌های بدهکار (طلب ما):{' '}
-            <strong className="text-rose-600 dark:text-rose-400 font-mono">
+            <strong dir="ltr" className="text-rose-600 dark:text-rose-400 font-mono tabular-nums inline-block">
               {filteredTotals.debitCount.toLocaleString('fa-IR')}
             </strong>
           </div>
         </div>
 
         {/* Total Credit */}
-        <div className="rounded-2xl border border-emerald-200/70 dark:border-emerald-500/25 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-bold text-emerald-700 dark:text-emerald-400">
-            <span>جمع کل بستانکار (ریال)</span>
-            <ArrowDownLeft className="w-4 h-4" />
+        <div className="rounded-2xl border border-emerald-200/70 dark:border-emerald-500/25 bg-white dark:bg-slate-900 p-4 space-y-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+            <span className="truncate">جمع کل بستانکار (ریال)</span>
+            <ArrowDownLeft className="w-4 h-4 shrink-0" />
           </div>
-          <div className="text-lg font-black font-mono tabular-nums text-slate-900 dark:text-white">
-            {fmtRialNum(filteredTotals.totalCreditRial)}
-            <span className="text-[11px] font-sans font-bold text-slate-400 mr-1">ریال</span>
+          <div className="flex flex-wrap items-baseline gap-1 min-w-0">
+            <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-slate-900 dark:text-white">
+              {fmtRialNum(filteredTotals.totalCreditRial)}
+            </span>
+            <span className="text-[11px] font-sans font-bold text-slate-400 shrink-0">ریال</span>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
             تعداد حساب‌های بستانکار (بدهی ما):{' '}
-            <strong className="text-emerald-600 dark:text-emerald-400 font-mono">
+            <strong dir="ltr" className="text-emerald-600 dark:text-emerald-400 font-mono tabular-nums inline-block">
               {filteredTotals.creditCount.toLocaleString('fa-IR')}
             </strong>
           </div>
         </div>
 
         {/* Open Receivables vs Payables */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-300">
-            <span>تفکیک مانده‌های باز</span>
-            <Scale className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-600 dark:text-slate-300">
+            <span className="truncate">تفکیک مانده‌های باز</span>
+            <Scale className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
           </div>
           <div className="space-y-1 pt-0.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-slate-500 dark:text-slate-400">مطالبات (مانده بد):</span>
-              <span className="font-mono tabular-nums font-black text-rose-700 dark:text-rose-400">
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs min-w-0">
+              <span className="text-slate-500 dark:text-slate-400 shrink-0">مطالبات (مانده بد):</span>
+              <span dir="ltr" className="font-mono tabular-nums font-black text-rose-700 dark:text-rose-400 break-words">
                 {fmtRial(filteredTotals.totalDebitBalancesSumRial)}
               </span>
             </div>
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-slate-500 dark:text-slate-400">بدهی‌ها (مانده بس):</span>
-              <span className="font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-400">
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs min-w-0">
+              <span className="text-slate-500 dark:text-slate-400 shrink-0">بدهی‌ها (مانده بس):</span>
+              <span dir="ltr" className="font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-400 break-words">
                 {fmtRial(filteredTotals.totalCreditBalancesSumRial)}
               </span>
             </div>
@@ -677,17 +681,17 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
         </div>
 
         {/* Net Balance & Accounts */}
-        <div className="rounded-2xl border border-cyan-200/80 dark:border-cyan-500/30 bg-white dark:bg-slate-900 p-4 space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-bold text-cyan-700 dark:text-cyan-400">
-            <span>مانده خالص و پوشش حساب‌ها</span>
-            <Users className="w-4 h-4" />
+        <div className="rounded-2xl border border-cyan-200/80 dark:border-cyan-500/30 bg-white dark:bg-slate-900 p-4 space-y-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-bold text-cyan-700 dark:text-cyan-400">
+            <span className="truncate">مانده خالص و پوشش حساب‌ها</span>
+            <Users className="w-4 h-4 shrink-0" />
           </div>
-          <div className="flex items-center gap-2">
-            <span className="text-lg font-black font-mono tabular-nums text-slate-900 dark:text-white">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-slate-900 dark:text-white">
               {fmtRialNum(Math.abs(filteredTotals.netBalanceRial))}
             </span>
             <span
-              className={`px-2 py-0.5 rounded-md text-[11px] font-black ${
+              className={`px-2 py-0.5 rounded-md text-[11px] font-black shrink-0 ${
                 filteredTotals.netBalanceSide === 'debit'
                   ? 'bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300'
                   : filteredTotals.netBalanceSide === 'credit'
@@ -698,12 +702,12 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
               {balanceSideShortFa(filteredTotals.netBalanceSide)}
             </span>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-            <strong className="text-slate-700 dark:text-slate-200 font-mono">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
+            <strong dir="ltr" className="text-slate-700 dark:text-slate-200 font-mono tabular-nums inline-block">
               {filteredTotals.count.toLocaleString('fa-IR')}
             </strong>{' '}
             طرف‌حساب ·{' '}
-            <strong className="text-slate-700 dark:text-slate-200 font-mono">
+            <strong dir="ltr" className="text-slate-700 dark:text-slate-200 font-mono tabular-nums inline-block">
               {filteredTotals.totalDocsCount.toLocaleString('fa-IR')}
             </strong>{' '}
             سند مؤثر

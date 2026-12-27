@@ -834,45 +834,61 @@ export const WasteSalesPanel: React.FC<Props> = ({
           </div>
 
           {/* Summary Bar */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] text-slate-500">جمع خالص فروش</div>
-              <div className="text-sm font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
-                {toPersianDigits(formatWithCommas(totals.net))} ریال
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800 min-w-0">
+              <div className="text-[11px] text-slate-500 truncate">جمع خالص فروش</div>
+              <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-xs sm:text-sm font-black font-mono text-slate-900 dark:text-white tabular-nums break-words">
+                  {toPersianDigits(formatWithCommas(totals.net))}
+                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] text-slate-500">ارزش افزوده</div>
-              <div className="text-sm font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
-                {toPersianDigits(formatWithCommas(totals.vat))} ریال
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800 min-w-0">
+              <div className="text-[11px] text-slate-500 truncate">ارزش افزوده</div>
+              <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-xs sm:text-sm font-black font-mono text-slate-900 dark:text-white tabular-nums break-words">
+                  {toPersianDigits(formatWithCommas(totals.vat))}
+                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
-            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 p-3 border border-emerald-200 dark:border-emerald-900">
-              <div className="text-[11px] text-emerald-700 dark:text-emerald-300">مبلغ قابل پرداخت</div>
-              <div className="text-sm font-black text-emerald-800 dark:text-emerald-200 tabular-nums mt-0.5">
-                {toPersianDigits(formatWithCommas(totals.payable))} ریال
+            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 p-3 border border-emerald-200 dark:border-emerald-900 min-w-0">
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-300 truncate">مبلغ قابل پرداخت</div>
+              <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-xs sm:text-sm font-black font-mono text-emerald-800 dark:text-emerald-200 tabular-nums break-words">
+                  {toPersianDigits(formatWithCommas(totals.payable))}
+                </span>
+                <span className="text-[10px] text-emerald-700/80 dark:text-emerald-300/80 shrink-0">ریال</span>
               </div>
             </div>
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] text-slate-500">بهای تمام‌شده (COGS)</div>
-              <div className="text-sm font-black text-slate-900 dark:text-white tabular-nums mt-0.5">
-                {toPersianDigits(formatWithCommas(totals.cogs))} ریال
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800 min-w-0">
+              <div className="text-[11px] text-slate-500 truncate">بهای تمام‌شده (COGS)</div>
+              <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-xs sm:text-sm font-black font-mono text-slate-900 dark:text-white tabular-nums break-words">
+                  {toPersianDigits(formatWithCommas(totals.cogs))}
+                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
             <div
-              className={`rounded-xl p-3 border ${
+              className={`col-span-2 lg:col-span-1 rounded-xl p-3 border min-w-0 ${
                 totals.profit >= 0
                   ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900'
                   : 'bg-rose-50/60 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900'
               }`}
             >
-              <div className="text-[11px] text-slate-600 dark:text-slate-300">سود / زیان واقعی</div>
-              <div
-                className={`text-sm font-black tabular-nums mt-0.5 ${
-                  totals.profit >= 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                {toPersianDigits(formatWithCommas(totals.profit))} ریال
+              <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">سود / زیان واقعی</div>
+              <div className="flex flex-wrap items-baseline gap-1 mt-0.5 min-w-0">
+                <span
+                  dir="ltr"
+                  className={`text-xs sm:text-sm font-black font-mono tabular-nums break-words ${
+                    totals.profit >= 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {toPersianDigits(formatWithCommas(totals.profit))}
+                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
           </div>

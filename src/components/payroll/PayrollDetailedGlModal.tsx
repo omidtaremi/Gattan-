@@ -254,29 +254,38 @@ export const PayrollDetailedGlModal: React.FC<PayrollDetailedGlModalProps> = ({
 
         {/* Summary Cards */}
         {summary && (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-[10px] text-slate-400">حقوق ناخالص ({toPersianDigits(summary.employeeCount)} نفر)</div>
-              <div className="font-black font-mono text-white mt-1">{formatWithCommas(summary.grossTotal)}</div>
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 min-w-0">
+              <div className="text-[10px] text-slate-400 truncate">حقوق ناخالص ({toPersianDigits(summary.employeeCount)} نفر)</div>
+              <div dir="ltr" className="text-xs sm:text-sm font-black font-mono tabular-nums break-words text-white mt-1 text-right">{formatWithCommas(summary.grossTotal)}</div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-[10px] text-slate-400">بیمه ۲۳٪ کارفرما</div>
-              <div className="font-black font-mono text-sky-400 mt-1">{formatWithCommas(summary.employerInsurance23)}</div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 min-w-0">
+              <div className="text-[10px] text-slate-400 truncate">بیمه ۲۳٪ کارفرما</div>
+              <div dir="ltr" className="text-xs sm:text-sm font-black font-mono tabular-nums break-words text-sky-400 mt-1 text-right">{formatWithCommas(summary.employerInsurance23)}</div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-[10px] text-slate-400">خالص پرداختنی پرسنل</div>
-              <div className="font-black font-mono text-emerald-400 mt-1">{formatWithCommas(summary.netPayable)}</div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 min-w-0">
+              <div className="text-[10px] text-slate-400 truncate">خالص پرداختنی پرسنل</div>
+              <div dir="ltr" className="text-xs sm:text-sm font-black font-mono tabular-nums break-words text-emerald-400 mt-1 text-right">{formatWithCommas(summary.netPayable)}</div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-[10px] text-slate-400">بیمه ۷٪ + مالیات + سایر</div>
-              <div className="font-black font-mono text-amber-400 mt-1">
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 min-w-0">
+              <div className="text-[10px] text-slate-400 truncate">بیمه ۷٪ + مالیات + سایر</div>
+              <div dir="ltr" className="text-xs sm:text-sm font-black font-mono tabular-nums break-words text-amber-400 mt-1 text-right">
                 {formatWithCommas(summary.workerInsurance7 + summary.payrollTax + summary.otherDeductions)}
               </div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-[10px] text-slate-400">وضعیت تراز سند</div>
-              <div className={`font-black mt-1 ${summary.isBalanced ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {summary.isBalanced ? 'تراز کامل (ریال به ریال)' : `اختلاف: ${formatWithCommas(summary.balanceDiff)}`}
+            <div className="col-span-2 lg:col-span-1 p-3 rounded-xl bg-slate-900 border border-slate-800 min-w-0">
+              <div className="text-[10px] text-slate-400 truncate">وضعیت تراز سند</div>
+              <div className={`text-xs sm:text-sm font-black mt-1 break-words ${summary.isBalanced ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {summary.isBalanced ? (
+                  'تراز کامل (ریال به ریال)'
+                ) : (
+                  <span>
+                    اختلاف:{' '}
+                    <span dir="ltr" className="font-mono tabular-nums inline-block">
+                      {formatWithCommas(summary.balanceDiff)}
+                    </span>
+                  </span>
+                )}
               </div>
             </div>
           </div>

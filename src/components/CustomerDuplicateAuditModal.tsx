@@ -1043,7 +1043,7 @@ export const CustomerDuplicateAuditModal: React.FC<CustomerDuplicateAuditModalPr
                                 ) : field.isRial ? (
                                   <RialInput
                                     value={Number(curVal || 0)}
-                                    onChange={(val) => handlePickFieldValue(field.key, val)}
+                                    onValueChange={(num) => handlePickFieldValue(field.key, num)}
                                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-100"
                                   />
                                 ) : field.inputType === 'number' ? (

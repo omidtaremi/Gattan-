@@ -42,6 +42,7 @@ interface Props {
   activePeriodId: string;
   accounts: AccAccount[];
   canApprove: boolean;
+  defaultSection?: 'assets' | 'tax';
   onRefreshAccounting: () => Promise<void>;
 }
 
@@ -50,10 +51,11 @@ export const AccountingAssetsTaxPanel: React.FC<Props> = ({
   activePeriodId,
   accounts,
   canApprove,
+  defaultSection = 'assets',
   onRefreshAccounting,
 }) => {
   const feedback = useErpFeedback();
-  const [section, setSection] = useState<'assets' | 'tax'>('assets');
+  const [section, setSection] = useState<'assets' | 'tax'>(defaultSection);
   const [loading, setLoading] = useState(false);
 
   // Assets & Depreciation

@@ -2753,11 +2753,11 @@ function EndOfDaySurplusWasteTabInner({
                 </div>
               </div>
             </div>
-            <div className="flex items-baseline gap-1.5 sm:text-left shrink-0">
-              <span className="text-xl sm:text-2xl font-black text-rose-700 dark:text-rose-300 tabular-nums font-mono">
+            <div className="flex flex-wrap items-baseline gap-1.5 sm:text-left min-w-0">
+              <span dir="ltr" className="text-base sm:text-lg font-black text-rose-700 dark:text-rose-300 tabular-nums font-mono break-words">
                 {toPersianDigits(formatWithCommas(historyApprovedCogsTotals.totalCogsRial))}
               </span>
-              <span className="text-xs font-bold text-slate-500 dark:text-slate-400">ریال</span>
+              <span className="text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">ریال</span>
             </div>
           </div>
 

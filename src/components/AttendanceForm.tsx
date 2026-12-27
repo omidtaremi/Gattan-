@@ -3050,7 +3050,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     }
 
     const ws = XLSX.utils.json_to_sheet(rows);
+    ws['!views'] = [{ RTL: true }];
     const wb = XLSX.utils.book_new();
+    wb.Workbook = { Views: [{ RTL: true }] };
     XLSX.utils.book_append_sheet(wb, ws, "GroupAttendance");
     const monthName = monthsList.find(m => m.value === selectedMonth)?.label || String(selectedMonth);
     XLSX.writeFile(wb, `Gatan_Group_Attendance_${selectedYear}_${monthName}.xlsx`);

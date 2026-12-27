@@ -1007,75 +1007,81 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       {selectedEmployee && (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
           {/* Gross Including Eidi & Severance */}
-          <div className="bg-slate-950 border border-amber-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
-            <div className="flex items-center justify-between text-xs font-bold text-amber-400">
-              <span>جمع ناخالص سالانه (با عیدی و سنوات)</span>
-              <TrendingUp className="w-4 h-4" />
+          <div className="bg-slate-950 border border-amber-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-amber-400">
+              <span className="truncate">جمع ناخالص سالانه (با عیدی و سنوات)</span>
+              <TrendingUp className="w-4 h-4 shrink-0" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-slate-100">
-              {formatWithCommas(totals.grossSalary)}
-              <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
+            <div className="flex flex-wrap items-baseline gap-1 min-w-0">
+              <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-slate-100">
+                {formatWithCommas(totals.grossSalary)}
+              </span>
+              <span className="text-[10px] font-sans font-bold text-slate-400 shrink-0">ریال</span>
             </div>
-            <div className="text-[10.5px] text-slate-400">
+            <div className="text-[10.5px] text-slate-400 break-words">
               شامل عیدی:{' '}
-              <span className="font-mono text-amber-300">{formatWithCommas(totals.monthlyEidi)}</span> · سنوات:{' '}
-              <span className="font-mono text-amber-300">{formatWithCommas(totals.monthlyYearsBenefit)}</span>
+              <span dir="ltr" className="font-mono tabular-nums text-amber-300 inline-block">{formatWithCommas(totals.monthlyEidi)}</span> · سنوات:{' '}
+              <span dir="ltr" className="font-mono tabular-nums text-amber-300 inline-block">{formatWithCommas(totals.monthlyYearsBenefit)}</span>
             </div>
           </div>
 
           {/* Net Payable */}
-          <div className="bg-slate-950 border border-emerald-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
-            <div className="flex items-center justify-between text-xs font-bold text-emerald-400">
-              <span>جمع خالص پرداختی سالانه</span>
-              <Wallet className="w-4 h-4" />
+          <div className="bg-slate-950 border border-emerald-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-400">
+              <span className="truncate">جمع خالص پرداختی سالانه</span>
+              <Wallet className="w-4 h-4 shrink-0" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-emerald-400">
-              {formatWithCommas(totals.netPayable)}
-              <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
+            <div className="flex flex-wrap items-baseline gap-1 min-w-0">
+              <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-emerald-400">
+                {formatWithCommas(totals.netPayable)}
+              </span>
+              <span className="text-[10px] font-sans font-bold text-slate-400 shrink-0">ریال</span>
             </div>
-            <div className="text-[10.5px] text-slate-400">
+            <div className="text-[10.5px] text-slate-400 break-words">
               میانگین ماهانه:{' '}
-              <span className="font-mono text-slate-200">
+              <span dir="ltr" className="font-mono tabular-nums text-slate-200 inline-block">
                 {totals.lockedMonthsCount > 0
                   ? formatWithCommas(Math.round(totals.netPayable / totals.lockedMonthsCount))
-                  : '۰'}{' '}
-                ریال
-              </span>
+                  : '۰'}
+              </span>{' '}
+              ریال
             </div>
           </div>
 
           {/* Work Hours, Days & Insurance Days */}
-          <div className="bg-slate-950 border border-sky-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
-            <div className="flex items-center justify-between text-xs font-bold text-sky-400">
-              <span>جمع کارکرد و بیمه سالانه</span>
-              <Clock className="w-4 h-4" />
+          <div className="bg-slate-950 border border-sky-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-sky-400">
+              <span className="truncate">جمع کارکرد و بیمه سالانه</span>
+              <Clock className="w-4 h-4 shrink-0" />
             </div>
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm font-black font-mono text-slate-100">
-              <span>{formatMinutesHM(totals.regularWorkedMinutes)} <span className="text-[10px] font-sans text-slate-400">ساعت عادی</span></span>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm font-black font-mono tabular-nums text-slate-100">
+              <span><span dir="ltr" className="inline-block">{formatMinutesHM(totals.regularWorkedMinutes)}</span> <span className="text-[10px] font-sans text-slate-400">ساعت عادی</span></span>
               <span className="text-slate-500">|</span>
-              <span>{toPersianDigits(totals.workedDays)} <span className="text-[10px] font-sans text-slate-400">روز</span></span>
+              <span><span dir="ltr" className="inline-block">{toPersianDigits(totals.workedDays)}</span> <span className="text-[10px] font-sans text-slate-400">روز</span></span>
             </div>
-            <div className="text-[10.5px] text-slate-400">
+            <div className="text-[10.5px] text-slate-400 break-words">
               کارکرد بیمه:{' '}
-              <strong className="font-mono text-sky-400">{toPersianDigits(totals.insuranceDays)} روز</strong> · اضافه‌کار:{' '}
-              <strong className="font-mono text-amber-400">{formatMinutesHM(totals.overtimeMinutes)}</strong>
+              <strong className="font-mono tabular-nums text-sky-400">{toPersianDigits(totals.insuranceDays)} روز</strong> · اضافه‌کار:{' '}
+              <strong dir="ltr" className="font-mono tabular-nums text-amber-400 inline-block">{formatMinutesHM(totals.overtimeMinutes)}</strong>
             </div>
           </div>
 
           {/* Total Deductions & Insurable Base */}
-          <div className="bg-slate-950 border border-rose-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
-            <div className="flex items-center justify-between text-xs font-bold text-rose-400">
-              <span>جمع کسورات (بیمه ۷٪، مالیات و تکمیلی)</span>
-              <ShieldCheck className="w-4 h-4" />
+          <div className="bg-slate-950 border border-rose-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-rose-400">
+              <span className="truncate">جمع کسورات (بیمه ۷٪، مالیات و تکمیلی)</span>
+              <ShieldCheck className="w-4 h-4 shrink-0" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-rose-400">
-              {formatWithCommas(totals.workerInsurance7 + totals.taxAndSupplementary)}
-              <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
+            <div className="flex flex-wrap items-baseline gap-1 min-w-0">
+              <span dir="ltr" className="text-sm sm:text-base font-black font-mono tabular-nums break-words text-rose-400">
+                {formatWithCommas(totals.workerInsurance7 + totals.taxAndSupplementary)}
+              </span>
+              <span className="text-[10px] font-sans font-bold text-slate-400 shrink-0">ریال</span>
             </div>
-            <div className="text-[10.5px] text-slate-400">
+            <div className="text-[10.5px] text-slate-400 break-words">
               مشمول بیمه:{' '}
-              <span className="font-mono text-sky-400">{formatWithCommas(totals.insurableGross)}</span> · بیمه کارفرما ۲۳٪:{' '}
-              <span className="font-mono text-slate-300">{formatWithCommas(totals.employerInsurance23)}</span>
+              <span dir="ltr" className="font-mono tabular-nums text-sky-400 inline-block">{formatWithCommas(totals.insurableGross)}</span> · بیمه کارفرما ۲۳٪:{' '}
+              <span dir="ltr" className="font-mono tabular-nums text-slate-300 inline-block">{formatWithCommas(totals.employerInsurance23)}</span>
             </div>
           </div>
         </div>

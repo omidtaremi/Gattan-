@@ -392,11 +392,11 @@ export const PersonnelCrossPeriodSyncModal: React.FC<PersonnelCrossPeriodSyncMod
 
         {/* KPI Summary Strip */}
         <div className="px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-slate-900/95 shrink-0">
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            <div className="bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2">
-              <div className="text-[10px] text-slate-400 font-bold">افراد دارای نقص / مغایرت</div>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-black text-slate-100 font-mono tabular-nums">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 min-w-0">
+              <div className="text-[10px] text-slate-400 font-bold truncate">افراد دارای نقص / مغایرت</div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-slate-100 font-mono tabular-nums">
                   {toPersianDigits(report.personsWithIssues.length)}
                 </span>
                 <span className="text-[10px] text-slate-500">
@@ -404,37 +404,37 @@ export const PersonnelCrossPeriodSyncModal: React.FC<PersonnelCrossPeriodSyncMod
                 </span>
               </div>
             </div>
-            <div className="bg-slate-950/80 border border-cyan-500/20 rounded-xl px-3 py-2">
-              <div className="text-[10px] text-cyan-400 font-bold">فیلدهای خالی قابل تکمیل</div>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-black text-cyan-300 font-mono tabular-nums">
+            <div className="bg-slate-950/80 border border-cyan-500/20 rounded-xl px-3 py-2 min-w-0">
+              <div className="text-[10px] text-cyan-400 font-bold truncate">فیلدهای خالی قابل تکمیل</div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-cyan-300 font-mono tabular-nums">
                   {toPersianDigits(report.totalMissingFields)}
                 </span>
                 <span className="text-[10px] text-slate-500">آیتم</span>
               </div>
             </div>
-            <div className="bg-slate-950/80 border border-rose-500/20 rounded-xl px-3 py-2">
-              <div className="text-[10px] text-rose-400 font-bold">فیلدهای دارای مغایرت مقدار</div>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-black text-rose-300 font-mono tabular-nums">
+            <div className="bg-slate-950/80 border border-rose-500/20 rounded-xl px-3 py-2 min-w-0">
+              <div className="text-[10px] text-rose-400 font-bold truncate">فیلدهای دارای مغایرت مقدار</div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-rose-300 font-mono tabular-nums">
                   {toPersianDigits(report.totalConflictFields)}
                 </span>
                 <span className="text-[10px] text-slate-500">نیازمند انتخاب</span>
               </div>
             </div>
-            <div className="bg-slate-950/80 border border-amber-500/20 rounded-xl px-3 py-2">
-              <div className="text-[10px] text-amber-400 font-bold">موارد نیازمند تأیید هویت</div>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-black text-amber-300 font-mono tabular-nums">
+            <div className="bg-slate-950/80 border border-amber-500/20 rounded-xl px-3 py-2 min-w-0">
+              <div className="text-[10px] text-amber-400 font-bold truncate">موارد نیازمند تأیید هویت</div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-amber-300 font-mono tabular-nums">
                   {toPersianDigits(report.pendingNameMatchCount)}
                 </span>
                 <span className="text-[10px] text-slate-500">نفر</span>
               </div>
             </div>
-            <div className="col-span-2 sm:col-span-1 bg-emerald-950/40 border border-emerald-500/30 rounded-xl px-3 py-2">
-              <div className="text-[10px] text-emerald-400 font-bold">انتخاب‌شده آماده اعمال</div>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-black text-emerald-300 font-mono tabular-nums">
+            <div className="col-span-2 lg:col-span-1 bg-emerald-950/40 border border-emerald-500/30 rounded-xl px-3 py-2 min-w-0">
+              <div className="text-[10px] text-emerald-400 font-bold truncate">انتخاب‌شده آماده اعمال</div>
+              <div className="flex flex-wrap items-baseline gap-1.5 mt-0.5 min-w-0">
+                <span dir="ltr" className="text-sm font-black text-emerald-300 font-mono tabular-nums">
                   {toPersianDigits(liveApplyStats.fieldsCount)}
                 </span>
                 <span className="text-[10px] text-emerald-400/80">
