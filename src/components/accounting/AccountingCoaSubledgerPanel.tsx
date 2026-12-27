@@ -1361,18 +1361,20 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                 ))}
               </select>
             ) : (
-              <select
+              <SearchableSelect
                 value={subTypeFilter}
-                onChange={(e) => setSubTypeFilter(e.target.value)}
-                className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
-              >
-                <option value="all">همه انواع تفصیلی</option>
-                {(Object.keys(SUBLEDGER_TYPE_LABELS_FA) as AccSubledgerType[]).map((t) => (
-                  <option key={t} value={t}>
-                    {SUBLEDGER_TYPE_LABELS_FA[t]}
-                  </option>
-                ))}
-              </select>
+                onChange={setSubTypeFilter}
+                placeholder="همه انواع تفصیلی"
+                searchPlaceholder="جستجوی نوع تفصیلی..."
+                options={[
+                  { value: 'all', label: 'همه انواع تفصیلی' },
+                  ...(Object.keys(SUBLEDGER_TYPE_LABELS_FA) as AccSubledgerType[]).map((t) => ({
+                    value: t,
+                    label: SUBLEDGER_TYPE_LABELS_FA[t],
+                  })),
+                ]}
+                className="min-w-[190px]"
+              />
             )}
           </div>
         </div>
@@ -2644,23 +2646,23 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
             </div>
             <div>
               <label className="block font-bold mb-1">نوع تفصیلی</label>
-              <select
+              <SearchableSelect
                 value={subType}
-                onChange={(e) => {
-                  const nextType = e.target.value as AccSubledgerType;
+                onChange={(val) => {
+                  const nextType = val as AccSubledgerType;
                   setSubType(nextType);
                   if (!editingSub) {
                     setSubCode(suggestNextCoaSubledgerCode(coaNumberingConfig, nextType, subledgers));
                   }
                 }}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                {(Object.keys(SUBLEDGER_TYPE_LABELS_FA) as AccSubledgerType[]).map((t) => (
-                  <option key={t} value={t}>
-                    {SUBLEDGER_TYPE_LABELS_FA[t]}
-                  </option>
-                ))}
-              </select>
+                placeholder="انتخاب نوع تفصیلی..."
+                searchPlaceholder="جستجوی نوع تفصیلی..."
+                options={(Object.keys(SUBLEDGER_TYPE_LABELS_FA) as AccSubledgerType[]).map((t) => ({
+                  value: t,
+                  label: SUBLEDGER_TYPE_LABELS_FA[t],
+                }))}
+                className="w-full"
+              />
             </div>
           </div>
           <div>

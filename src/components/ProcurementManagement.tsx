@@ -5852,7 +5852,7 @@ export default function ProcurementManagement({
 
       {/* ==================== MODAL 1: STAFF RECEIPT VERIFICATION ==================== */}
       {receiptModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <div
             className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
             dir="rtl"
@@ -6090,9 +6090,9 @@ export default function ProcurementManagement({
 
       {/* ==================== MODAL 2: DELETE ORDER CONFIRMATION ==================== */}
       {deleteTargetOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <div
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right max-h-[90vh] overflow-y-auto"
             dir="rtl"
           >
             <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400">
@@ -6129,9 +6129,9 @@ export default function ProcurementManagement({
       )}
       {/* ==================== MODAL 2.5: ADMIN REOPEN READ-ONLY ORDER ==================== */}
       {reopenTargetOrder && isAdmin && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <div
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right max-h-[90vh] overflow-y-auto"
             dir="rtl"
           >
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
@@ -6237,9 +6237,9 @@ export default function ProcurementManagement({
           ? previewQtyPerPkg
           : Math.round((previewQtyPerPkg * previewPackWeight + Number.EPSILON) * 1000) / 1000;
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
             <div
-              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right max-h-[90vh] overflow-y-auto"
               dir="rtl"
             >
               <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
@@ -6362,8 +6362,8 @@ export default function ProcurementManagement({
       })()}
       </div>
       {convertOrderModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+        <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden max-h-[90vh]">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 {convertOrderModal.mode === 'receipt' ? (

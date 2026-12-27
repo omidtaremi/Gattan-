@@ -1516,7 +1516,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
   return (
     <div className="bg-slate-950 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-6 text-slate-100 font-sans animate-fadeIn" dir="rtl">
       {/* Top Header Banner */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between pb-5 border-b border-slate-850 gap-4">
+      <div className="flex flex-col md:flex-row md:items-center justify-between pb-5 border-b border-slate-800 gap-4">
         <div className="flex items-center gap-3.5">
           <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl text-rose-400">
             <Radio className="h-7 w-7 animate-pulse text-rose-500" />
@@ -1549,7 +1549,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
       </div>
 
       {/* Navigation Sub-Tabs */}
-      <div className="flex flex-wrap gap-2 p-1.5 bg-slate-900/80 border border-slate-850 rounded-2xl text-xs font-black">
+      <div className="flex flex-wrap gap-2 p-1.5 bg-slate-900/80 border border-slate-800 rounded-2xl text-xs font-black">
         <button
           type="button"
           onClick={() => setDeviceSubTab('connect')}
@@ -1634,7 +1634,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
         <div className="space-y-6">
           {/* Hardware & Platform Card */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="p-4 bg-slate-900 border border-slate-850 rounded-2xl space-y-1">
+            <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
               <span className="text-[11px] text-slate-400 font-bold block">مدل دستگاه و هسته بیومتریک:</span>
               <div className="flex items-center gap-2 text-rose-400 font-black text-sm">
                 <Smartphone className="h-4 w-4 text-rose-500" />
@@ -1642,7 +1642,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
               </div>
             </div>
 
-            <div className="p-4 bg-slate-900 border border-slate-850 rounded-2xl space-y-1">
+            <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
               <span className="text-[11px] text-slate-400 font-bold block">پلتفرم سخت‌افزاری دستگاه:</span>
               <div className="flex items-center gap-2 text-emerald-400 font-black text-sm">
                 <Cpu className="h-4 w-4 text-emerald-500" />
@@ -1650,7 +1650,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
               </div>
             </div>
 
-            <div className="p-4 bg-slate-900 border border-slate-850 rounded-2xl space-y-1">
+            <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
               <span className="text-[11px] text-slate-400 font-bold block">پورت استاندارد ارتباطی:</span>
               <div className="flex items-center gap-2 text-cyan-400 font-black text-sm">
                 <Layers className="h-4 w-4 text-cyan-500" />
@@ -1658,7 +1658,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
               </div>
             </div>
 
-            <div className="p-4 bg-slate-900 border border-slate-850 rounded-2xl space-y-1">
+            <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
               <span className="text-[11px] text-slate-400 font-bold block">وضعیت فعلی پل ارتباطی:</span>
               <div className="flex items-center gap-2 text-sm font-black">
                 <span className="h-2.5 w-2.5 rounded-full bg-indigo-500 animate-pulse"></span>
@@ -1670,7 +1670,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
           {/* Configuration Form & Actions */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Left 2 Cols: Form Fields */}
-            <div className="lg:col-span-2 bg-slate-900/60 border border-slate-850 p-6 rounded-2xl space-y-4">
+            <div className="lg:col-span-2 bg-slate-900/60 border border-slate-800 p-6 rounded-2xl space-y-4">
               <h4 className="text-xs font-black text-rose-400 flex items-center gap-2 border-b border-slate-800 pb-3">
                 <Settings className="h-4 w-4 text-rose-500" />
                 <span>تنظیمات ارتباط شبکه و آدرس‌های محلی</span>
@@ -1767,7 +1767,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
             </div>
 
             {/* Right Col: Live Actions & Test Box */}
-            <div className="bg-slate-900/60 border border-slate-850 p-6 rounded-2xl flex flex-col justify-between space-y-4">
+            <div className="bg-slate-900/60 border border-slate-800 p-6 rounded-2xl flex flex-col justify-between space-y-4">
               <div className="space-y-4">
                 <h4 className="text-xs font-black text-emerald-400 flex items-center gap-2 border-b border-slate-800 pb-3">
                   <Activity className="h-4 w-4 text-emerald-500" />
@@ -1886,7 +1886,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
       {/* ================= TAB 2: FETCHED LOGS TABLE ================= */}
       {deviceSubTab === 'logs' && (
         <div className="space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-4 bg-slate-900 border border-slate-850 rounded-2xl">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-4 bg-slate-900 border border-slate-800 rounded-2xl">
             <div className="flex items-center gap-3">
               <span className="text-xs font-black text-white">
                 تعداد کل ترددهای واکشی‌شده:
@@ -1972,7 +1972,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
                     <th className="p-3">وضعیت تطابق با پرونده</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-850">
+                <tbody className="divide-y divide-slate-800">
                   {filteredLogs.map((log, idx) => (
                     <tr key={log.id || idx} className="hover:bg-slate-900/50 transition-colors">
                       <td className="p-3 text-slate-500 font-mono">{toPersianDigits(idx + 1)}</td>
@@ -2042,7 +2042,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-850 p-5 rounded-2xl space-y-3">
+          <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-3">
             <div className="flex items-center justify-between">
               <label className="text-xs font-black text-white flex items-center gap-2">
                 <FileText className="h-4 w-4 text-rose-500" />
@@ -2146,7 +2146,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
 
           {/* Node.js Bridge Card */}
           {bridgeLang === 'node' && (
-            <div className="bg-slate-900 border border-slate-850 p-5 rounded-2xl space-y-4">
+            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-3 gap-2">
                 <div className="flex items-center gap-2">
                   <span className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 font-bold text-xs">
@@ -2202,7 +2202,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
                 </div>
               </div>
 
-              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-850 text-xs text-slate-300 space-y-2">
+              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 text-xs text-slate-300 space-y-2">
                 <span className="font-bold text-white block">ویژگی‌های برجسته نسخه Node.js:</span>
                 <ul className="list-disc list-inside space-y-1.5 text-slate-400 text-[11.5px] leading-relaxed">
                   <li><strong>بی‌نیاز از نصب وابستگی‌های سنگین:</strong> از ماژول‌های استاندارد درونی Node.js (`net`, `http`) استفاده می‌کند و نیازی به کامپایل یا نصب پکیج خاصی ندارد.</li>
@@ -2216,7 +2216,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
 
           {/* Python Bridge Card */}
           {bridgeLang === 'python' && (
-            <div className="bg-slate-900 border border-slate-850 p-5 rounded-2xl space-y-4">
+            <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-3 gap-2">
                 <div className="flex items-center gap-2">
                   <span className="p-2 rounded-xl bg-amber-500/10 text-amber-400 font-bold text-xs">
@@ -2272,7 +2272,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
                 </div>
               </div>
 
-              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-850 text-xs text-slate-300 space-y-2">
+              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 text-xs text-slate-300 space-y-2">
                 <span className="font-bold text-white block">مزایای نسخه پایتون:</span>
                 <ul className="list-disc list-inside space-y-1.5 text-slate-400 text-[11.5px] leading-relaxed">
                   <li>استفاده از <code>ommit_ping=True</code> جهت برطرف کردن خطای قطعی پینگ و مسدودسازی توسط فایروال یا روترهای وای‌فای.</li>
@@ -2291,28 +2291,28 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
               <span>چک‌لیست رفع مشکل «عدم برقراری ارتباط» یا «اطلاعات نادرست» دستگاه XFace 60 N:</span>
             </h4>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11.5px] text-slate-300">
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850 space-y-1">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
                 <strong className="text-white block">۱. بررسی آی‌پی وای‌فای (Wi-Fi IP):</strong>
                 <p className="text-slate-400">
                   در صفحه لمسی دستگاه وارد <b>منو ◄ ارتباطات ◄ شبکه / وای‌فای</b> شوید. آی‌پی اختصاص یافته را دقیقاً در فیلد آی‌پی برنامه وارد کنید (مثلاً ۱۹۲.۱۶۸.۱.۲۰۱).
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850 space-y-1">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
                 <strong className="text-white block">۲. بررسی کلید ارتباط (Comm Key):</strong>
                 <p className="text-slate-400">
                   در دستگاه به مسیر <b>ارتباطات ◄ تنظیمات پیشرفته</b> رفته و بررسی کنید که <b>کلید ارتباط (Comm Key)</b> روی عدد <b>0</b> باشد. اگر مقدار دیگری است، باید در تنظیمات هم وارد شود.
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850 space-y-1">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
                 <strong className="text-white block">۳. هم‌شبکه بودن کامپیوتر و دستگاه:</strong>
                 <p className="text-slate-400">
                   کامپیوتر و دستگاه حضور و غیاب باید به یک وای‌فای یا مودم متصل باشند. همچنین گزینه AP Isolation یا Guest Mode روی مودم باید غیرفعال باشد.
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850 space-y-1">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1">
                 <strong className="text-white block">۴. روش اضطراری انتقال داده‌ها (DAT / JSON):</strong>
                 <p className="text-slate-400">
                   می‌توانید وارد داشبورد <b>http://localhost:5005</b> شده و دکمه «کپی متن JSON» یا «دانلود فایل DAT» را بزنید و در تب <b>«چسباندن متن ترددها»</b> در برنامه پیست فرمایید.
@@ -2326,7 +2326,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
       {/* ================= TAB 5: PROTOCOL TERMINAL ================= */}
       {deviceSubTab === 'terminal' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between p-3.5 bg-slate-900 border border-slate-850 rounded-2xl">
+          <div className="flex items-center justify-between p-3.5 bg-slate-900 border border-slate-800 rounded-2xl">
             <div className="flex items-center gap-2">
               <Terminal className="h-4 w-4 text-cyan-400" />
               <span className="text-xs font-black text-white">ترمینال گزارش زنده پکت‌های شبکه (ZMM510 Packets Inspector)</span>
@@ -2380,7 +2380,7 @@ server.listen(SERVER_PORT, '0.0.0.0', () => {
       {/* ================= TAB 6: WIFI SETUP GUIDE ================= */}
       {deviceSubTab === 'guide' && (
         <div className="space-y-6">
-          <div className="p-6 bg-slate-900 border border-slate-850 rounded-2xl space-y-4">
+          <div className="p-6 bg-slate-900 border border-slate-800 rounded-2xl space-y-4">
             <h4 className="text-sm font-black text-rose-400 flex items-center gap-2 border-b border-slate-800 pb-3">
               <Radio className="h-5 w-5 text-rose-500" />
               <span>راهنمای گام به گام تنظیم شبکه وای‌فای (Wi-Fi) در دستگاه XFace 60 N (پلتفرم ZMM510)</span>

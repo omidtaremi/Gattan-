@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 
@@ -68,6 +68,18 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, []);
 
+  useEffect(() => {
+    if (!confirmState) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleConfirmChoice(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmState, handleConfirmChoice]);
+
   const value = useMemo<ErpFeedbackContextValue>(
     () => ({ toast, success, error, warning, info, confirm }),
     [toast, success, error, warning, info, confirm]
@@ -79,7 +91,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       <div
         dir="rtl"
         aria-live="polite"
-        className="fixed bottom-4 left-4 z-[10040] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
+        className="fixed bottom-4 left-4 z-[10050] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
         {toasts.map(item => {
           const iconMap = {
@@ -125,7 +137,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           dir="rtl"
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto"
+          className="fixed inset-0 z-[10050] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 overflow-y-auto"
           onClick={() => handleConfirmChoice(false)}
         >
           <div

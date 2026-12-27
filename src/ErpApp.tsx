@@ -467,7 +467,7 @@ function ErpApplication({
                     setPickerMonth(prev => prev + 1);
                   }
                 }}
-                className="p-1 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-colors"
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white transition-colors"
               >
                 &lt;
               </button>
@@ -484,7 +484,7 @@ function ErpApplication({
                     setPickerMonth(prev => prev - 1);
                   }
                 }}
-                className="p-1 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-colors"
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white transition-colors"
               >
                 &gt;
               </button>
@@ -3408,7 +3408,7 @@ function ErpApplication({
                 <button
                   type="button"
                   onClick={() => setShowCopyFromBranchModal(true)}
-                  className="p-1.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-750 hover:text-emerald-600 dark:hover:text-emerald-400 rounded-lg cursor-pointer transition-colors"
+                  className="p-1.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700 hover:text-emerald-600 dark:hover:text-emerald-400 rounded-lg cursor-pointer transition-colors"
                   title="کپی اطلاعات از شعبه دیگر"
                   aria-label="کپی اطلاعات از شعبه دیگر"
                 >
@@ -3421,7 +3421,7 @@ function ErpApplication({
               <span className="text-slate-500 dark:text-zinc-500 hidden xl:inline ml-1">دوره کاری:</span>
               <select
                 id="active-period-selector"
-                className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-150 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none"
+                className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-200 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none"
                 value={activePeriodId}
                 onChange={(e) => {
                   selectActivePeriod(e.target.value, activeBranchIdRef.current);
@@ -3435,7 +3435,7 @@ function ErpApplication({
                 <button
                   type="button"
                   onClick={() => setShowPeriodManager(true)}
-                  className="p-1.5 px-2.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-750 hover:text-slate-900 dark:hover:text-white rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
+                  className="p-1.5 px-2.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700 hover:text-slate-900 dark:hover:text-white rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
                 >
                   + جدید
                 </button>
@@ -3443,14 +3443,14 @@ function ErpApplication({
             </div>
 
             {/* Current user & logout */}
-            <div className="flex items-center gap-2 p-1.5 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-850 rounded-xl">
+            <div className="flex items-center gap-2 p-1.5 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl">
               <div>
                 <span className="block text-[9.5px] text-slate-500 dark:text-zinc-500">{currentUser.role}</span>
                 <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{currentUser.fullName || currentUser.name || currentUser.username}</span>
               </div>
               <button
                 onClick={handleLogoutClick}
-                className="p-1 border border-slate-300 dark:border-zinc-805 hover:border-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white rounded-lg cursor-pointer transition-all"
+                className="p-1 border border-slate-300 dark:border-zinc-800 hover:border-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white rounded-lg cursor-pointer transition-all"
                 title="خروج از حساب"
               >
                 <LogOut className="h-4 w-4" />
@@ -3466,7 +3466,7 @@ function ErpApplication({
       {isMobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex justify-start" dir="rtl">
           <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity"
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm transition-opacity"
             onClick={() => setIsMobileMenuOpen(false)}
           />
           <aside className="relative z-10 w-[84vw] max-w-[310px] h-full bg-white dark:bg-[#0d0d0f] border-l border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col animate-fadeIn">
@@ -3733,7 +3733,7 @@ function ErpApplication({
             )}
           </div>
 
-          <div className="hidden lg:block mt-8 border-t border-slate-200 dark:border-zinc-850 pt-4 space-y-2 text-[10px] text-slate-500 dark:text-zinc-500 font-normal leading-normal select-none">
+          <div className="hidden lg:block mt-8 border-t border-slate-200 dark:border-zinc-800 pt-4 space-y-2 text-[10px] text-slate-500 dark:text-zinc-500 font-normal leading-normal select-none">
             <div>شعبه فعال: <strong className="text-sky-700 dark:text-sky-400 block mt-0.5">{activeBranch?.name}</strong></div>
             <div>فعال در بازه مالی: <strong className="text-emerald-700 dark:text-emerald-400 block mt-0.5">{db.periods.find(p => p.id === activePeriodId)?.name}</strong></div>
             <div>
@@ -4007,7 +4007,7 @@ function ErpApplication({
 
       {/* ================= MODAL WINDOW B: TIME PERIODS MANAGER & FULL PERIOD COPY ================= */}
       {showPeriodManager && (
-        <div className="fixed inset-0 bg-zinc-950/80 backdrop-blur-md flex items-center justify-center p-4 z-50 animate-fade-in font-sans" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fade-in font-sans" dir="rtl">
           <div className="glass-card rounded-3xl p-6 max-w-xl w-full max-h-[90vh] overflow-y-auto space-y-5 text-zinc-100">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -4375,7 +4375,7 @@ function ErpApplication({
               <span className="block text-[10.5px] font-bold text-zinc-400">دوره‌های مالی تعریف شده:</span>
               <div className="max-h-52 overflow-y-auto space-y-2 pr-1 border border-zinc-900 bg-zinc-900/25 p-2 rounded-xl">
                 {db.periods.map(p => (
-                  <div key={p.id} className="flex flex-col gap-1.5 bg-zinc-900/50 p-2.5 px-3.5 rounded-xl border border-zinc-850 text-xs">
+                  <div key={p.id} className="flex flex-col gap-1.5 bg-zinc-900/50 p-2.5 px-3.5 rounded-xl border border-zinc-800 text-xs">
                     <div className="flex items-center justify-between">
                       <span className={`font-black ${p.id === activePeriodId ? 'text-emerald-400' : 'text-zinc-200'}`}>
                         {p.name} {p.id === activePeriodId && ' (جاری)'}
@@ -4428,10 +4428,10 @@ function ErpApplication({
 
       {excelRestoreProgress && (
         <div
-          className="fixed inset-0 z-[320] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 font-sans text-right"
+          className="fixed inset-0 overflow-y-auto z-[320] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 font-sans text-right"
           dir="rtl"
         >
-          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
                 <RefreshCw className="w-5 h-5 text-emerald-600 dark:text-emerald-400 animate-spin" />
@@ -4472,8 +4472,8 @@ function ErpApplication({
       )}
 
       {confirmModal && (
-        <div className="fixed inset-0 z-[350] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl">
+        <div className="fixed inset-0 overflow-y-auto z-[350] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
                 <ShieldAlert className="h-6 w-6 text-rose-50/80 animate-pulse" />
@@ -4489,7 +4489,7 @@ function ErpApplication({
               <button
                 type="button"
                 onClick={() => setConfirmModal(null)}
-                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 border border-zinc-700 font-extrabold text-xs rounded-xl transition-colors cursor-pointer"
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 font-extrabold text-xs rounded-xl transition-colors cursor-pointer"
               >
                 انصراف
               </button>
@@ -4513,9 +4513,9 @@ function ErpApplication({
         const canConfirmDelete =
           cleanupConfirmInput.trim() === 'حذف دوره' || cleanupConfirmInput.trim() === 'پاکسازی دوره';
         return (
-          <div className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in font-sans text-right" dir="rtl">
-            <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-xl w-full p-6 space-y-5 shadow-2xl text-zinc-100">
-              <div className="flex items-center justify-between border-b border-zinc-850 pb-4">
+          <div className="fixed inset-0 overflow-y-auto z-[100] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in font-sans text-right" dir="rtl">
+            <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-xl w-full p-6 space-y-5 shadow-2xl text-zinc-100 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-2xl">
                     <Trash2 className="h-5 w-5" />
@@ -4530,7 +4530,7 @@ function ErpApplication({
                 <button
                   type="button"
                   onClick={() => setCleanupTargetPeriod(null)}
-                  className="p-1.5 hover:bg-zinc-850 text-zinc-400 hover:text-white rounded-xl transition-colors cursor-pointer"
+                  className="p-1.5 hover:bg-zinc-800 text-zinc-400 hover:text-white rounded-xl transition-colors cursor-pointer"
                 >
                   ✕
                 </button>
@@ -4563,7 +4563,7 @@ function ErpApplication({
                 </div>
               </div>
 
-              <div className="space-y-2 pt-1 border-t border-zinc-850">
+              <div className="space-y-2 pt-1 border-t border-zinc-800">
                 <label className="block text-[11px] font-bold text-zinc-300">
                   جهت تایید نهایی حذف دوره، عبارت <strong className="text-rose-400 font-mono underline">حذف دوره</strong> را وارد نمایید:
                 </label>
@@ -4584,7 +4584,7 @@ function ErpApplication({
                   className={`flex-1 py-2.5 rounded-xl text-xs font-bold transition-all shadow cursor-pointer ${
                     canConfirmDelete
                       ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                      : 'bg-zinc-850 text-zinc-600 cursor-not-allowed'
+                      : 'bg-zinc-800 text-zinc-600 cursor-not-allowed'
                   }`}
                 >
                   حذف دوره

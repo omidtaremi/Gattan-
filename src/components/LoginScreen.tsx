@@ -646,7 +646,7 @@ export default function LoginScreen({
                       className="block w-full pl-3 pr-10 py-3 text-sm bg-zinc-900/60 border border-zinc-800 rounded-xl text-zinc-100 focus:border-emerald-500 outline-none transition-all cursor-pointer"
                     >
                       {selectableUsers.map((u) => (
-                        <option key={u.id || u.username} value={u.username} className="bg-zinc-950 text-zinc-150">
+                        <option key={u.id || u.username} value={u.username} className="bg-zinc-950 text-zinc-200">
                           {u.fullName} ({u.role})
                         </option>
                       ))}
@@ -703,14 +703,14 @@ export default function LoginScreen({
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="رمز ورود"
-                    className="block w-full px-4 py-3 bg-zinc-900/60 border border-zinc-800 rounded-xl text-sm text-zinc-100 placeholder-zinc-650 focus:border-emerald-500 outline-none transition-all"
+                    className="block w-full px-4 py-3 bg-zinc-900/60 border border-zinc-800 rounded-xl text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 outline-none transition-all"
                   />
                   <KeyRound className="absolute left-3 top-3.5 h-4 w-4 text-zinc-500 pointer-events-none" />
                 </div>
               </div>
 
               {loginError && (
-                <div className="flex items-center gap-2 p-3 text-xs bg-red-950/40 text-red-450 border border-red-500/20 rounded-xl">
+                <div className="flex items-center gap-2 p-3 text-xs bg-red-950/40 text-red-400 border border-red-500/20 rounded-xl">
                   <ShieldAlert className="h-4 w-4 flex-shrink-0 text-red-500" />
                   <span>{loginError}</span>
                 </div>
@@ -721,7 +721,7 @@ export default function LoginScreen({
                   <button
                     type="button"
                     onClick={() => setShowRecovery(true)}
-                    className="font-semibold text-emerald-400 hover:text-emerald-350 transition-colors"
+                    className="font-semibold text-emerald-400 hover:text-emerald-400 transition-colors"
                   >
                     بازیابی رمز عبور و تست‌های امنیتی؟
                   </button>
@@ -746,7 +746,7 @@ export default function LoginScreen({
                   <Smartphone className="h-6 w-6" />
                 </div>
                 <h3 className="text-base font-bold text-zinc-100">احراز خط دوم تایید دو مرحله‌ای (MFA)</h3>
-                <p className="text-xs text-zinc-405 mt-2 leading-relaxed">
+                <p className="text-xs text-zinc-400 mt-2 leading-relaxed">
                   کد تایید {toPersianDigits(6)} رقمی حساب خود را در کادر زیر وارد نمایید.
                 </p>
               </div>
@@ -768,7 +768,7 @@ export default function LoginScreen({
                     value={enteredCode}
                     onChange={(e) => setEnteredCode(e.target.value)}
                     placeholder="------"
-                    className="block w-40 mx-auto px-3 py-3 text-center text-xl font-mono border border-zinc-850 rounded-xl focus:border-emerald-500 bg-zinc-900/65 text-zinc-100 tracking-widest outline-none transition-all"
+                    className="block w-40 mx-auto px-3 py-3 text-center text-xl font-mono border border-zinc-800 rounded-xl focus:border-emerald-500 bg-zinc-900/65 text-zinc-100 tracking-widest outline-none transition-all"
                   />
                 </div>
               </div>
@@ -795,7 +795,7 @@ export default function LoginScreen({
                     setEnteredCode('');
                     setTempUser(null);
                   }}
-                  className="w-full flex justify-center py-3 px-4 border border-zinc-800 rounded-xl text-xs font-bold text-zinc-300 bg-zinc-900 hover:bg-zinc-805 transition-colors cursor-pointer"
+                  className="w-full flex justify-center py-3 px-4 border border-zinc-800 rounded-xl text-xs font-bold text-zinc-300 bg-zinc-900 hover:bg-zinc-800 transition-colors cursor-pointer"
                 >
                   لغو
                 </button>

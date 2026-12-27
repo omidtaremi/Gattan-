@@ -9,6 +9,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { SearchableSelect } from '../SearchableSelect';
 import {
   AlertTriangle,
   Calculator,
@@ -805,23 +806,30 @@ export const MonthlyCogsCloseoutPanel: React.FC<Props> = ({
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
                   مبنای موجودی ابتدای ماه (پایان ماه قبل / افتتاحیه)
                 </label>
-                <select
+                <SearchableSelect
                   value={openingAuditId}
-                  onChange={(e) => setOpeningAuditId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="">
-                    {openingBalanceMovements.length > 0
+                  onChange={setOpeningAuditId}
+                  placeholder={
+                    openingBalanceMovements.length > 0
                       ? `-- خودکار از سند/ورود افتتاحیه انبار (${toPersianDigits(openingBalanceMovements.length)} ردیف) --`
-                      : '-- خودکار: بدون افتتاحیه / ابتدای دوره صفر --'}
-                  </option>
-                  {cogsEligibleAudits.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.title} ({toPersianDigits(a.date)})
-                      {a.auditType === 'closing' ? ' — پایان ماه' : ''}
-                    </option>
-                  ))}
-                </select>
+                      : '-- خودکار: بدون افتتاحیه / ابتدای دوره صفر --'
+                  }
+                  searchPlaceholder="جستجوی عنوان یا تاریخ انبارگردانی..."
+                  options={[
+                    {
+                      value: '',
+                      label:
+                        openingBalanceMovements.length > 0
+                          ? `-- خودکار از سند/ورود افتتاحیه انبار (${toPersianDigits(openingBalanceMovements.length)} ردیف) --`
+                          : '-- خودکار: بدون افتتاحیه / ابتدای دوره صفر --',
+                    },
+                    ...cogsEligibleAudits.map((a) => ({
+                      value: a.id,
+                      label: `${a.title} (${toPersianDigits(a.date)})${a.auditType === 'closing' ? ' — پایان ماه' : ''}`,
+                    })),
+                  ]}
+                  className="w-full"
+                />
                 <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
                   {openingAuditId
                     ? 'بر مبنای انبارگردانی پایان ماه قبل / دوره انتخابی'
@@ -834,19 +842,20 @@ export const MonthlyCogsCloseoutPanel: React.FC<Props> = ({
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
                   انبارگردانی پایان ماه *
                 </label>
-                <select
+                <SearchableSelect
                   value={closingAuditId}
-                  onChange={(e) => setClosingAuditId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="">-- انتخاب شمارش پایان ماه (میان‌دوره‌ای حذف شده) --</option>
-                  {cogsEligibleAudits.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.title} ({toPersianDigits(a.date)})
-                      {a.auditType === 'closing' ? ' — پایان ماه' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setClosingAuditId}
+                  placeholder="-- انتخاب شمارش پایان ماه (میان‌دوره‌ای حذف شده) --"
+                  searchPlaceholder="جستجوی عنوان یا تاریخ انبارگردانی..."
+                  options={[
+                    { value: '', label: '-- انتخاب شمارش پایان ماه (میان‌دوره‌ای حذف شده) --' },
+                    ...cogsEligibleAudits.map((a) => ({
+                      value: a.id,
+                      label: `${a.title} (${toPersianDigits(a.date)})${a.auditType === 'closing' ? ' — پایان ماه' : ''}`,
+                    })),
+                  ]}
+                  className="w-full"
+                />
                 <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
                   شمارش‌های میان‌دوره‌ای (کنترل داخلی) در بستن بهای ماه لحاظ نمی‌شوند.
                 </p>

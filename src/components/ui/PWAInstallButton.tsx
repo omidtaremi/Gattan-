@@ -134,7 +134,7 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/65 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 overflow-y-auto z-[90] flex items-end sm:items-center justify-center bg-slate-950/70 backdrop-blur-sm p-0 sm:p-4"
       dir="rtl"
       role="dialog"
       aria-modal="true"

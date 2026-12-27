@@ -1850,7 +1850,7 @@ export default function OnlineStoreAdmin({
       {/* ===================== ORDER DETAIL & OPERATIONS MODAL ===================== */}
       {selectedOrder && (
         <div
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
           onClick={() => setSelectedOrder(null)}
         >
           <div
@@ -2310,13 +2310,13 @@ export default function OnlineStoreAdmin({
       {/* ===================== DELETE ORDER CONFIRMATION MODAL ===================== */}
       {orderPendingDelete && (
         <div
-          className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 overflow-y-auto z-[70] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => {
             if (!deletingOrder) setOrderPendingDelete(null);
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-5 space-y-4 shadow-2xl text-xs"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-5 space-y-4 shadow-2xl text-xs max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">

@@ -748,8 +748,8 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                       <div className="space-y-2 mb-4">
                         <span className="text-[10px] font-bold text-slate-500 block uppercase tracking-wide">اطلاعات حساب بانکی متصل جهت حواله:</span>
                         {s.bankAccounts.map((ac, index) => (
-                          <div key={index} className="bg-slate-900/50 border border-slate-850 p-3 rounded-2xl text-xs space-y-1 font-mono shadow-inner">
-                            <div className="flex justify-between text-[11px] font-bold text-slate-350 border-b border-slate-950 pb-1">
+                          <div key={index} className="bg-slate-900/50 border border-slate-800 p-3 rounded-2xl text-xs space-y-1 font-mono shadow-inner">
+                            <div className="flex justify-between text-[11px] font-bold text-slate-300 border-b border-slate-950 pb-1">
                               <span className="flex items-center gap-1 text-rose-400"><Banknote className="h-3.5 w-3.5" /> {ac.bankName}</span>
                               <span>حساب: {ac.accountNo}</span>
                             </div>
@@ -771,7 +771,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                     {/* Supplied Items indicators */}
                     {s.suppliedItemIds && s.suppliedItemIds.length > 0 && (
                       <div className="space-y-1.5 mb-4">
-                        <span className="text-[10px] font-bold text-slate-550 block">مواد اولیه تحت تامین:</span>
+                        <span className="text-[10px] font-bold text-slate-500 block">مواد اولیه تحت تامین:</span>
                         <div className="flex flex-wrap gap-1">
                           {s.suppliedItemIds.map(id => {
                             const name = itemMap[id];
@@ -886,7 +886,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                     checked={supActive}
                     onChange={(e) => setSupActive(e.target.checked)}
                   />
-                  <label htmlFor="sup-active-check" className="text-xs font-bold text-slate-450 cursor-pointer select-none">همکاری فعال باشد</label>
+                  <label htmlFor="sup-active-check" className="text-xs font-bold text-slate-400 cursor-pointer select-none">همکاری فعال باشد</label>
                 </div>
               </div>
             </div>
@@ -904,7 +904,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
             </div>
 
             {/* NESTED DYNAMIC BANKING INTERFACE */}
-            <div className="border border-slate-850 p-4 rounded-2xl bg-slate-900/40 space-y-3">
+            <div className="border border-slate-800 p-4 rounded-2xl bg-slate-900/40 space-y-3">
               <h4 className="text-[11px] font-black text-slate-200 flex items-center gap-1.5 border-b border-slate-900 pb-2">
                 <CreditCard className="h-4 w-4 text-emerald-400" /> گزینه‌های کارت و شبای بانکی پرداخت
               </h4>
@@ -976,7 +976,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                 <button
                   type="button"
                   onClick={addBankAccountToDraft}
-                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-755 border border-slate-700 text-slate-300 hover:text-white rounded-xl text-[10px] font-bold transition-all cursor-pointer"
+                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white rounded-xl text-[10px] font-bold transition-all cursor-pointer"
                 >
                   افزودن حساب متصل
                 </button>
@@ -984,7 +984,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
               {/* Added bank accounts listing indicator */}
               {bankAccounts.length > 0 && (
-                <div className="border border-slate-850 rounded-2xl bg-slate-950 p-3 space-y-1.5 text-xs">
+                <div className="border border-slate-800 rounded-2xl bg-slate-950 p-3 space-y-1.5 text-xs">
                   <div className="font-semibold text-slate-400 pb-1 border-b border-slate-900">حساب‌های پرداخت موقت:</div>
                   {bankAccounts.map((ac, idx) => (
                     <div key={idx} className="flex justify-between items-center bg-slate-900/40 border border-slate-800/80 p-2 rounded-xl text-slate-200">
@@ -992,7 +992,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                       <button
                         type="button"
                         onClick={() => removeBankAccountFromDraft(idx)}
-                        className="text-rose-450 hover:text-rose-350 p-0.5 cursor-pointer transition-colors"
+                        className="text-rose-400 hover:text-rose-400 p-0.5 cursor-pointer transition-colors"
                       >
                         <X className="h-4 w-4" />
                       </button>
@@ -1003,16 +1003,16 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
             </div>
 
             {/* SUPPLIED ITEMS LINKING SECTION */}
-            <div className="border border-slate-850 p-4 rounded-2xl bg-slate-900/40 space-y-2">
+            <div className="border border-slate-800 p-4 rounded-2xl bg-slate-900/40 space-y-2">
               <h4 className="text-[11px] font-black text-slate-200 flex items-center gap-1.5">
                 <ListPlus className="h-4 w-4 text-emerald-400" /> انتخاب کالاها/مواد اولیه عرضه شده
               </h4>
-              <p className="text-[10px] text-slate-450">گزینه‌های ذیل با فعال‌سازی در انبار نمایش داده خواهند شد:</p>
+              <p className="text-[10px] text-slate-400">گزینه‌های ذیل با فعال‌سازی در انبار نمایش داده خواهند شد:</p>
 
               {activeItems.length > 0 && (
                 <div className="relative mt-2 mb-1">
                   <span className="absolute inset-y-0 right-0 pr-2.5 flex items-center pointer-events-none">
-                    <Search className="h-3.5 w-3.5 text-slate-550" />
+                    <Search className="h-3.5 w-3.5 text-slate-500" />
                   </span>
                   <input
                     type="text"
@@ -1089,8 +1089,8 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
       />
 
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" dir="rtl">
-          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-6 max-w-sm w-full shadow-2xl text-right">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4" dir="rtl">
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-6 max-w-sm w-full shadow-2xl text-right max-h-[90vh] overflow-y-auto">
             <h3 className="text-sm font-bold text-slate-100 mb-2">{confirmModal.title}</h3>
             <p className="text-xs text-slate-400 leading-6 mb-5">{confirmModal.message}</p>
             <div className="flex justify-end gap-2">

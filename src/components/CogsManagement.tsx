@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useMemo } from 'react';
+import { useErpFeedback } from './ui/ToastContext';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   AppDatabase, Product, ProductSale, Item, ItemRecipeConsumptionUnit, ProductFormula, ProductFormulaItem, ProductFormulaBatchSpec, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
@@ -81,6 +82,7 @@ const getPayrollItemTotalCost = (pi: PayrollItem): number => {
 };
 
 export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId, embeddedReportMode }: CogsManagementProps) {
+  const feedback = useErpFeedback();
   const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip' | 'monthly_close'>(
     embeddedReportMode || 'formulas'
   );
@@ -1662,7 +1664,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleSaveWipProduct = (e: React.FormEvent) => {
     e.preventDefault();
     if (!wipCode || !wipName) {
-      alert('لطفا کد و نام کالای در جریان ساخت را تکمیل فرمایید.');
+      feedback.warning('لطفا کد و نام کالای در جریان ساخت را تکمیل فرمایید.');
       return;
     }
 
@@ -1732,10 +1734,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           });
         }
       }
-      alert('کالای در جریان ساخت با موفقیت ویرایش شد.');
+      feedback.success('کالای در جریان ساخت با موفقیت ویرایش شد.');
     } else {
       updatedProducts.push(wipData);
-      alert('کالای در جریان ساخت جدید با موفقیت ثبت شد.');
+      feedback.success('کالای در جریان ساخت جدید با موفقیت ثبت شد.');
     }
 
     onUpdateDb({
@@ -1778,8 +1780,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
   };
 
-  const handleDeleteWipProduct = (id: string) => {
-    if (!window.confirm('آیا از حذف این کالای در جریان ساخت اطمینان دارید؟ ارتباط فرمولاسیون بر اساس کد حسابداری محفوظ خواهد ماند تا در صورت ثبت مجدد بازیابی شود.')) {
+  const handleDeleteWipProduct = async (id: string) => {
+    if (!(await feedback.confirm({ title: 'حذف کالای در جریان ساخت', message: 'آیا از حذف این کالای در جریان ساخت اطمینان دارید؟ ارتباط فرمولاسیون بر اساس کد حسابداری محفوظ خواهد ماند تا در صورت ثبت مجدد بازیابی شود.', confirmLabel: 'حذف', variant: 'danger' }))) {
       return;
     }
 
@@ -1790,7 +1792,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       products: updatedProducts
     });
 
-    alert('کالای در جریان ساخت حذف گردید.');
+    feedback.info('کالای در جریان ساخت حذف گردید.');
   };
 
   const exportWipToCSV = () => {
@@ -1840,14 +1842,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) {
-          alert('فایل یا خوانده نشد یا فاقد داده است.');
+          feedback.error('فایل یا خوانده نشد یا فاقد داده است.');
           return;
         }
 
         const text = decodeFileBuffer(buffer);
         const rows = parseCSVText(text);
         if (rows.length <= 1) {
-          alert('داده‌های معتبری یافت نشد.');
+          feedback.error('داده‌های معتبری یافت نشد.');
           return;
         }
 
@@ -1930,9 +1932,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           products: updatedProducts
         });
 
-        alert(`عملیات واردسازی با موفقیت انجام شد:\nتعداد ${toPersianDigits(loadedRowsCount)} ردیف کالای نیمه‌ساخته بارگذاری یا به‌روزرسانی شد.\nتعداد ${toPersianDigits(skippedRowsCount)} ردیف نادیده گرفته شد.`);
+        feedback.success(`عملیات واردسازی با موفقیت انجام شد:\nتعداد ${toPersianDigits(loadedRowsCount)} ردیف کالای نیمه‌ساخته بارگذاری یا به‌روزرسانی شد.\nتعداد ${toPersianDigits(skippedRowsCount)} ردیف نادیده گرفته شد.`);
       } catch (err: any) {
-        alert('خطا در پردازش فایل: ' + err.message);
+        feedback.error('خطا در پردازش فایل: ' + err.message);
       }
     };
     reader.readAsArrayBuffer(file);
@@ -2427,8 +2429,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setSelectedFormulaId(fId);
   };
 
-  const handleDeleteFormula = (fId: string) => {
-    if (confirm('آیا مطمئن هستید که می‌خواهید این فرمول را به طور کامل حذف کنید؟')) {
+  const handleDeleteFormula = async (fId: string) => {
+    if (await feedback.confirm({ title: 'حذف فرمول ساخت', message: 'آیا مطمئن هستید که می‌خواهید این فرمول را به طور کامل حذف کنید؟', confirmLabel: 'حذف', variant: 'danger' })) {
       const updatedFormulas = db.productFormulas.filter(f => f.id !== fId);
       
       // Calculate remaining formulas for the current product
@@ -2468,7 +2470,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const saveRenameFormula = (fId: string) => {
     const cleanName = renamingValue.trim();
     if (!cleanName) {
-      alert('نام فرمول نمی‌تواند خالی باشد.');
+      feedback.error('نام فرمول نمی‌تواند خالی باشد.');
       return;
     }
     const updatedFormulas = db.productFormulas.map(f => {
@@ -4007,7 +4009,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     });
     setOriginalPrices(syncedOriginals);
 
-    alert('تمامی مبالغ تایید شده با موفقیت به عنوان قیمت فروش کاتالوگ محصولات ثبت گردید.');
+    feedback.success('تمامی مبالغ تایید شده با موفقیت به عنوان قیمت فروش کاتالوگ محصولات ثبت گردید.');
   };
 
   const exportPricingToExcel = () => {
@@ -4048,14 +4050,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         if (el) {
           printElement('گزارش تغییرات قیمت‌های فروش مصوب و سودآوری', el.outerHTML);
         } else {
-          alert('موردی برای چاپ یافت نشد.');
+          feedback.error('موردی برای چاپ یافت نشد.');
         }
       } else if (pendingPrintTarget === 'formulation') {
         const el = document.getElementById('formulation-printable-report-container');
         if (el) {
           printElement(`شناسنامه فنی و فرمولاسیون ${selectedProductData?.name || ''}`, el.outerHTML);
         } else {
-          alert('فرمولی برای چاپ یافت نشد.');
+          feedback.error('فرمولی برای چاپ یافت نشد.');
         }
       }
       setPendingPrintTarget(null);
@@ -4069,7 +4071,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const printFormulationReport = () => {
     if (!selectedProductData || !activeFormulaData) {
-      alert('فرمولی برای چاپ یافت نشد.');
+      feedback.error('فرمولی برای چاپ یافت نشد.');
       return;
     }
     setPendingPrintTarget('formulation');
@@ -4077,14 +4079,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
 
   // Copy formulas from previous periods
-  const handleCopyFormulasFromPriorPeriod = () => {
+  const handleCopyFormulasFromPriorPeriod = async () => {
     const otherPeriodFormulas = db.productFormulas.filter(f => f.periodId !== activePeriodId);
     if (otherPeriodFormulas.length === 0) {
-      alert('هیچ فرمولی در دوره‌های زمانی دیگر در بانک اطلاعاتی موجود نمی‌باشد.');
+      feedback.info('هیچ فرمولی در دوره‌های زمانی دیگر در بانک اطلاعاتی موجود نمی‌باشد.');
       return;
     }
 
-    if (confirm(`آیا مایل به انتقال تعداد ${otherPeriodFormulas.length} فرمول ساخت از دوره‌های پیشین به این دوره هستید؟`)) {
+    if (await feedback.confirm({ title: 'انتقال فرمول از دوره‌های قبل', message: `آیا مایل به انتقال تعداد ${otherPeriodFormulas.length} فرمول ساخت از دوره‌های پیشین به این دوره هستید؟`, confirmLabel: 'انتقال', variant: 'primary' })) {
       const freshFormulas = [...db.productFormulas];
       otherPeriodFormulas.forEach(oldF => {
         const oldProductObj = db.products.find(p => doesFormulaMatchProduct(oldF.productId, p));
@@ -4136,7 +4138,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       });
 
       onUpdateDb({ ...db, productFormulas: freshFormulas });
-      alert('فرمول‌های تولید با موفقیت انتقال یافتند، لطفا نرخ‌گذاری قیمت تمام شده را بررسی فرمایید.');
+      feedback.success('فرمول‌های تولید با موفقیت انتقال یافتند، لطفا نرخ‌گذاری قیمت تمام شده را بررسی فرمایید.');
     }
   };
 
@@ -4146,12 +4148,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     e.preventDefault();
     if (!selectedProductId) return;
     if (!draftMaterialId) {
-      alert('ابتدا کالا/مواد خام ورودی را انتخاب فرمایید.');
+      feedback.info('ابتدا کالا/مواد خام ورودی را انتخاب فرمایید.');
       return;
     }
 
     if (draftMaterialQty <= 0) {
-      alert('مقدار مصرف ماده مصرفی باید بزرگتر از صفر باشد.');
+      feedback.info('مقدار مصرف ماده مصرفی باید بزرگتر از صفر باشد.');
       return;
     }
 
@@ -4226,11 +4228,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     if (!activeFormulaData) return;
     const parsedQty = Number(editingBomQty);
     if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
-      alert('مقدار مصرف ماده مصرفی باید بزرگتر از صفر باشد.');
+      feedback.info('مقدار مصرف ماده مصرفی باید بزرگتر از صفر باشد.');
       return;
     }
     if (!editingBomSelectedMatId) {
-      alert('لطفاً کالا یا ماده مصرفی را انتخاب فرمایید.');
+      feedback.warning('لطفاً کالا یا ماده مصرفی را انتخاب فرمایید.');
       return;
     }
 
@@ -4253,7 +4255,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           (x.rawMaterialId === nextMatKey || (Boolean(normNext) && normalizeAccountingCode(x.rawMaterialId) === normNext))
       );
       if (duplicateExists) {
-        alert('این ماده اولیه قبلاً در ردیف دیگری از فرمول ثبت شده است.');
+        feedback.success('این ماده اولیه قبلاً در ردیف دیگری از فرمول ثبت شده است.');
         return;
       }
     }
@@ -4278,9 +4280,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     handleCancelInlineEditBom();
   };
 
-  const deleteIngredient = (rawMatId: string) => {
+  const deleteIngredient = async (rawMatId: string) => {
     if (!activeFormulaData) return;
-    if (confirm('آیا مایل به حذف این ماده مصرفی از فرمول هستید؟')) {
+    if (await feedback.confirm({ title: 'حذف ماده مصرفی', message: 'آیا مایل به حذف این ماده مصرفی از فرمول هستید؟', confirmLabel: 'حذف', variant: 'danger' })) {
       const normDel = normalizeAccountingCode(rawMatId);
       const updatedIngredients = activeFormulaData.ingredients.filter(x =>
         x.rawMaterialId !== rawMatId && (!normDel || normalizeAccountingCode(x.rawMaterialId) !== normDel)
@@ -4292,10 +4294,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
   };
 
-  const handleCopyFormulationFromProduct = (sourceProductId: string) => {
+  const handleCopyFormulationFromProduct = async (sourceProductId: string) => {
     if (!selectedProductId) return;
     if (!sourceProductId) {
-      alert('لطفاً ابتدا یک کالا به عنوان منبع انتخاب نمایید.');
+      feedback.warning('لطفاً ابتدا یک کالا به عنوان منبع انتخاب نمایید.');
       return;
     }
 
@@ -4310,13 +4312,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       || currentPeriodSourceFormulas[0];
 
     if (!sourceFormulaObj || !sourceFormulaObj.ingredients || sourceFormulaObj.ingredients.length === 0) {
-      alert('کالای منبع انتخاب‌شده در دوره فعال فاقد فرمولاسیون یا ماده مصرفی می‌باشد.');
+      feedback.error('کالای منبع انتخاب‌شده در دوره فعال فاقد فرمولاسیون یا ماده مصرفی می‌باشد.');
       return;
     }
 
     const sourceName = sourceProduct ? sourceProduct.name : 'کالای منبع';
 
-    if (confirm(`آیا مایل به کپی کردن فرمول ساخت کالا از "${sourceName}" برای کالای جاری (${selectedProductData?.name || ''}) هستید؟ این عملیات جایگزین مواد مصرفی فعلی کالای جاری خواهد شد.`)) {
+    if (await feedback.confirm({ title: 'کپی فرمولاسیون', message: `آیا مایل به کپی کردن فرمول ساخت کالا از "${sourceName}" برای کالای جاری (${selectedProductData?.name || ''}) هستید؟ این عملیات جایگزین مواد مصرفی فعلی کالای جاری خواهد شد.`, confirmLabel: 'کپی و جایگزینی', variant: 'primary' })) {
       const activeFormula = activeFormulaData;
       let updatedFormulas = [...db.productFormulas];
 
@@ -4369,7 +4371,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       onUpdateDb({ ...db, productFormulas: updatedFormulas });
       setCopySourceProductId('');
       setShowCopyFormulaDrawer(false);
-      alert('فرمولاسیون با موفقیت کپی و جایگزین گردید.');
+      feedback.success('فرمولاسیون با موفقیت کپی و جایگزین گردید.');
     }
   };
 
@@ -4486,7 +4488,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleAddTimelineNode = (e: React.FormEvent) => {
     e.preventDefault();
     if (!timelineProductId || timelineDuration <= 0 || timelineProducedQty <= 0) {
-      alert('لطفاً مشخصات ردیف تولید را کامل و صحیح وارد نمایید.');
+      feedback.warning('لطفاً مشخصات ردیف تولید را کامل و صحیح وارد نمایید.');
       return;
     }
 
@@ -4532,8 +4534,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setEditingSegmentId(null);
   };
 
-  const deleteTimelineNode = (id: string) => {
-    if (confirm('آیا مایل به حذف این بخش زمانی از برنامه تولید هستید؟')) {
+  const deleteTimelineNode = async (id: string) => {
+    if (await feedback.confirm({ title: 'حذف بخش زمانی', message: 'آیا مایل به حذف این بخش زمانی از برنامه تولید هستید؟', confirmLabel: 'حذف', variant: 'danger' })) {
       const segments = db.dailyProductionSegments || [];
       onUpdateDb({
         ...db,
@@ -4719,7 +4721,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleAddConversion = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newConvMatId) {
-      alert('لطفا ابتدا کالا/مواد خام ورودی را انتخاب فرمایید.');
+      feedback.warning('لطفا ابتدا کالا/مواد خام ورودی را انتخاب فرمایید.');
       return;
     }
 
@@ -4742,7 +4744,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       setEditingConvId(null);
     } else {
       if (conversions.some(c => c.rawMaterialId === newConvMatId)) {
-        alert('ضریب تبدیل واحد برای این ماده خام قبلاً تعریف شده است.');
+        feedback.info('ضریب تبدیل واحد برای این ماده خام قبلاً تعریف شده است.');
         return;
       }
 
@@ -4777,8 +4779,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setNewConvFactor(12);
   };
 
-  const deleteConversion = (id: string) => {
-    if (confirm('آیا مایل به حذف این ضریب تبدیل واحد هستید؟')) {
+  const deleteConversion = async (id: string) => {
+    if (await feedback.confirm({ title: 'حذف ضریب تبدیل', message: 'آیا مایل به حذف این ضریب تبدیل واحد هستید؟', confirmLabel: 'حذف', variant: 'danger' })) {
       onUpdateDb({
         ...db,
         unitConversions: db.unitConversions.filter(c => c.id !== id)
@@ -4807,14 +4809,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) {
-          alert('فایل یا خوانده نشد یا فاقد داده است.');
+          feedback.error('فایل یا خوانده نشد یا فاقد داده است.');
           return;
         }
 
         const text = decodeFileBuffer(buffer);
         const rows = parseCSVText(text);
         if (rows.length <= 1) {
-          alert('داده‌های ضریب تبدیل معتبری یافت نشد.');
+          feedback.error('داده‌های ضریب تبدیل معتبری یافت نشد.');
           return;
         }
 
@@ -4882,7 +4884,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         }
 
         if (loadedRowsCount === 0) {
-          alert('هیچ سطری از ضریب تبدیل با شناسه یا نام کالا در دیتابیس تطابق نداشت. لطفاً کدهای کالا را کنترل بفرمایید.');
+          feedback.warning('هیچ سطری از ضریب تبدیل با شناسه یا نام کالا در دیتابیس تطابق نداشت. لطفاً کدهای کالا را کنترل بفرمایید.');
           return;
         }
 
@@ -4891,17 +4893,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           unitConversions: newConversions
         });
 
-        alert(`عملیات با موفقیت پایان یافت!\nتعداد ${loadedRowsCount} ضریب تبدیل واحد ثبت شد.\nتعداد ${skippedRowsCount} رکورد نامعتبر یا نادیده گرفته شد.`);
+        feedback.error(`عملیات با موفقیت پایان یافت!\nتعداد ${loadedRowsCount} ضریب تبدیل واحد ثبت شد.\nتعداد ${skippedRowsCount} رکورد نامعتبر یا نادیده گرفته شد.`);
         e.target.value = '';
       } catch (err: any) {
         console.error(err);
-        alert(`خطا در پردازش فایل: ${err.message || err}`);
+        feedback.error(`خطا در پردازش فایل: ${err.message || err}`);
       }
     };
     reader.readAsArrayBuffer(file);
   };
 
-  const exportTimelineCSV = () => {
+  const exportTimelineCSV = async () => {
     const headers = ['کد محصول', 'نام محصول', 'مدت زمان تولید (دقیقه)', 'تعداد یا وزن تولید'];
     const rows = periodSegments.map(seg => {
       const p = productMap[seg.productId];
@@ -4912,7 +4914,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     });
     
     if (rows.length === 0) {
-      if (confirm('شما هنوز هیچ رکورد تولیدی ثبت نکرده‌اید. مایل به دانلود قالب خالی هستید؟')) {
+      if (await feedback.confirm({ title: 'دانلود قالب خالی', message: 'شما هنوز هیچ رکورد تولیدی ثبت نکرده‌اید. مایل به دانلود قالب خالی هستید؟', confirmLabel: 'دانلود قالب', variant: 'primary' })) {
         const sampleRows = [
           ['P-101', 'کلوچه کنجدی مینی', '45', '150'],
           ['P-102', 'بیسکوئیت رژیمی جو', '60', '80']
@@ -4933,14 +4935,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) {
-          alert('فایل خالی یا فاقد داده است.');
+          feedback.error('فایل خالی یا فاقد داده است.');
           return;
         }
 
         const text = decodeFileBuffer(buffer);
         const rows = parseCSVText(text);
         if (rows.length <= 1) {
-          alert('داده‌ای در فایل یافت نشد.');
+          feedback.error('داده‌ای در فایل یافت نشد.');
           return;
         }
 
@@ -5011,7 +5013,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         }
 
         if (loadedRowsCount === 0) {
-          alert('هیچ رکوردی با کد یا نام محصول معتبر تطبیق نداشت. لطفاً کد محصولات را کنترل کنید.');
+          feedback.warning('هیچ رکوردی با کد یا نام محصول معتبر تطبیق نداشت. لطفاً کد محصولات را کنترل کنید.');
           return;
         }
 
@@ -5020,17 +5022,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           dailyProductionSegments: [...otherSegments, ...importedSegments]
         });
 
-        alert(`عملیات بارگذاری تولید زمان‌محور پایان یافت!\nتعداد ${loadedRowsCount} رکورد با موفقیت وارد گردید.\nتعداد ${skippedRowsCount} سطر نادیده گرفته شد.`);
+        feedback.success(`عملیات بارگذاری تولید زمان‌محور پایان یافت!\nتعداد ${loadedRowsCount} رکورد با موفقیت وارد گردید.\nتعداد ${skippedRowsCount} سطر نادیده گرفته شد.`);
         e.target.value = '';
       } catch (err: any) {
         console.error(err);
-        alert(`خطا در گشایش فایل: ${err.message || err}`);
+        feedback.error(`خطا در گشایش فایل: ${err.message || err}`);
       }
     };
     reader.readAsArrayBuffer(file);
   };
 
-  const exportFormulasCSV = () => {
+  const exportFormulasCSV = async () => {
     const headers = ['کد حسابداری محصول', 'نام محصول', 'کد معین ماده اولیه', 'نام ماده اولیه', 'حجم مصرفی در فرمول پخت'];
     const rows: any[][] = [];
     formulas.forEach(f => {
@@ -5051,7 +5053,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     });
 
     if (rows.length === 0) {
-      if (confirm('هیچ فرمول ساخت فعالی در این دوره به ثبت نرسیده است. آیا مایل به بارگیری الگوی خام شیت فرمولاسیون هستید؟')) {
+      if (await feedback.confirm({ title: 'دانلود الگوی خام', message: 'هیچ فرمول ساخت فعالی در این دوره به ثبت نرسیده است. آیا مایل به بارگیری الگوی خام شیت فرمولاسیون هستید؟', confirmLabel: 'دانلود الگو', variant: 'primary' })) {
         const sampleRows = [
           ['201001', 'کلوچه کنجدی مینی', '102001', 'آرد مرغوب غلات', '120'],
           ['201001', 'کلوچه کنجدی مینی', '102002', 'روغن مارگارین قنادی', '40'],
@@ -5074,14 +5076,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) {
-          alert('فایل یا خوانده نشد یا فاقد داده است.');
+          feedback.error('فایل یا خوانده نشد یا فاقد داده است.');
           return;
         }
 
         const text = decodeFileBuffer(buffer);
         const rows = parseCSVText(text);
         if (rows.length <= 1) {
-          alert('داده‌های فرمول معتبری یافت نشد.');
+          feedback.error('داده‌های فرمول معتبری یافت نشد.');
           return;
         }
 
@@ -5191,7 +5193,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         }
 
         if (loadedRowsCount === 0) {
-          alert('هیچ سطری از فرمول با شناسه کالاها یا محصولات موجود در دیتابیس تطابق نداشت. لطفاً کدهای حسابداری کالا و فرآورده را کنترل بفرمایید.');
+          feedback.warning('هیچ سطری از فرمول با شناسه کالاها یا محصولات موجود در دیتابیس تطابق نداشت. لطفاً کدهای حسابداری کالا و فرآورده را کنترل بفرمایید.');
           return;
         }
 
@@ -5209,11 +5211,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           productFormulas: [...otherPeriodFormulas, ...importedPeriodFormulas]
         });
 
-        alert(`عملیات با موفقیت پایان یافت!\nتعداد ${loadedRowsCount} متریال به فرمول ساخت محصولات فعال این دوره تخصیص یافت.\nتعداد ${skippedRowsCount} رکورد نامعتبر یا نادیده گرفته شد.`);
+        feedback.error(`عملیات با موفقیت پایان یافت!\nتعداد ${loadedRowsCount} متریال به فرمول ساخت محصولات فعال این دوره تخصیص یافت.\nتعداد ${skippedRowsCount} رکورد نامعتبر یا نادیده گرفته شد.`);
         e.target.value = '';
       } catch (err: any) {
         console.error(err);
-        alert(`خطا در گشایش دیتای فایل: ${err.message || err}`);
+        feedback.error(`خطا در گشایش دیتای فایل: ${err.message || err}`);
       }
     };
     reader.readAsArrayBuffer(file);
@@ -5250,7 +5252,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       items: db.items.map(i => (i.id === updatedItem.id ? updatedItem : i)),
     });
     setEditingItemInline(null);
-    alert('اطلاعات و کالیبراسیون ماده اولیه با موفقیت اصلاح شد و محاسبات بهای تولید به‌روزرسانی گردید.');
+    feedback.success('اطلاعات و کالیبراسیون ماده اولیه با موفقیت اصلاح شد و محاسبات بهای تولید به‌روزرسانی گردید.');
   };
 
   // Memoized departmental monthly direct labor wages (for selected month)
@@ -5378,8 +5380,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         />
 
       {/* 0. 12-MONTH COGS SELECTOR HEADER (Positioned directly above the Cost & Payroll Allocation Table button) */}
-      <div className="bg-slate-950 border border-slate-850 rounded-3xl p-5 shadow-xl space-y-4 mb-4" dir="rtl">
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-850/80 pb-4">
+      <div className="bg-slate-950 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4 mb-4" dir="rtl">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800/80 pb-4">
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-2xl shrink-0">
               <Calendar className="h-5 w-5" />
@@ -5436,7 +5438,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       ? 'bg-slate-900/80 border-emerald-500/30 hover:border-emerald-500/60 hover:bg-slate-900'
                       : hasAnyData
                         ? 'bg-slate-900/60 border-amber-500/25 hover:border-amber-500/50 hover:bg-slate-900'
-                        : 'bg-slate-900/40 border-slate-850 hover:border-slate-750 hover:bg-slate-900'
+                        : 'bg-slate-900/40 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
                 }`}
               >
                 <div className="flex items-center justify-between w-full">
@@ -5831,7 +5833,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       {activeTab === 'formulas' && (
         <div id="cogs-formulas-printable" className="space-y-6">
           {/* Formula Excel Export/Import Header Bar */}
-          <div className="flex flex-col sm:flex-row justify-between items-center gap-3 bg-slate-950 p-4 rounded-2xl border border-slate-850 shadow-md" dir="rtl">
+          <div className="flex flex-col sm:flex-row justify-between items-center gap-3 bg-slate-950 p-4 rounded-2xl border border-slate-800 shadow-md" dir="rtl">
             <div className="text-right space-y-0.5">
               <h4 className="text-xs font-black text-slate-100 flex items-center gap-2">
                 <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
@@ -5854,7 +5856,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <FileSpreadsheet className="h-4 w-4" />
                 <span>دانلود اکسل فرمول‌ها (.xlsx)</span>
               </button>
-              <label className="text-xs font-bold bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-200 p-2 px-3.5 rounded-xl flex items-center gap-1.5 shadow-sm transition-all cursor-pointer">
+              <label className="text-xs font-bold bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 p-2 px-3.5 rounded-xl flex items-center gap-1.5 shadow-sm transition-all cursor-pointer">
                 <Upload className="h-4 w-4 text-amber-400" />
                 <span>بارگذاری فایل اکسل</span>
                 <input
@@ -5872,9 +5874,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         const { importCogsFormulasFromExcel } = await import('../utils/excelService');
                         const updated = importCogsFormulasFromExcel(buffer, db, activePeriodId);
                         onUpdateDb(updated);
-                        alert('فرمول‌های ساخت با موفقیت از اکسل دریافت و به‌روزرسانی شدند.');
+                        feedback.success('فرمول‌های ساخت با موفقیت از اکسل دریافت و به‌روزرسانی شدند.');
                       } catch (err) {
-                        alert('خطا در خواندن فایل اکسل فرمول‌ها.');
+                        feedback.error('خطا در خواندن فایل اکسل فرمول‌ها.');
                       }
                     };
                     reader.readAsArrayBuffer(file);
@@ -8267,7 +8269,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             
             {/* Left conversion formula addition */}
-            <div className="lg:col-span-4 bg-slate-950 p-5 rounded-3xl border border-slate-850 h-fit space-y-4">
+            <div className="lg:col-span-4 bg-slate-950 p-5 rounded-3xl border border-slate-800 h-fit space-y-4">
               <div className="border-b border-slate-900 pb-2">
                 <h3 className="text-xs font-black text-slate-200">
                   {editingConvId ? 'ویرایش کالیبره و ضریب تبدیل' : 'کالیبره و ضریب تبدیل واحد هوشمند'}
@@ -8372,7 +8374,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
             {/* Right side interactive List & spreadsheet view */}
             <div className="lg:col-span-8 space-y-4">
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-950 p-4 rounded-3xl border border-slate-850">
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-950 p-4 rounded-3xl border border-slate-800">
                 <div className="relative w-full sm:w-64">
                   <span className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
                     <Search className="h-4 w-4 text-slate-500" />
@@ -8396,9 +8398,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 </button>
               </div>
 
-              <div className="border border-slate-850 rounded-3xl overflow-x-auto bg-slate-950">
+              <div className="border border-slate-800 rounded-3xl overflow-x-auto bg-slate-950">
                 <table className="min-w-full text-right text-xs">
-                  <thead className="bg-slate-900 text-slate-400 border-b border-slate-850">
+                  <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
                     <tr>
                       <th className="px-4 py-3 font-bold text-slate-300">ماده خام ورودی</th>
                       <th className="px-4 py-2 text-center text-slate-300">واحد اصلی خرید</th>
@@ -8412,7 +8414,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       const r = rawItemMap[c.rawMaterialId];
                       return (
                         <tr key={c.id} className="hover:bg-slate-900/40 transition-all">
-                          <td className="px-4 py-3 border-r border-slate-905">
+                          <td className="px-4 py-3 border-r border-slate-900">
                             <span className="font-extrabold text-slate-200">{r?.name}</span>
                             <span className="text-[9px] text-slate-500 block">شناسه‌کالا: {r?.code}</span>
                           </td>
@@ -8425,13 +8427,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             <div className="flex items-center justify-center gap-1.5">
                               <button
                                 onClick={() => startEditConversion(c)}
-                                className="text-amber-500 hover:text-amber-450 hover:bg-amber-500/10 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all"
+                                className="text-amber-500 hover:text-amber-500 hover:bg-amber-500/10 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all"
                               >
                                 ویرایش
                               </button>
                               <button
                                 onClick={() => deleteConversion(c.id)}
-                                className="text-rose-500 hover:text-rose-450 hover:bg-rose-500/10 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all"
+                                className="text-rose-500 hover:text-rose-400 hover:bg-rose-500/10 px-2.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer transition-all"
                               >
                                 حذف سرفصل
                               </button>
@@ -8459,8 +8461,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       {activeTab === 'timeline' && (
         <div id="cogs-timeline-printable" className="space-y-6 animate-fade-in text-right">
           
-          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850">
-            <h2 className="text-sm font-black text-rose-450 border-b border-slate-850 pb-3 mb-3 flex items-center gap-2">
+          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800">
+            <h2 className="text-sm font-black text-rose-400 border-b border-slate-800 pb-3 mb-3 flex items-center gap-2">
               <Clock className="h-5 w-5 text-rose-500" />
               برنامه‌ریزی تولید کارگاهی و جدول تسهیم پیشرفته زمان‌محور
             </h2>
@@ -8475,8 +8477,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             <div className="lg:col-span-4 space-y-6">
               
               {/* Creator Form */}
-              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4 shadow-xl">
-                <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5 border-b border-slate-850 pb-2">
+              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-xl">
+                <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5 border-b border-slate-800 pb-2">
                   <Plus className="h-4 w-4 text-emerald-400" />
                   {editingSegmentId ? 'ویرایش ردیف زمان‌بندی تولید' : 'ثبت بخش زمانی تولید جدید'}
                 </h3>
@@ -8545,7 +8547,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           setTimelineProducedQty(0);
                           setEditingSegmentId(null);
                         }}
-                        className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-350 rounded-xl text-xs font-extrabold cursor-pointer"
+                        className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-extrabold cursor-pointer"
                       >
                         لغو
                       </button>
@@ -8555,8 +8557,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
 
               {/* Department Labor Budgets (Daily representation) */}
-              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
-                <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5 border-b border-slate-850 pb-2">
+              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
+                <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5 border-b border-slate-800 pb-2">
                   <Users className="h-4 w-4 text-sky-400" />
                   برآورد حقوق روزانه دپارتمان‌های فعال
                 </h3>
@@ -8566,14 +8568,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     const monthlyDirect = departmentDirectLaborPayroll[dept.id] || 0;
                     const dailyDirect = monthlyDirect / 30;
                     return (
-                      <div key={dept.id} className="p-3 bg-slate-900/60 rounded-2xl border border-slate-850/70 space-y-1.5 hover:border-slate-850 transition-all">
+                      <div key={dept.id} className="p-3 bg-slate-900/60 rounded-2xl border border-slate-800/70 space-y-1.5 hover:border-slate-800 transition-all">
                         <div className="flex justify-between items-center">
                           <span className="text-xs font-black text-white">{dept.name}</span>
                           <span className="text-[9px] text-slate-500">شناسه: {dept.id}</span>
                         </div>
-                        <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400 border-t border-slate-850/40 pt-1.5 font-mono">
+                        <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400 border-t border-slate-800/40 pt-1.5 font-mono">
                           <div>ماهانه: <strong className="text-slate-300 font-bold">{formatWithCommas(Math.round(monthlyDirect))} ریال</strong></div>
-                          <div className="text-left font-bold">روزانه (۳۰ روز): <strong className="text-emerald-450 font-black">{formatWithCommas(Math.round(dailyDirect))} ریال</strong></div>
+                          <div className="text-left font-bold">روزانه (۳۰ روز): <strong className="text-emerald-400 font-black">{formatWithCommas(Math.round(dailyDirect))} ریال</strong></div>
                         </div>
                       </div>
                     );
@@ -8590,8 +8592,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             <div className="lg:col-span-8 space-y-6">
               
               {/* Daily production timeline */}
-              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-3 shadow-xl font-sans font-medium text-[11px]">
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-850 pb-2">
+              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-3 shadow-xl font-sans font-medium text-[11px]">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-800 pb-2">
                   <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5">
                     <Activity className="h-4.5 w-4.5 text-indigo-400" />
                     برنامه زمانی عملیاتی تولید امروز کارگاه (Timeline)
@@ -8599,7 +8601,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   
                   <div className="relative w-full sm:w-64">
                     <span className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                      <Search className="h-3.5 w-3.5 text-slate-550" />
+                      <Search className="h-3.5 w-3.5 text-slate-500" />
                     </span>
                     <input
                       id="timeline-search"
@@ -8612,9 +8614,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </div>
                 </div>
  
-                <div className="border border-slate-850 rounded-2xl overflow-x-auto bg-slate-950">
+                <div className="border border-slate-800 rounded-2xl overflow-x-auto bg-slate-950">
                   <table className="min-w-full text-right text-xs">
-                    <thead className="bg-slate-900 text-slate-400 border-b border-slate-850 text-[10px]">
+                    <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 text-[10px]">
                       <tr>
                         <th className="px-4 py-3 font-bold text-slate-300">فرآورده هدف</th>
                         <th className="px-4 py-2 text-center text-slate-300">مدت زمان تولید (دقیقه)</th>
@@ -8636,7 +8638,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                               <span className="text-[9px] text-slate-500 block">کد کالا: {prod?.code}</span>
                             </td>
                             <td className="px-4 py-2 text-center font-mono font-bold text-slate-300">{toPersianDigits(durationMins)} دقیقه</td>
-                            <td className="px-4 py-2 text-center font-mono text-rose-450">{toPersianDigits(seg.producedQty)} عدد</td>
+                            <td className="px-4 py-2 text-center font-mono text-rose-400">{toPersianDigits(seg.producedQty)} عدد</td>
                             <td className="px-4 py-2 text-left font-mono font-black text-emerald-400">
                               {rate.toFixed(1)} <span className="text-[9px] text-slate-500">دقیقه/واحد</span>
                             </td>
@@ -8654,7 +8656,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                 >
                                   ویرایش
                                 </button>
-                                <span className="text-slate-850">|</span>
+                                <span className="text-slate-800">|</span>
                                 <button
                                   type="button"
                                   onClick={() => deleteTimelineNode(seg.id)}
@@ -8680,8 +8682,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
 
               {/* Simulation Result Matrices */}
-              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-850 pb-3">
+              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-800 pb-3">
                   <h3 className="text-xs font-black text-white flex items-center gap-2">
                     <Percent className="h-4.5 w-4.5 text-emerald-400" />
                     بروزرسانی زنده قیمت تمام شده و سهم تخصیص زمان‌محور (در تک واحد)
@@ -8701,7 +8703,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                     <div className="relative w-full sm:w-64">
                       <span className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-                        <Search className="h-3.5 w-3.5 text-slate-550" />
+                        <Search className="h-3.5 w-3.5 text-slate-500" />
                       </span>
                       <input
                         id="live-update-search"
@@ -8715,15 +8717,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </div>
                 </div>
 
-                <div className="border border-slate-850 rounded-2xl overflow-x-auto bg-slate-950">
+                <div className="border border-slate-800 rounded-2xl overflow-x-auto bg-slate-950">
                   <table className="min-w-full text-right text-xs">
-                    <thead className="bg-slate-900 text-slate-400 border-b border-slate-850 text-[10px]">
+                    <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 text-[10px]">
                       <tr>
                         <th className="px-4 py-3 font-bold text-slate-300">فرآورده‌های نهایی فعال</th>
-                        <th className="px-4 py-2 text-center text-slate-350">ثابت زمان (دقیقه/واحد)</th>
-                        <th className="px-4 py-2 text-center text-slate-350">حقوق مستقیم زمان‌محور (ریال)</th>
-                        <th className="px-4 py-2 text-center text-slate-350">حقوق مشترک (ریال)</th>
-                        <th className="px-4 py-2 text-center text-slate-350">سهم سربار ساخت (ریال)</th>
+                        <th className="px-4 py-2 text-center text-slate-300">ثابت زمان (دقیقه/واحد)</th>
+                        <th className="px-4 py-2 text-center text-slate-300">حقوق مستقیم زمان‌محور (ریال)</th>
+                        <th className="px-4 py-2 text-center text-slate-300">حقوق مشترک (ریال)</th>
+                        <th className="px-4 py-2 text-center text-slate-300">سهم سربار ساخت (ریال)</th>
                         <th className="px-4 py-2 text-left text-slate-200">بهای نهایی COGS تک واحد (ریال)</th>
                       </tr>
                     </thead>
@@ -8737,9 +8739,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             <td className="px-4 py-3 border-r border-slate-900 font-bold text-slate-300">{p.name}</td>
                             <td className="px-4 py-2 text-center font-mono text-slate-400 font-bold">{toPersianDigits(unitTime.toFixed(unitTime > 0 ? 2 : 0))} دقیقه</td>
                             <td className="px-4 py-2 text-center font-mono text-indigo-400 font-extrabold">{formatWithCommas(Math.round(calculated.directLabor))}</td>
-                            <td className="px-4 py-2 text-center font-mono text-sky-450 font-black">{formatWithCommas(Math.round(calculated.sharedLabor))}</td>
+                            <td className="px-4 py-2 text-center font-mono text-sky-500 font-black">{formatWithCommas(Math.round(calculated.sharedLabor))}</td>
                             <td className="px-4 py-2 text-center font-mono text-amber-400 font-bold">{formatWithCommas(Math.round(calculated.overheadCost))}</td>
-                            <td className="px-4 py-2 text-left font-mono font-black text-rose-450 text-xs bg-slate-900/10">
+                            <td className="px-4 py-2 text-left font-mono font-black text-rose-400 text-xs bg-slate-900/10">
                               {formatWithCommas(Math.round(calculated.totalCOGSPrice))} <span className="text-[8px] text-slate-500 font-sans">ریال</span>
                             </td>
                           </tr>
@@ -8789,7 +8791,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           </div>
 
           {/* Search box and Formula/Department filters for Profit/Loss products */}
-          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 bg-slate-950 p-4 rounded-3xl border border-slate-850">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 bg-slate-950 p-4 rounded-3xl border border-slate-800">
             <div className="flex flex-col md:flex-row items-stretch md:items-center gap-4 flex-1">
               <div className="relative flex-1 max-w-md">
                 <Search className="absolute right-3.5 top-2.5 h-4 w-4 text-slate-500" />
@@ -8900,7 +8902,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           </div>
 
           {/* بخش سود و زیان: سرجمع تسهیم مستقیم، مشترک و سربار به تفکیک دپارتمان */}
-          <div className="bg-slate-950 p-6 rounded-3xl border border-slate-850 space-y-6">
+          <div className="bg-slate-950 p-6 rounded-3xl border border-slate-800 space-y-6">
             <div className="flex items-center gap-2 pb-3 border-b border-slate-900">
               <Layers className="h-5 w-5 text-indigo-400" />
               <h4 className="text-sm font-black text-white">گزارش موازنه تسهیم سرجمع دستمزد مستقیم، مشترک و سربار محاسباتی کارگاه</h4>
@@ -8911,9 +8913,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </p>
 
             {/* Pivot table by department */}
-            <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-900/50 overflow-x-auto">
+            <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-900/50 overflow-x-auto">
               <table className="min-w-full text-right text-xs">
-                <thead className="bg-slate-950 text-slate-400 border-b border-slate-850">
+                <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
                   <tr>
                     <th className="px-4 py-3 text-slate-300">نام دپارتمان / گروه کالا</th>
                     <th className="px-4 py-3 text-center text-slate-300">بهای مواد خام فروش‌رفته (ریال)</th>
@@ -8923,29 +8925,29 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     <th className="px-4 py-3 text-left text-slate-200 bg-slate-950/40">جمع کل تخصیص‌یافته به دپارتمان (ریال)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-850 font-medium">
+                <tbody className="divide-y divide-slate-800 font-medium">
                   {departmentFilterOptions.filter(dept => analyticsCategoryFilter === 'all' || dept.id === analyticsCategoryFilter).map(dept => {
                     const data = departmentCostAllocationPivot[dept.id] || { directLaborAllocated: 0, sharedLaborAllocated: 0, overheadAllocated: 0, materialCostAllocated: 0, totalAllocated: 0 };
                     return (
                       <tr key={dept.id} className="hover:bg-slate-900/40 transition-colors">
                         <td className={`px-4 py-3.5 font-extrabold ${dept.id === UNASSIGNED_DEPT_ID ? 'text-amber-300' : 'text-white'}`}>{dept.name}</td>
-                        <td className="px-4 py-3.5 text-center font-mono text-emerald-450 font-bold">{formatWithCommas(Math.round(data.materialCostAllocated))}</td>
+                        <td className="px-4 py-3.5 text-center font-mono text-emerald-400 font-bold">{formatWithCommas(Math.round(data.materialCostAllocated))}</td>
                         <td className="px-4 py-3.5 text-center font-mono text-indigo-400 font-bold">{formatWithCommas(Math.round(data.directLaborAllocated))}</td>
-                        <td className="px-4 py-3.5 text-center font-mono text-sky-450 font-black">{formatWithCommas(Math.round(data.sharedLaborAllocated))}</td>
+                        <td className="px-4 py-3.5 text-center font-mono text-sky-500 font-black">{formatWithCommas(Math.round(data.sharedLaborAllocated))}</td>
                         <td className="px-4 py-3.5 text-center font-mono text-amber-400 font-bold">{formatWithCommas(Math.round(data.overheadAllocated))}</td>
-                        <td className="px-4 py-3.5 text-left font-mono font-black text-rose-450 bg-slate-950/20">{formatWithCommas(Math.round(data.totalAllocated))}</td>
+                        <td className="px-4 py-3.5 text-left font-mono font-black text-rose-400 bg-slate-950/20">{formatWithCommas(Math.round(data.totalAllocated))}</td>
                       </tr>
                     );
                   })}
                   
                   {/* Row for totals */}
                   <tr className="bg-slate-950 border-t-2 border-slate-800 font-extrabold text-slate-300">
-                    <td className="px-4 py-3 text-slate-350">۱. سرجمع تسهیم‌شده سیستم (سیستمی):</td>
-                    <td className="px-4 py-3 text-center font-mono text-emerald-450">{formatWithCommas(Math.round(totalAllocatedMaterialCost))}</td>
+                    <td className="px-4 py-3 text-slate-300">۱. سرجمع تسهیم‌شده سیستم (سیستمی):</td>
+                    <td className="px-4 py-3 text-center font-mono text-emerald-400">{formatWithCommas(Math.round(totalAllocatedMaterialCost))}</td>
                     <td className="px-4 py-3 text-center font-mono text-indigo-400">{formatWithCommas(Math.round(totalAllocatedDirectLabor))}</td>
-                    <td className="px-4 py-3 text-center font-mono text-sky-450">{formatWithCommas(Math.round(totalAllocatedSharedLabor))}</td>
+                    <td className="px-4 py-3 text-center font-mono text-sky-500">{formatWithCommas(Math.round(totalAllocatedSharedLabor))}</td>
                     <td className="px-4 py-3 text-center font-mono text-amber-400">{formatWithCommas(Math.round(totalAllocatedOverhead))}</td>
-                    <td className="px-4 py-3 text-left font-mono text-rose-450 bg-slate-950/40">{formatWithCommas(Math.round(totalAllocatedMaterialCost + totalAllocatedDirectLabor + totalAllocatedSharedLabor + totalAllocatedOverhead))}</td>
+                    <td className="px-4 py-3 text-left font-mono text-rose-400 bg-slate-950/40">{formatWithCommas(Math.round(totalAllocatedMaterialCost + totalAllocatedDirectLabor + totalAllocatedSharedLabor + totalAllocatedOverhead))}</td>
                   </tr>
 
                   {/* Row for official ledger values */}
@@ -8954,21 +8956,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       ۲. ثبتی دفاتر حسابداری (دفتر واقعی):
                       <span className="block text-[8px] font-sans font-normal text-indigo-400">بایگانی/انتقالی از سیستم حسابداری</span>
                     </td>
-                    <td className="px-4 py-3 text-center font-mono text-indigo-350 font-black bg-indigo-950/15">
+                    <td className="px-4 py-3 text-center font-mono text-indigo-400 font-black bg-indigo-950/15">
                       {formatWithCommas(Math.round(overhead?.transferredAccountingCogs || 0))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">بهای تمام شده انتقالی</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">بهای تمام شده انتقالی</span>
                     </td>
-                    <td className="px-4 py-3 text-center font-mono text-indigo-350">
+                    <td className="px-4 py-3 text-center font-mono text-indigo-400">
                       {formatWithCommas(Math.round(totalActualDirectLabor))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">لیست حقوق مستقیم</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">لیست حقوق مستقیم</span>
                     </td>
-                    <td className="px-4 py-3 text-center font-mono text-sky-305">
+                    <td className="px-4 py-3 text-center font-mono text-sky-300">
                       {formatWithCommas(Math.round(totalActualSharedLabor))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">کل کادر ثابت کارگاه</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">کل کادر ثابت کارگاه</span>
                     </td>
-                    <td className="px-4 py-3 text-center font-mono text-amber-350">
+                    <td className="px-4 py-3 text-center font-mono text-amber-400">
                       {formatWithCommas(Math.round(totalActualOverhead))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">مخارج سربار دفتری</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">مخارج سربار دفتری</span>
                     </td>
                     <td className="px-4 py-3 text-left font-mono text-indigo-400 bg-slate-950/30 font-black">
                       {formatWithCommas(Math.round((overhead?.transferredAccountingCogs || 0) + totalActualDirectLabor + totalActualSharedLabor + totalActualOverhead))}
@@ -8979,7 +8981,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   <tr className="bg-slate-950 border-t border-slate-900 border-dashed text-slate-400 font-bold">
                     <td className="px-4 py-3 text-slate-400">
                       ۳. تفاضل و مغایرت نهایی ترازنامه:
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">(تسهیم سیستمی - واقعی دفاتر)</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">(تسهیم سیستمی - واقعی دفاتر)</span>
                     </td>
                     
                     {/* Material Cost Difference */}
@@ -8989,7 +8991,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         : 'text-amber-400'
                     }`}>
                       {formatWithCommas(Math.round(totalAllocatedMaterialCost - (overhead?.transferredAccountingCogs || 0)))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">تفاوت بهای مواد خام</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">تفاوت بهای مواد خام</span>
                     </td>
 
                     {/* Direct Labor Difference */}
@@ -8999,7 +9001,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         : 'text-amber-400'
                     }`}>
                       {formatWithCommas(Math.round(totalActualDirectLabor - totalAllocatedDirectLabor))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">جذب‌نشده / مغایرت</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">جذب‌نشده / مغایرت</span>
                     </td>
 
                     {/* Shared Labor Difference */}
@@ -9009,7 +9011,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         : 'text-amber-400'
                     }`}>
                       {formatWithCommas(Math.round(totalActualSharedLabor - totalAllocatedSharedLabor))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">انحراف کادر ثابت</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">انحراف کادر ثابت</span>
                     </td>
 
                     {/* Overhead Difference */}
@@ -9019,7 +9021,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         : 'text-amber-400'
                     }`}>
                       {formatWithCommas(Math.round(totalActualOverhead - totalAllocatedOverhead))}
-                      <span className="block text-[8px] font-sans font-normal text-slate-550">انحراف مخارج سربار</span>
+                      <span className="block text-[8px] font-sans font-normal text-slate-500">انحراف مخارج سربار</span>
                     </td>
 
                     {/* Grand Total Difference */}
@@ -9050,7 +9052,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       <div key={x.sale?.id || `${x.prod.id}-${idx}`} className="bg-slate-900/80 border border-rose-900/30 p-3 rounded-xl text-xs flex justify-between items-center shadow-sm">
                         <div>
                           <strong className="block text-white font-sans mb-1">{x.prod.name}</strong>
-                          <span className="text-slate-400">فروش: {formatWithCommas(x.prod.salePrice)} <span className="text-slate-650 font-normal">| تمام شده: {formatWithCommas(x.unitCogs ?? x.prod.cogsPrice)}</span></span>
+                          <span className="text-slate-400">فروش: {formatWithCommas(x.prod.salePrice)} <span className="text-slate-700 font-normal">| تمام شده: {formatWithCommas(x.unitCogs ?? x.prod.cogsPrice)}</span></span>
                         </div>
                         <div className="text-rose-400 font-bold">
                           ضرر: {formatWithCommas(Math.abs(x.profitValue))} ریال
@@ -9062,7 +9064,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               )}
 
               {/* Profits Table */}
-              <div id="sales-profit-loss-table" className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-900/40 shadow-sm overflow-x-auto">
+              <div id="sales-profit-loss-table" className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-900/40 shadow-sm overflow-x-auto">
                 <table className="min-w-full text-right text-sm">
                   <thead className="bg-slate-950">
                     <tr>
@@ -9075,7 +9077,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       <th className="px-4 py-3 text-xs font-semibold text-slate-400 text-center font-bold">بازخورد سوددهی</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-850">
+                  <tbody className="divide-y divide-slate-800">
                     {searchedProductsWithLossAndProfit.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="px-4 py-8 text-center text-slate-500 italic">هیچ موردی منطبق بر فیلتر جستجوی شما یافت نشد یا داده‌ای در این بازه زمانی وجود ندارد.</td>
@@ -9116,9 +9118,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                               </td>
                               <td className="px-4 py-3 text-center">
                                 {x.isLossMaking ? (
-                                  <span className="font-bold text-xs bg-rose-500/10 text-rose-455 p-1 px-3 rounded-full border border-rose-500/20">زیان ده ✖</span>
+                                  <span className="font-bold text-xs bg-rose-500/10 text-rose-400 p-1 px-3 rounded-full border border-rose-500/20">زیان ده ✖</span>
                                 ) : (
-                                  <span className="font-bold text-xs bg-emerald-500/10 text-emerald-455 p-1 px-3 rounded-full border border-emerald-500/20">سودآور ✔</span>
+                                  <span className="font-bold text-xs bg-emerald-500/10 text-emerald-500 p-1 px-3 rounded-full border border-emerald-500/20">سودآور ✔</span>
                                 )}
                               </td>
                             </tr>
@@ -9127,14 +9129,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         
                         {/* Row for Grand Totals of Filtered Products */}
                         <tr className="bg-slate-950 border-t-2 border-slate-800 font-extrabold text-slate-200">
-                          <td className="px-4 py-3.5 text-xs text-slate-450 font-bold">جمع کل</td>
+                          <td className="px-4 py-3.5 text-xs text-slate-400 font-bold">جمع کل</td>
                           <td className="px-4 py-3.5 font-sans text-right text-xs text-slate-300">
                             {toPersianDigits(searchedProductsWithLossAndProfit.length)} فرآورده فیلتر شده
                           </td>
                           <td className="px-4 py-3.5 text-center font-mono font-bold text-slate-300 text-xs">
                             {formatWithCommas(Number(Number(searchedTotals.qtySoldSum).toFixed(2)))}
                           </td>
-                          <td className="px-4 py-3.5 text-left font-mono text-emerald-440 text-xs font-black">
+                          <td className="px-4 py-3.5 text-left font-mono text-emerald-400 text-xs font-black">
                             {formatWithCommas(Math.round(searchedTotals.netSalesAmountSum))} ریال
                           </td>
                           <td className="px-4 py-3.5 text-left font-mono text-slate-300 text-xs">
@@ -9159,7 +9161,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
               {/* Simple custom SVG visual graphs representing Monthly overall Share of Product categories percentage */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-                <div className="bg-slate-950 border border-slate-850 p-5 rounded-3xl space-y-3">
+                <div className="bg-slate-950 border border-slate-800 p-5 rounded-3xl space-y-3">
                   <h4 className="text-xs font-bold text-slate-300 flex items-center gap-1"><PieChart className="h-4 w-4" /> توزیع درصد سهم فروش محصولات نسبت به کل بازار</h4>
                   <p className="text-[10px] text-slate-500">سهم درصدی وزن یا تعداد خالص فروش هر گروه به صورت کیک چارت متناسب</p>
                   
@@ -9168,7 +9170,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       const pct = totalSalesRevenueNet > 0 ? (x.sale.netSalesAmount / totalSalesRevenueNet) * 100 : 0;
                       return (
                         <div key={x.sale?.id || `${x.prod.id}-${idx}`} className="space-y-1">
-                          <div className="flex justify-between text-xs font-bold text-slate-350">
+                          <div className="flex justify-between text-xs font-bold text-slate-300">
                             <span>{x.prod.name}</span>
                             <span>{toPersianDigits(pct.toFixed(1))}% ({formatWithCommas(x.sale.netSalesAmount)} ریال)</span>
                           </div>
@@ -9184,7 +9186,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </div>
                 </div>
 
-                <div className="bg-slate-950 border border-slate-850 p-5 rounded-3xl flex flex-col justify-start space-y-4 md:self-start w-full">
+                <div className="bg-slate-950 border border-slate-800 p-5 rounded-3xl flex flex-col justify-start space-y-4 md:self-start w-full">
                   <div>
                     <h4 className="text-xs font-bold text-slate-300 flex items-center gap-1">
                       <BarChart3 className="h-4 w-4" /> وضعیت حاشیه سود کل ناخالص دوره فعال
@@ -9205,12 +9207,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     {/* Separated profit and loss bento items */}
                     <div className="p-3 bg-emerald-950/30 border border-emerald-900/30 rounded-2xl col-span-2 sm:col-span-1">
                       <span className="block text-[10px] text-emerald-400 font-sans">جمع کل سود (محصولات سودده)</span>
-                      <strong className="block text-sm font-bold text-emerald-450 mt-1">{formatWithCommas(totalProfitSum)} ریال</strong>
+                      <strong className="block text-sm font-bold text-emerald-400 mt-1">{formatWithCommas(totalProfitSum)} ریال</strong>
                     </div>
                     
                     <div className="p-3 bg-rose-950/30 border border-rose-900/30 rounded-2xl col-span-2 sm:col-span-1">
                       <span className="block text-[10px] text-rose-400 font-sans">جمع کل زیان (محصولات زیان‌ده)</span>
-                      <strong className="block text-sm font-bold text-rose-450 mt-1">{formatWithCommas(totalLossSum)} ریال</strong>
+                      <strong className="block text-sm font-bold text-rose-400 mt-1">{formatWithCommas(totalLossSum)} ریال</strong>
                     </div>
                   </div>
 
@@ -9259,21 +9261,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
           {/* KPI Dashboard Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5">
-            <div className="bg-slate-950 border border-slate-850 p-4 rounded-2xl flex flex-col justify-between min-w-0">
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
               <span className="text-xs text-slate-400 font-medium">مجموع درآمد دوره قبل ({comparisonPrevLabel})</span>
               <div className="mt-2 flex flex-wrap items-baseline gap-1 min-w-0">
                 <span className="text-xs sm:text-sm font-black text-white font-mono tabular-nums tracking-tight break-words">{formatWithCommas(Math.round(processedComparisonTotals.priorRevSum))}</span>
                 <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
-            <div className="bg-slate-950 border border-slate-850 p-4 rounded-2xl flex flex-col justify-between min-w-0">
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
               <span className="text-xs text-slate-400 font-medium">مجموع درآمد ماه جاری ({PERSIAN_MONTHS[selectedCogsMonth - 1]} {toPersianDigits(selectedCogsYear)})</span>
               <div className="mt-2 flex flex-wrap items-baseline gap-1 min-w-0">
                 <span className="text-xs sm:text-sm font-black text-white font-mono tabular-nums tracking-tight break-words">{formatWithCommas(Math.round(processedComparisonTotals.currentRevSum))}</span>
                 <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
               </div>
             </div>
-            <div className="bg-slate-950 border border-slate-850 p-4 rounded-2xl flex flex-col justify-between min-w-0">
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
               <span className="text-xs text-slate-400 font-medium">تغییر ریالی درآمد کل</span>
               <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 min-w-0">
                 <div className="flex flex-wrap items-baseline gap-1 min-w-0">
@@ -9287,7 +9289,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 </span>
               </div>
             </div>
-            <div className="bg-slate-950 border border-slate-850 p-4 rounded-2xl flex flex-col justify-between min-w-0">
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
               <span className="text-xs text-slate-400 font-medium">نسبت درصد ارتقای فروش ریالی</span>
               <div className="mt-2 flex items-baseline gap-1">
                 <span className={`text-xs sm:text-sm font-black font-mono tabular-nums tracking-tight ${processedComparisonTotals.revGrowthSum >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -9298,7 +9300,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 </span>
               </div>
             </div>
-            <div className="bg-slate-950 border border-slate-850 p-4 rounded-2xl flex flex-col justify-between min-w-0">
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between min-w-0">
               <span className="text-xs text-slate-400 font-medium">نسبت درصد ارتقای فروش تعدادی</span>
               <div className="mt-2 flex items-baseline gap-1">
                 {(() => {
@@ -9317,7 +9319,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           </div>
 
           {/* Filtering, Grouping and Sorting Control Center */}
-          <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 space-y-3">
+          <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-3">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="w-full sm:w-56 relative">
@@ -9365,7 +9367,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     onChange={(e) => setComparisonGroupByDepartment(e.target.checked)}
                     className="rounded border-slate-800 bg-slate-900 text-indigo-600 focus:ring-0 focus:ring-offset-0 h-4 w-4 cursor-pointer"
                   />
-                  <span className="text-xs font-bold text-slate-350">دسته‌بندی به تفکیک دپارتمان‌های تولیدی</span>
+                  <span className="text-xs font-bold text-slate-300">دسته‌بندی به تفکیک دپارتمان‌های تولیدی</span>
                 </label>
               </div>
             </div>
@@ -9436,9 +9438,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           </div>
 
           {/* Main Comparison Table */}
-          <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-900/40 shadow-sm overflow-x-auto">
+          <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-900/40 shadow-sm overflow-x-auto">
             <table className="min-w-full text-right text-sm">
-              <thead className="bg-slate-950 border-b border-slate-850">
+              <thead className="bg-slate-950 border-b border-slate-800">
                 <tr>
                   <th className="px-4 py-3 text-xs font-semibold text-slate-400">فرآورده نهایی</th>
                   <th className="px-4 py-3 text-xs font-semibold text-slate-400 text-center">مقدار فروش قبلی ({comparisonPrevLabel})</th>
@@ -9480,7 +9482,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-850 text-xs">
+              <tbody className="divide-y divide-slate-800 text-xs">
                 {comparisonGroupByDepartment ? (
                   departmentFilterOptions.map(cat => {
                     const catItems = processedComparisonList.filter(g => resolveProductDepartmentId(g.prod.categoryId) === cat.id);
@@ -9495,7 +9497,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     return (
                       <React.Fragment key={cat.id}>
                         {/* Category Row */}
-                        <tr className="bg-slate-900/80 font-bold border-b border-slate-850">
+                        <tr className="bg-slate-900/80 font-bold border-b border-slate-800">
                           <td colSpan={7} className="px-4 py-2.5 text-indigo-300 font-extrabold">
                             دپارتمان: {cat.name}
                           </td>
@@ -9525,8 +9527,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   </span>
                                 )}
                               </td>
-                              <td className="px-4 py-3 text-left font-mono text-slate-450">{formatWithCommas(Math.round(g.priorRev))}</td>
-                              <td className="px-4 py-3 text-left font-mono text-slate-250">{formatWithCommas(Math.round(g.currentRev))}</td>
+                              <td className="px-4 py-3 text-left font-mono text-slate-400">{formatWithCommas(Math.round(g.priorRev))}</td>
+                              <td className="px-4 py-3 text-left font-mono text-slate-300">{formatWithCommas(Math.round(g.currentRev))}</td>
                               <td className="px-4 py-3 text-left font-mono font-bold bg-indigo-950/5">
                                 {g.revGrowth >= 0 ? (
                                   <span className="text-emerald-400">+{formatWithCommas(Math.round(g.revGrowth))}</span>
@@ -9540,7 +9542,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                         {/* Category Subtotal Row */}
                         <tr className="bg-slate-950/40 font-bold border-b border-slate-800">
-                          <td className="px-4 py-2.5 text-slate-350 italic pl-6">سرجمع {cat.name}</td>
+                          <td className="px-4 py-2.5 text-slate-300 italic pl-6">سرجمع {cat.name}</td>
                           <td className="px-4 py-2.5 text-center font-mono text-slate-400">{formatWithCommas(Number(catPriorQty.toFixed(2)))}</td>
                           <td className="px-4 py-2.5 text-center font-mono text-slate-300">{formatWithCommas(Number(catCurrentQty.toFixed(2)))}</td>
                           <td className="px-4 py-2.5 text-center">
@@ -9584,8 +9586,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-left font-mono text-slate-450">{formatWithCommas(Math.round(g.priorRev))}</td>
-                      <td className="px-4 py-3 text-left font-mono text-slate-250">{formatWithCommas(Math.round(g.currentRev))}</td>
+                      <td className="px-4 py-3 text-left font-mono text-slate-400">{formatWithCommas(Math.round(g.priorRev))}</td>
+                      <td className="px-4 py-3 text-left font-mono text-slate-300">{formatWithCommas(Math.round(g.currentRev))}</td>
                       <td className="px-4 py-3 text-left font-mono font-bold bg-indigo-950/5">
                         {g.revGrowth >= 0 ? (
                           <span className="text-emerald-400">+{formatWithCommas(Math.round(g.revGrowth))}</span>
@@ -9598,12 +9600,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 )}
 
                 {/* Grand Total Row */}
-                <tr className="bg-slate-950 border-t-2 border-slate-850 font-extrabold text-slate-200">
+                <tr className="bg-slate-950 border-t-2 border-slate-800 font-extrabold text-slate-200">
                   <td className="px-4 py-3 text-xs font-bold text-slate-400">جمع کل نهایی فرآورده‌ها</td>
                   <td className="px-4 py-3 text-center font-mono text-slate-400">{formatWithCommas(Number(processedComparisonTotals.priorQtySum.toFixed(2)))}</td>
                   <td className="px-4 py-3 text-center font-mono text-slate-200">{formatWithCommas(Number(processedComparisonTotals.currentQtySum.toFixed(2)))}</td>
                   <td className="px-4 py-3 text-center font-mono">-</td>
-                  <td className="px-4 py-3 text-left font-mono text-slate-350">{formatWithCommas(Math.round(processedComparisonTotals.priorRevSum))}</td>
+                  <td className="px-4 py-3 text-left font-mono text-slate-300">{formatWithCommas(Math.round(processedComparisonTotals.priorRevSum))}</td>
                   <td className="px-4 py-3 text-left font-mono text-slate-100">{formatWithCommas(Math.round(processedComparisonTotals.currentRevSum))}</td>
                   <td className="px-4 py-3 text-left font-mono font-black bg-indigo-950/15">
                     {processedComparisonTotals.revGrowthSum >= 0 ? (
@@ -9624,7 +9626,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       {activeTab === 'pricing' && (
         <div className="space-y-6">
           {/* Header Card */}
-          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-900 pb-4">
               <div>
                 <h3 className="text-base font-black text-white flex items-center gap-2">
@@ -9661,7 +9663,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             
             {/* 1. Department margins targets manager (4 cols) */}
-            <div className="lg:col-span-5 bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+            <div className="lg:col-span-5 bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
               <div className="border-b border-slate-900 pb-3">
                 <h4 className="text-xs font-black text-white flex items-center gap-1.5">
                   <Building className="h-4 w-4 text-emerald-400" />
@@ -9677,7 +9679,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   departments.map(dept => {
                     const currentMargin = deptMargins[dept.id] ?? 20;
                     return (
-                      <div key={dept.id} className="flex items-center justify-between p-3 bg-slate-900/60 border border-slate-850 rounded-2xl hover:border-slate-800 transition-all">
+                      <div key={dept.id} className="flex items-center justify-between p-3 bg-slate-900/60 border border-slate-800 rounded-2xl hover:border-slate-800 transition-all">
                         <span className="text-xs font-bold text-slate-300">{dept.name}</span>
                         <div className="flex items-center gap-2">
                           <input
@@ -9698,7 +9700,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
 
             {/* 2. Profitability simulation on prior period sales volumes (7 cols) */}
-            <div className="lg:col-span-7 bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+            <div className="lg:col-span-7 bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
               <div className="border-b border-slate-900 pb-3 flex justify-between items-center">
                 <div>
                   <h4 className="text-xs font-black text-white flex items-center gap-1.5">
@@ -9723,7 +9725,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <div className="space-y-4">
                   {/* Stats Grid */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <div className="bg-slate-900 p-3 rounded-2xl border border-slate-850 text-center font-mono space-y-1">
+                    <div className="bg-slate-900 p-3 rounded-2xl border border-slate-800 text-center font-mono space-y-1">
                       <span className="text-[10px] text-slate-500 font-sans block">سودآوری واقعی دوره گذشته</span>
                       <strong className="text-xs text-slate-300 font-extrabold block">{formatWithCommas(Math.round(prevPeriodSimulation.oldProfit * 100) / 100)} ریال</strong>
                       <span className="text-[9px] text-slate-500 font-sans block">فروش: {formatWithCommas(Math.round(prevPeriodSimulation.oldSalesRevenue * 100) / 100)} ریال</span>
@@ -9732,7 +9734,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     <div className="bg-slate-900 p-3 rounded-2xl border border-indigo-950/60 ring-1 ring-indigo-500/10 text-center font-mono space-y-1">
                       <span className="text-[10px] text-indigo-300 font-sans block">سود شبیه‌سازی شده جدید</span>
                       <strong className="text-xs text-indigo-400 font-black block">{formatWithCommas(Math.round(prevPeriodSimulation.newProfit * 100) / 100)} ریال</strong>
-                      <span className="text-[9px] text-slate-550 font-sans block">درآمد فرضی: {formatWithCommas(Math.round(prevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</span>
+                      <span className="text-[9px] text-slate-500 font-sans block">درآمد فرضی: {formatWithCommas(Math.round(prevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</span>
                     </div>
 
                     <div className={`p-3 rounded-2xl border text-center font-mono flex flex-col justify-center space-y-1 ${
@@ -9749,7 +9751,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </div>
 
                   {/* Profitability progress bar comparison */}
-                  <div className="p-3.5 bg-slate-900/50 rounded-2xl border border-slate-850 space-y-2">
+                  <div className="p-3.5 bg-slate-900/50 rounded-2xl border border-slate-800 space-y-2">
                     <div className="flex justify-between text-[11px] font-black text-slate-300">
                       <span>مقایسه نرخ حاشیه سود کل مجموعه:</span>
                       <div className="flex gap-4">
@@ -9758,29 +9760,29 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       </div>
                     </div>
                     
-                    <div className="w-full bg-slate-950 h-3 rounded-full overflow-hidden flex gap-0.5 p-0.5 border border-slate-850">
+                    <div className="w-full bg-slate-950 h-3 rounded-full overflow-hidden flex gap-0.5 p-0.5 border border-slate-800">
                       {/* Past */}
                       <div 
                         title="سابقه سود درصد کل"
-                        className="bg-slate-705 h-full rounded-l-full transition-all" 
+                        className="bg-slate-700 h-full rounded-l-full transition-all" 
                         style={{ width: `${Math.max(2, Math.min(100, prevPeriodSimulation.oldSalesRevenue > 0 ? (prevPeriodSimulation.oldProfit / prevPeriodSimulation.oldSalesRevenue * 100) : 0))}%` }} 
                       />
                       {/* Improvement or drop */}
                       <div 
                         title="اختلاف سود و فرآوری"
-                        className={`h-full rounded-r-full transition-all ${prevPeriodSimulation.profitDifference >= 0 ? 'bg-indigo-500' : 'bg-rose-650'}`} 
+                        className={`h-full rounded-r-full transition-all ${prevPeriodSimulation.profitDifference >= 0 ? 'bg-indigo-500' : 'bg-rose-700'}`} 
                         style={{ width: `${Math.max(2, Math.min(100, Math.abs(prevPeriodSimulation.newProfit - prevPeriodSimulation.oldProfit) / (prevPeriodSimulation.oldSalesRevenue || 1) * 105))}%` }} 
                       />
                     </div>
-                    <span className="text-[9px] text-slate-550 block leading-relaxed font-sans">شبیه‌سازی بر اساس کاتالوگ فروش فرآورده در ماه گذشته به میزان {toPersianDigits(prevPeriodSimulation.items.length)} ردیف کالای فروش‌رفته فعال تطبیق داده شده است.</span>
+                    <span className="text-[9px] text-slate-500 block leading-relaxed font-sans">شبیه‌سازی بر اساس کاتالوگ فروش فرآورده در ماه گذشته به میزان {toPersianDigits(prevPeriodSimulation.items.length)} ردیف کالای فروش‌رفته فعال تطبیق داده شده است.</span>
                   </div>
 
                   {/* Detailed Simulated Products Table */}
                   <div className="pt-4 border-t border-slate-900 space-y-3">
                     <h5 className="text-[11px] font-black text-slate-300">جزئیات شبیه‌سازی سودآوری بر تک‌تک محصولات (شامل سرجمع و مقایسه با سود/زیان قبلی)</h5>
-                    <div className="border border-slate-850 rounded-2xl bg-slate-900/50 max-h-[300px] overflow-auto">
+                    <div className="border border-slate-800 rounded-2xl bg-slate-900/50 max-h-[300px] overflow-auto">
                       <table className="min-w-full text-right text-[10.5px]">
-                        <thead className="bg-slate-950 text-slate-400 border-b border-slate-850 sticky top-0 z-10">
+                        <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
                             <th className="px-3 py-2 text-slate-300">نام فرآورده</th>
                             <th className="px-3 py-2 text-center text-slate-300">تعداد فروش</th>
@@ -9791,7 +9793,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             <th className="px-3 py-2 text-left text-slate-300">اختلاف سودآوری</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-850 font-medium">
+                        <tbody className="divide-y divide-slate-800 font-medium">
                           {prevPeriodSimulation.items.map((item: any, idx: number) => {
                             const qtyRounded = Math.round(item.qtySold * 100) / 100;
                             const newSalePriceRounded = Math.round(item.newSalePrice * 100) / 100;
@@ -9805,13 +9807,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                 <td className="px-3 py-2 text-center font-mono text-slate-300">{formatWithCommas(qtyRounded)}</td>
                                 <td className="px-3 py-2 text-center font-mono text-zinc-300">{formatWithCommas(newSalePriceRounded)} ریال</td>
                                 <td className="px-3 py-2 text-center font-mono text-slate-400">{formatWithCommas(newRevenueRounded)} ریال</td>
-                                <td className={`px-3 py-2 text-center font-mono ${oldProfitRounded >= 0 ? 'text-emerald-450' : 'text-rose-455'}`}>
+                                <td className={`px-3 py-2 text-center font-mono ${oldProfitRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                                   {formatWithCommas(oldProfitRounded)} ریال
                                 </td>
-                                <td className={`px-3 py-2 text-center font-mono ${newProfitRounded >= 0 ? 'text-indigo-400' : 'text-rose-455'}`}>
+                                <td className={`px-3 py-2 text-center font-mono ${newProfitRounded >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
                                   {formatWithCommas(newProfitRounded)} ریال
                                 </td>
-                                <td className={`px-3 py-2 text-left font-mono font-black ${diffRounded >= 0 ? 'text-emerald-450' : 'text-rose-455'}`}>
+                                <td className={`px-3 py-2 text-left font-mono font-black ${diffRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                                   {diffRounded >= 0 ? '+' : ''}{formatWithCommas(diffRounded)} ریال
                                 </td>
                               </tr>
@@ -9822,12 +9824,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           <tr>
                             <td className="px-3 py-2.5 font-extrabold text-slate-300">سرجمع شبیه‌سازی:</td>
                             <td className="px-3 py-2.5 text-center font-mono text-slate-300">{formatWithCommas(Math.round(prevPeriodSimulation.totalQtySold * 100) / 100)}</td>
-                            <td className="px-3 py-2.5 text-center text-slate-550 font-sans">-</td>
+                            <td className="px-3 py-2.5 text-center text-slate-500 font-sans">-</td>
                             <td className="px-3 py-2.5 text-center font-mono text-indigo-300">{formatWithCommas(Math.round(prevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</td>
-                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.oldProfit >= 0 ? 'text-emerald-450' : 'text-rose-455'}`}>
+                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.oldProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                               {formatWithCommas(Math.round(prevPeriodSimulation.oldProfit * 100) / 100)} ریال
                             </td>
-                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.newProfit >= 0 ? 'text-indigo-400' : 'text-rose-455'}`}>
+                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.newProfit >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
                               {formatWithCommas(Math.round(prevPeriodSimulation.newProfit * 100) / 100)} ریال
                             </td>
                             <td className={`px-3 py-2.5 text-left font-mono font-black ${prevPeriodSimulation.profitDifference >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -9844,7 +9846,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           </div>
 
           {/* Interactive Pricing table Grid list */}
-          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
             <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-900 pb-3">
               <div>
                 <h3 className="text-xs font-black text-white flex items-center gap-1.5">
@@ -9864,7 +9866,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
 
             {/* Search and Filters Area */}
-            <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 bg-slate-900/60 p-3.5 rounded-2xl border border-slate-850">
+            <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 bg-slate-900/60 p-3.5 rounded-2xl border border-slate-800">
               <div className="relative flex-1 max-w-sm">
                 <Search className="absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
                 <input
@@ -9923,9 +9925,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
 
             {/* Table data */}
-            <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-950 overflow-x-auto">
+            <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950 overflow-x-auto">
               <table className="min-w-full text-right text-xs">
-                <thead className="bg-slate-900 text-slate-400 border-b border-slate-850 text-[10px] font-bold">
+                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 text-[10px] font-bold">
                   <tr>
                     <th className="px-4 py-3 font-semibold text-slate-300">کدهنری</th>
                     <th className="px-4 py-3 font-semibold text-slate-300 border-l border-slate-900">نام فرآورده نهایی موازنه شده</th>
@@ -9958,7 +9960,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           <td className="px-4 py-3.5 font-mono text-slate-500 font-bold text-[10px]">{item.product.code}</td>
                           <td className="px-4 py-3 border-l border-slate-900">
                             <span className="font-extrabold text-slate-100 block">{item.product.name}</span>
-                            <span className="text-[9px] text-slate-550 block">کد معین: {item.product.accountId || 'فاقد کد حسابداری'}</span>
+                            <span className="text-[9px] text-slate-500 block">کد معین: {item.product.accountId || 'فاقد کد حسابداری'}</span>
                           </td>
                           <td className="px-4 py-2 text-center text-slate-400 font-bold">{item.categoryName}</td>
                           <td className="px-4 py-2 text-left font-mono font-bold text-slate-300">{formatWithCommas(item.costPrice)}</td>
@@ -9966,7 +9968,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           <td className="px-4 py-2 text-left font-mono font-black text-indigo-400 bg-indigo-950/10">
                             {formatWithCommas(item.suggestedPrice)}
                           </td>
-                          <td className="px-4 py-2 text-center font-mono text-slate-450">{formatWithCommas(item.originalPrice)}</td>
+                          <td className="px-4 py-2 text-center font-mono text-slate-400">{formatWithCommas(item.originalPrice)}</td>
                           
                           {/* Live Input editable field */}
                           <td className="px-4 py-2 text-right bg-slate-900/30">
@@ -9994,7 +9996,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   });
                                 }}
                               />
-                              <span className="text-[9px] text-slate-550 font-sans">{item.product.unit}</span>
+                              <span className="text-[9px] text-slate-500 font-sans">{item.product.unit}</span>
                             </div>
                           </td>
 
@@ -10036,7 +10038,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       {activeTab === 'wip' && (
         <div id="cogs-wip-printable" className="space-y-6 animate-fadeIn">
           {/* Header Card */}
-          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+          <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-900 pb-4">
               <div>
                 <h3 className="text-base font-black text-white flex items-center gap-2">
@@ -10057,7 +10059,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start" id="wip-form-anchor">
             {/* Left Column: Register/Edit Form */}
-            <div className="lg:col-span-4 bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+            <div className="lg:col-span-4 bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
               <h4 className="text-xs font-black text-slate-200 border-r-2 border-indigo-500 pr-2 flex items-center gap-1">
                 <span>{wipEditingId ? 'ویرایش مشخصات نیمه‌ساخته' : 'تعریف نیمه‌ساخته واسط جدید'}</span>
               </h4>
@@ -10119,7 +10121,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     <label htmlFor="wip-unit" className="block text-[10px] font-bold text-slate-400 mb-1">واحد پایه ارزش‌گذاری</label>
                     <select
                       id="wip-unit"
-                      className="w-full p-2 border border-slate-850 rounded-xl text-xs bg-slate-900 text-white outline-none font-bold focus:border-indigo-500"
+                      className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none font-bold focus:border-indigo-500"
                       value={wipUnit}
                       onChange={(e) => setWipUnit(e.target.value as 'عدد' | 'کیلو')}
                     >
@@ -10146,7 +10148,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     <label htmlFor="wip-package-type" className="block text-[10px] font-bold text-slate-400 mb-1">نوع بسته‌بندی حفاظتی</label>
                     <select
                       id="wip-package-type"
-                      className="w-full p-2 border border-slate-850 rounded-xl text-xs bg-slate-900 text-white outline-none font-sans focus:border-indigo-500"
+                      className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none font-sans focus:border-indigo-500"
                       value={wipPackageType}
                       onChange={(e) => setWipPackageType(e.target.value as any)}
                     >
@@ -10203,13 +10205,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
 
             {/* Right Column: WIP List */}
-            <div className="lg:col-span-8 bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4">
+            <div className="lg:col-span-8 bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
               <div className="flex items-center justify-between border-b border-slate-900 pb-3">
                 <h4 className="text-xs font-black text-slate-200 border-r-2 border-indigo-500 pr-2">
                   لیست لوجهای در جریان ساخت ثبت شده فعال
                 </h4>
                 <div className="text-[10px] text-slate-500">
-                  تعداد کل ثبت شده: <span className="font-bold text-slate-350">{toPersianDigits(db.products.filter(p => p.isWip && p.periodId === activePeriodId).length)} ردیف</span>
+                  تعداد کل ثبت شده: <span className="font-bold text-slate-300">{toPersianDigits(db.products.filter(p => p.isWip && p.periodId === activePeriodId).length)} ردیف</span>
                 </div>
               </div>
 
@@ -10222,7 +10224,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <div className="overflow-x-auto rounded-xl border border-slate-900">
                   <table className="w-full text-xs text-right border-collapse">
                     <thead>
-                      <tr className="bg-slate-900 text-slate-300 font-bold border-b border-slate-850">
+                      <tr className="bg-slate-900 text-slate-300 font-bold border-b border-slate-800">
                         <th className="px-4 py-3 text-center w-12">کد</th>
                         <th className="px-4 py-3">نام و عنوان فرآورده واسط</th>
                         <th className="px-4 py-3 text-center font-bold">دپارتمان</th>
@@ -10253,7 +10255,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                               </td>
                               <td className="px-4 py-3 text-center text-slate-400 font-bold">{p.unit}</td>
                               <td className="px-4 py-3 text-center font-mono font-bold text-slate-300">{toPersianDigits(p.weight || 1000)} گرم</td>
-                              <td className="px-4 py-3 text-left font-mono font-black text-emerald-450 text-[13px]">
+                              <td className="px-4 py-3 text-left font-mono font-black text-emerald-400 text-[13px]">
                                 {formatWithCommas(Math.round(calculatedVal))} <span className="text-[9px] font-normal text-slate-500">ریال</span>
                               </td>
                               <td className="px-4 py-3 text-center">
@@ -10267,7 +10269,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   </button>
                                   <button
                                     onClick={() => handleDeleteWipProduct(p.id)}
-                                    className="p-1 px-2 border border-rose-950/20 hover:bg-rose-900 hover:text-white text-rose-450 rounded text-[10px] transition-all flex items-center gap-1 cursor-pointer"
+                                    className="p-1 px-2 border border-rose-950/20 hover:bg-rose-900 hover:text-white text-rose-400 rounded text-[10px] transition-all flex items-center gap-1 cursor-pointer"
                                     title="حذف نیمه‌ساخته"
                                   >
                                     <Trash2 className="h-3 w-3" /> حذف
@@ -10854,7 +10856,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         const modalUnitLabel = editingItemInline.unit === 'کیلویی' ? 'کیلو' : editingItemInline.unit;
 
         return (
-          <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
+          <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -11067,14 +11069,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
       {/* ===================== WAGES AND OVERHEAD ALLOCATION TABLE MODAL ===================== */}
       {showAllocationTableModal && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
           <motion.div 
             initial={{ opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, scale: 1 }}
             className="bg-slate-950 border border-slate-800 rounded-3xl max-w-6xl w-full max-h-[90vh] overflow-hidden flex flex-col shadow-2xl text-right"
           >
             {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-850 p-5 bg-slate-900/50">
+            <div className="flex items-center justify-between border-b border-slate-800 p-5 bg-slate-900/50">
               <div className="flex items-center gap-2.5">
                 <div className="bg-rose-500/10 text-rose-400 p-2 rounded-xl">
                   <FileSpreadsheet className="h-5 w-5" />
@@ -11086,16 +11088,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
               <button
                 onClick={() => setShowAllocationTableModal(false)}
-                className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-850 text-slate-400 hover:text-white transition-all cursor-pointer"
+                className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 text-slate-400 hover:text-white transition-all cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {/* Modal Navigation Tabs & Search/Filters Bar */}
-            <div className="border-b border-slate-850 p-4 bg-slate-900/30 flex flex-col md:flex-row md:items-center justify-between gap-3.5">
+            <div className="border-b border-slate-800 p-4 bg-slate-900/30 flex flex-col md:flex-row md:items-center justify-between gap-3.5">
               {/* Tab Toggles */}
-              <div className="flex p-0.5 bg-slate-950 rounded-xl border border-slate-850 w-fit">
+              <div className="flex p-0.5 bg-slate-950 rounded-xl border border-slate-800 w-fit">
                 <button
                   onClick={() => setAllocationModalTab('departmental')}
                   className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
@@ -11169,12 +11171,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       if (filteredProducts.length === 0 && allocationSearchQuery) return null;
 
                       return (
-                        <div key={cat.categoryId} className="bg-slate-900/50 rounded-2xl border border-slate-850 overflow-hidden">
+                        <div key={cat.categoryId} className="bg-slate-900/50 rounded-2xl border border-slate-800 overflow-hidden">
                           {/* Category Header Card */}
-                          <div className="p-4 bg-slate-900 border-b border-slate-850 flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="p-4 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
                             <div>
                               <h3 className="text-xs font-black text-white flex items-center gap-1.5">
-                                <span className="h-2 w-2 rounded-full bg-rose-550" />
+                                <span className="h-2 w-2 rounded-full bg-rose-600" />
                                 دپارتمان: {cat.categoryName}
                               </h3>
                               <p className="text-[10px] text-slate-400 mt-1">بخش تولید تخصصی محصولات این گروه با موازنه هزینه سالانه</p>
@@ -11193,7 +11195,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           <div className="overflow-x-auto">
                             <table className="w-full text-xs text-right border-collapse">
                               <thead>
-                                <tr className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-850">
+                                <tr className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-800">
                                   <th className="py-2.5 px-3 font-bold text-slate-300 text-center">کد</th>
                                   <th className="py-2.5 px-3 font-bold text-slate-300">نام محصول دپارتمان</th>
                                   <th className="py-2.5 px-3 font-bold text-slate-300 text-center">حجم فروش</th>
@@ -11204,7 +11206,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   <th className="py-2.5 px-3 font-bold text-emerald-400 text-center bg-emerald-950/10">جمع کل تسهیمی (واحد / کل)</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-850/50">
+                              <tbody className="divide-y divide-slate-800/50">
                                 {filteredProducts.length === 0 ? (
                                   <tr>
                                     <td colSpan={8} className="py-8 text-center text-slate-500 font-bold">
@@ -11213,7 +11215,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   </tr>
                                 ) : (
                                   filteredProducts.map(p => (
-                                    <tr key={p.productId} className="hover:bg-slate-850/30 transition-all">
+                                    <tr key={p.productId} className="hover:bg-slate-800/30 transition-all">
                                       <td className="py-2.5 px-3 text-center font-mono text-[10px] text-slate-400">{toPersianDigits(p.code)}</td>
                                       <td className="py-2.5 px-3 font-bold text-slate-100">
                                         <div className="flex items-center gap-1.5 flex-wrap">
@@ -11296,7 +11298,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 // 2. Summary & Audit comparison view
                 <div className="space-y-6">
                   {/* Summary allocation table as requested */}
-                  <div className="bg-slate-900/50 rounded-2xl border border-slate-850 p-6 space-y-4">
+                  <div className="bg-slate-900/50 rounded-2xl border border-slate-800 p-6 space-y-4">
                     <div>
                       <h3 className="text-xs font-black text-white flex items-center gap-1.5">
                         <Calculator className="h-4 w-4 text-rose-500" />
@@ -11305,10 +11307,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       <p className="text-[10px] text-slate-400 mt-1">تطبیق سرجمع مبالغ ثبت‌شده در دفاتر حسابداری با مقادیر کل تسهیم‌شده روی بهای تمام‌شده کالاهای به فروش رفته</p>
                     </div>
 
-                    <div className="overflow-x-auto border border-slate-850 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto border border-slate-800 rounded-xl overflow-hidden">
                       <table className="w-full text-xs text-right border-collapse">
                         <thead>
-                          <tr className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-850">
+                          <tr className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-800">
                             <th className="py-3 px-4 font-bold text-slate-300">سرفصل تسهیم و توزیع هزینه</th>
                             <th className="py-3 px-4 font-bold text-slate-300 text-center">هزینه ثبت شده در سیستم (دفاتر)</th>
                             <th className="py-3 px-4 font-bold text-slate-300 text-center">جمع مبالغ تسهیم‌شده به کالاها</th>
@@ -11316,9 +11318,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             <th className="py-3 px-4 font-bold text-slate-300 text-center">وضعیت انطباق</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-850">
+                        <tbody className="divide-y divide-slate-800">
                           {/* Direct Labor row */}
-                          <tr className="hover:bg-slate-850/10 transition-all font-mono text-slate-200">
+                          <tr className="hover:bg-slate-800/10 transition-all font-mono text-slate-200">
                             <td className="py-3.5 px-4 font-bold text-right font-sans text-slate-100">حقوق و دستمزد مستقیم (دپارتمان‌ها)</td>
                             <td className="py-3.5 px-4 text-center">{formatWithCommas(Math.round(detailedAllocationData.summary.direct.booked))} ریال</td>
                             <td className="py-3.5 px-4 text-center text-emerald-400 font-bold">{formatWithCommas(Math.round(detailedAllocationData.summary.direct.allocated))} ریال</td>
@@ -11335,7 +11337,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           </tr>
 
                           {/* Shared Labor row */}
-                          <tr className="hover:bg-slate-850/10 transition-all font-mono text-slate-200">
+                          <tr className="hover:bg-slate-800/10 transition-all font-mono text-slate-200">
                             <td className="py-3.5 px-4 font-bold text-right font-sans text-slate-100">حقوق و دستمزد مشترک (پشتیبانی/اداری)</td>
                             <td className="py-3.5 px-4 text-center">{formatWithCommas(Math.round(detailedAllocationData.summary.shared.booked))} ریال</td>
                             <td className="py-3.5 px-4 text-center text-emerald-400 font-bold">{formatWithCommas(Math.round(detailedAllocationData.summary.shared.allocated))} ریال</td>
@@ -11352,7 +11354,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           </tr>
 
                           {/* Overhead row */}
-                          <tr className="hover:bg-slate-850/10 transition-all font-mono text-slate-200">
+                          <tr className="hover:bg-slate-800/10 transition-all font-mono text-slate-200">
                             <td className="py-3.5 px-4 font-bold text-right font-sans text-slate-100">هزینه‌های سربار تولید کارگاهی</td>
                             <td className="py-3.5 px-4 text-center">{formatWithCommas(Math.round(detailedAllocationData.summary.overhead.booked))} ریال</td>
                             <td className="py-3.5 px-4 text-center text-emerald-400 font-bold">{formatWithCommas(Math.round(detailedAllocationData.summary.overhead.allocated))} ریال</td>
@@ -11369,7 +11371,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           </tr>
 
                           {/* Grand total row */}
-                          <tr className="bg-slate-900/80 font-mono text-slate-100 font-black border-t-2 border-slate-850">
+                          <tr className="bg-slate-900/80 font-mono text-slate-100 font-black border-t-2 border-slate-800">
                             <td className="py-4 px-4 text-right font-sans text-white text-xs">جمع کل موازنه منابع و مخارج</td>
                             <td className="py-4 px-4 text-center text-rose-400 text-xs">{formatWithCommas(Math.round(detailedAllocationData.summary.totals.booked))} ریال</td>
                             <td className="py-4 px-4 text-center text-emerald-400 text-xs">{formatWithCommas(Math.round(detailedAllocationData.summary.totals.allocated))} ریال</td>
@@ -11390,7 +11392,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   </div>
 
                   {/* Audit Guide and Explanation Card */}
-                  <div className="bg-slate-900/30 p-5 rounded-2xl border border-slate-850 space-y-3">
+                  <div className="bg-slate-900/30 p-5 rounded-2xl border border-slate-800 space-y-3">
                     <h4 className="text-xs font-black text-rose-400 flex items-center gap-1.5">
                       راهنمای تحلیل موازنه و ریشه‌یابی خطاها (Audit Guide):
                     </h4>
@@ -11411,10 +11413,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
 
             {/* Modal Footer Controls */}
-            <div className="border-t border-slate-850 p-4 bg-slate-900/50 flex items-center justify-end">
+            <div className="border-t border-slate-800 p-4 bg-slate-900/50 flex items-center justify-end">
               <button
                 onClick={() => setShowAllocationTableModal(false)}
-                className="px-4 py-2 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-300 font-bold text-xs rounded-xl transition-all cursor-pointer"
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 font-bold text-xs rounded-xl transition-all cursor-pointer"
               >
                 بستن پنجره گزارش
               </button>

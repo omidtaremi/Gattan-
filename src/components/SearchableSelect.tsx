@@ -117,10 +117,17 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
       const rect = triggerRef.current.getBoundingClientRect();
       const spaceBelow = window.innerHeight - rect.bottom;
       const openUp = spaceBelow < 240 && rect.top > spaceBelow;
+      const margin = 8;
+      const maxWidth = Math.max(160, window.innerWidth - margin * 2);
+      const desiredWidth = Math.min(Math.max(rect.width, 240), maxWidth);
+      const clampedLeft = Math.min(
+        Math.max(margin, rect.left),
+        Math.max(margin, window.innerWidth - desiredWidth - margin)
+      );
       setPortalStyle({
         position: 'fixed',
-        left: rect.left,
-        width: Math.max(rect.width, 240),
+        left: clampedLeft,
+        width: desiredWidth,
         zIndex: 9999,
         ...(openUp
           ? { bottom: window.innerHeight - rect.top + 4 }

@@ -670,7 +670,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
 
       {/* 2. calculations rules DIV (محاسبات حقوق) */}
       <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 shadow-xl space-y-6">
-        <h3 className="text-base font-black text-white border-b border-slate-850 pb-3 flex items-center gap-2">
+        <h3 className="text-base font-black text-white border-b border-slate-800 pb-3 flex items-center gap-2">
           <Settings className="h-5 w-5 text-amber-500" />
           محاسبات حقوق و قوانین حضور و غیاب
         </h3>
@@ -689,7 +689,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             className={`p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3 select-none ${
               rules.calculateEarlyOvertime 
                 ? 'bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/30' 
-                : 'bg-slate-900/30 border-slate-850 hover:bg-slate-900/50'
+                : 'bg-slate-900/30 border-slate-800 hover:bg-slate-900/50'
             }`}
           >
             <div className="mt-0.5 shrink-0">
@@ -711,7 +711,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             className={`p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3 select-none ${
               rules.calculateLateOvertime 
                 ? 'bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/30' 
-                : 'bg-slate-900/30 border-slate-850 hover:bg-slate-900/50'
+                : 'bg-slate-900/30 border-slate-800 hover:bg-slate-900/50'
             }`}
           >
             <div className="mt-0.5 shrink-0">
@@ -733,7 +733,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             className={`p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3 select-none ${
               rules.calculateHolidayWork 
                 ? 'bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/30' 
-                : 'bg-slate-900/30 border-slate-850 hover:bg-slate-900/50'
+                : 'bg-slate-900/30 border-slate-800 hover:bg-slate-900/50'
             }`}
           >
             <div className="mt-0.5 shrink-0">
@@ -755,7 +755,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             className={`p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3 select-none ${
               rules.calculateFridayWork 
                 ? 'bg-emerald-950/20 border-emerald-900/40 hover:bg-emerald-950/30' 
-                : 'bg-slate-900/30 border-slate-850 hover:bg-slate-900/50'
+                : 'bg-slate-900/30 border-slate-800 hover:bg-slate-900/50'
             }`}
           >
             <div className="mt-0.5 shrink-0">
@@ -772,7 +772,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
           </div>
 
           {/* Box 5 (Conditional fine) */}
-          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-850 space-y-3">
+          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-800 space-y-3">
             <div 
               onClick={() => updateRule('calculateEntryDelayFine', !rules.calculateEntryDelayFine)}
               className="flex items-start gap-3 cursor-pointer select-none"
@@ -791,7 +791,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             </div>
 
             {rules.calculateEntryDelayFine && (
-              <div className="pt-2 border-t border-slate-850/50 animate-fade-in">
+              <div className="pt-2 border-t border-slate-800/50 animate-fade-in">
                 <label className="block text-[10px] text-slate-400 font-bold mb-1">ضریب جریمه (دقیقه به ازای هر دقیقه تاخیر):</label>
                 <div className="flex items-center gap-2">
                   <input 
@@ -809,7 +809,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
           </div>
 
           {/* Box 6 (Conditional clothes change) */}
-          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-850 space-y-3">
+          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-800 space-y-3">
             <div 
               onClick={() => updateRule('deductClothesChangingTime', !rules.deductClothesChangingTime)}
               className="flex items-start gap-3 cursor-pointer select-none"
@@ -828,7 +828,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             </div>
 
             {rules.deductClothesChangingTime && (
-              <div className="pt-2 border-t border-slate-850/50 animate-fade-in">
+              <div className="pt-2 border-t border-slate-800/50 animate-fade-in">
                 <label className="block text-[10px] text-slate-400 font-bold mb-1">مدت زمان کسر لباس (دقیقه در روز):</label>
                 <div className="flex items-center gap-2">
                   <input 
@@ -845,7 +845,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
           </div>
 
           {/* Box 9 (Daily Break Time Deduction) */}
-          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-850 space-y-3">
+          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-800 space-y-3">
             <div 
               onClick={() => updateRule('deductDailyBreakTime', !rules.deductDailyBreakTime)}
               className="flex items-start gap-3 cursor-pointer select-none"
@@ -864,7 +864,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
             </div>
 
             {rules.deductDailyBreakTime && (
-              <div className="pt-2 border-t border-slate-850/50 animate-fade-in">
+              <div className="pt-2 border-t border-slate-800/50 animate-fade-in">
                 <label className="block text-[10px] text-slate-400 font-bold mb-1">مدت ساعت استراحت روزانه (دقیقه):</label>
                 <div className="flex items-center gap-2">
                   <input 
@@ -881,7 +881,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
           </div>
 
           {/* Box 7 (Tax Calculation Toggle) */}
-          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-850 space-y-3">
+          <div className="p-4 rounded-xl border bg-slate-900/30 border-slate-800 space-y-3">
             <div 
               onClick={() => updateRule('calculatePayrollTax', !rules.calculatePayrollTax)}
               className="flex items-start gap-3 cursor-pointer select-none"

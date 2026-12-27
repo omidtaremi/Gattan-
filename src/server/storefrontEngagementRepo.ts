@@ -485,6 +485,23 @@ export async function recordPromoRedemption(
   );
 }
 
+export function releaseLocalPromoRedemptionsForOrder(branchId: string, orderId: string): number {
+  const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  const store = getLocalEngagementStore(safeBranch);
+  const matching = store.redemptions.filter((r) => r.orderId === orderId);
+  if (matching.length === 0) return 0;
+  const nowIso = new Date().toISOString();
+  for (const r of matching) {
+    const promo = store.promos.get(r.promoId);
+    if (promo) {
+      promo.usedCount = Math.max(0, promo.usedCount - 1);
+      promo.updatedAt = nowIso;
+    }
+  }
+  store.redemptions = store.redemptions.filter((r) => r.orderId !== orderId);
+  return matching.length;
+}
+
 export async function listPromoCodesAdmin(branchId: string): Promise<OnlinePromoCodeRecord[]> {
   const { pool, branchId: safeBranch } = await getEngagementPool(branchId);
   if (!pool) {

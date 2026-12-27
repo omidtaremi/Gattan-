@@ -1051,7 +1051,7 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
 
       {/* MODAL 1: ADD / EDIT COURIER */}
       {courierModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
           <form
             onSubmit={handleSaveCourier}
             className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl"
@@ -1276,10 +1276,10 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
 
       {/* MODAL 2: COURIER SETTLEMENT */}
       {settlementModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
           <form
             onSubmit={handleCreateSettlement}
-            className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs"
+            className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h4 className="text-sm font-black text-white">ثبت تسویه حساب / تراکنش مالی پیک</h4>
@@ -1461,10 +1461,10 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
 
       {/* MODAL 3: EDIT DELIVERY FINANCIALS */}
       {editingDelivery && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
           <form
             onSubmit={handleSaveDeliveryFin}
-            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs"
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h4 className="text-sm font-black text-white">
@@ -1569,13 +1569,13 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
       {/* DELETE ONLINE ORDER / TRIP CONFIRMATION MODAL */}
       {deliveryPendingDelete && (
         <div
-          className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 overflow-y-auto z-[70] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => {
             if (!deletingDeliveryOrder) setDeliveryPendingDelete(null);
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs"
+            className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">

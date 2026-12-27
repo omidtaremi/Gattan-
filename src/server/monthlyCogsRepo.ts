@@ -1021,7 +1021,8 @@ export async function reverseMonthlyCogsCloseout(
       rec.consolidatedVoucherId,
       `برگشت سند بستن ماهانه ${rec.closeNo}: ${reason}`,
       reversalDate,
-      actor
+      actor,
+      { allowSystemLinkedReversal: true }
     );
     revVoucherId = rev.reversal.id;
     revVoucherNo = String(rev.reversal.voucherNo);

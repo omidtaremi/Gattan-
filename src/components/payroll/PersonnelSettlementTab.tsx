@@ -3575,7 +3575,7 @@ export default function PersonnelSettlementTab({
                 </div>
 
                 {/* Dates Row */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-850">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
                   <div>
                     <label className="block text-slate-300 font-medium mb-1">
                       تاریخ شروع کارکرد (از قرارداد)
@@ -3790,7 +3790,7 @@ export default function PersonnelSettlementTab({
                       );
                     })()}
 
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-850/80 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
                       <div className="flex items-center gap-1.5 bg-amber-950/40 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-lg">
                         <Clock className="h-3.5 w-3.5 text-amber-400" />
                         <span>نرخ ساعتی اضافه‌کار و تعطیل‌کاری ثوابت سال تسویه حساب ({toPersianDigits(settlementYear)} - مبنای ۸ ساعت):</span>
@@ -3813,7 +3813,7 @@ export default function PersonnelSettlementTab({
               </div>
 
               {/* SECTION 2: MONTHLY BREAKDOWN TABLE (READ-ONLY SYNCED WITH PAYROLL LISTS) */}
-              <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-850 space-y-3">
+              <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-800 space-y-3">
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
                   <div>
                     <h4 className="font-extrabold text-white text-sm flex items-center gap-2 flex-wrap">
@@ -3891,7 +3891,7 @@ export default function PersonnelSettlementTab({
                         <th className="p-2 text-left text-emerald-400">خالص ماه</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-850 bg-slate-950/40">
+                    <tbody className="divide-y divide-slate-800 bg-slate-950/40">
                       {formMonthlyDetails.map((m, idx) => {
                         const otherBenefits =
                           (m.seniorityBase || 0) +
@@ -4109,7 +4109,7 @@ export default function PersonnelSettlementTab({
                   </span>
                 </div>
                 <div className="flex items-center gap-2 w-full sm:w-auto">
-                  <div className="flex items-center gap-1 bg-slate-900 border border-slate-750 focus-within:border-rose-500 rounded-lg px-2.5 py-1.5">
+                  <div className="flex items-center gap-1 bg-slate-900 border border-slate-700 focus-within:border-rose-500 rounded-lg px-2.5 py-1.5">
                     <input
                       type="text"
                       dir="ltr"
@@ -4176,7 +4176,7 @@ export default function PersonnelSettlementTab({
                       disabled={isModalReadOnly}
                       value={toPersianDigits(formSeveranceAmount !== '' ? formSeveranceAmount : formatWithCommas(settlementSummary.defaultSeveranceAmount))}
                       onChange={e => setFormSeveranceAmount(formatWithCommas(parseNumber(e.target.value)))}
-                      className="w-full bg-slate-950 border border-slate-750 focus:border-sky-500 rounded px-2.5 py-1.5 text-xs text-sky-300 font-mono font-black text-left disabled:opacity-70"
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded px-2.5 py-1.5 text-xs text-sky-300 font-mono font-black text-left disabled:opacity-70"
                     />
                   </div>
                 </div>
@@ -4216,7 +4216,7 @@ export default function PersonnelSettlementTab({
                       disabled={isModalReadOnly}
                       value={toPersianDigits(formBonusAmount !== '' ? formBonusAmount : formatWithCommas(settlementSummary.defaultBonusAmount))}
                       onChange={e => setFormBonusAmount(formatWithCommas(parseNumber(e.target.value)))}
-                      className="w-full bg-slate-950 border border-slate-750 focus:border-emerald-500 rounded px-2.5 py-1.5 text-xs text-emerald-300 font-mono font-black text-left disabled:opacity-70"
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded px-2.5 py-1.5 text-xs text-emerald-300 font-mono font-black text-left disabled:opacity-70"
                     />
                   </div>
                 </div>
@@ -4305,7 +4305,7 @@ export default function PersonnelSettlementTab({
                               setFormUnusedLeaveHours(formatMinutesToEnglishHM(parsedMins));
                             }
                           }}
-                          className="w-full bg-slate-950 border border-slate-750 focus:border-indigo-500 rounded px-2 py-1 text-xs text-indigo-300 font-mono font-bold text-center disabled:opacity-70"
+                          className="w-full bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded px-2 py-1 text-xs text-indigo-300 font-mono font-bold text-center disabled:opacity-70"
                         />
                         <span className="text-[9.5px] text-slate-400 block text-center mt-0.5 font-mono">
                           فرمت ساعت:دقیقه (مثلاً ۱۵:۵۳)
@@ -4322,7 +4322,7 @@ export default function PersonnelSettlementTab({
                           disabled={isModalReadOnly}
                           value={toPersianDigits(formUnusedLeaveAmount !== '' ? formUnusedLeaveAmount : formatWithCommas(settlementSummary.defaultUnusedLeaveAmount))}
                           onChange={e => setFormUnusedLeaveAmount(formatWithCommas(parseNumber(e.target.value)))}
-                          className="w-full bg-slate-950 border border-slate-750 focus:border-indigo-500 rounded px-2 py-1 text-xs text-indigo-300 font-mono font-black text-left disabled:opacity-70"
+                          className="w-full bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded px-2 py-1 text-xs text-indigo-300 font-mono font-black text-left disabled:opacity-70"
                         />
                         {/* Tooltip نمایش جزئیات روش محاسبه بازخرید مرخصی */}
                         <div
@@ -4402,7 +4402,7 @@ export default function PersonnelSettlementTab({
                 const formatSignedRial = (val: number) =>
                   toPersianDigits(val < 0 ? `-${formatWithCommas(Math.abs(val))}` : formatWithCommas(val));
                 return (
-                  <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-850 space-y-4">
+                  <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-800 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
                       <h4 className="font-extrabold text-white text-sm flex items-center gap-2">
                         <Calculator className="h-4 w-4 text-sky-400 shrink-0" />
@@ -4419,7 +4419,7 @@ export default function PersonnelSettlementTab({
                         <label className="block text-[11px] font-bold text-slate-200">
                           ۱. خالص حقوق و دستمزد (بدون اضافه‌کاری، جمعه‌کاری و تعطیل‌کاری)
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4440,7 +4440,7 @@ export default function PersonnelSettlementTab({
                         <label className="block text-[11px] font-bold text-sky-400">
                           ۲. خالص حقوق (بدون اضافه‌کار، جمعه‌کاری و تعطیل‌کاری) + سنوات و عیدی پایان کار
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4461,7 +4461,7 @@ export default function PersonnelSettlementTab({
                         <label className="block text-[11px] font-bold text-amber-400">
                           ۳. جمع اضافه‌کاری، جمعه‌کاری و تعطیل‌کاری
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4482,7 +4482,7 @@ export default function PersonnelSettlementTab({
                         <label className="block text-[11px] font-bold text-emerald-400">
                           ۴. جمع کل حقوق، اضافه‌کاری، جمعه‌کاری، تعطیل‌کاری، عیدی و سنوات
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4528,7 +4528,7 @@ export default function PersonnelSettlementTab({
               })()}
 
               {/* SECTION 4: PREVIOUS YEAR RECEIVABLE, DEDUCTIONS & EMPLOYER PAYMENTS */}
-              <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-850 space-y-4">
+              <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-800 space-y-4">
                 <h4 className="font-extrabold text-white text-sm flex items-center gap-2">
                   <Receipt className="h-4 w-4 text-amber-400" />
                   مرحله ۳: طلب حساب از قبل (مانده سال قبل)، کسورات و پرداختی‌های کارفرما
@@ -4760,7 +4760,7 @@ export default function PersonnelSettlementTab({
                 <button
                   type="button"
                   onClick={handleCloseModal}
-                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-750 text-xs font-bold text-slate-200 rounded-xl transition-colors cursor-pointer border border-slate-700"
+                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 rounded-xl transition-colors cursor-pointer border border-slate-700"
                 >
                   {isModalReadOnly ? 'بازگشت به لیست' : 'انصراف و بازگشت'}
                 </button>
@@ -4769,7 +4769,7 @@ export default function PersonnelSettlementTab({
                   <button
                     type="button"
                     onClick={handlePreviewCurrentDraft}
-                    className="px-4 py-2.5 bg-slate-800 hover:bg-slate-750 text-xs font-bold text-sky-400 hover:text-sky-300 rounded-xl transition-all border border-slate-700 flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-xs font-bold text-sky-400 hover:text-sky-300 rounded-xl transition-all border border-slate-700 flex items-center gap-1.5 cursor-pointer shadow-sm"
                     title="مشاهده پیش‌نمایش برگه چاپی رسمی با ارقام فعلی"
                   >
                     <Eye className="h-4 w-4" />
@@ -4840,10 +4840,10 @@ export default function PersonnelSettlementTab({
         return (
           <div 
             id="settlement-print-portal"
-            className="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-50 flex flex-col items-center justify-start p-2 sm:p-4 overflow-y-auto font-sans print:p-0 print:m-0 print:bg-white print:static print:inset-auto print:backdrop-blur-none print:overflow-visible print:block print:w-full"
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-50 flex flex-col items-center justify-start p-2 sm:p-4 overflow-y-auto font-sans print:p-0 print:m-0 print:bg-white print:static print:inset-auto print:backdrop-blur-none print:overflow-visible print:block print:w-full"
           >
             {/* Top Toolbar (Hidden during printing) */}
-            <div className="w-full max-w-[210mm] lg:max-w-5xl bg-slate-900/95 border border-slate-750 backdrop-blur-xl rounded-2xl p-3 mb-3 shadow-2xl print:hidden sticky top-2 z-30 transition-all">
+            <div className="w-full max-w-[210mm] lg:max-w-5xl bg-slate-900/95 border border-slate-700 backdrop-blur-xl rounded-2xl p-3 mb-3 shadow-2xl print:hidden sticky top-2 z-30 transition-all max-h-[90vh] overflow-y-auto">
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
                 {/* Right: Badge & Employee Name */}
                 <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-start">
@@ -4933,7 +4933,7 @@ export default function PersonnelSettlementTab({
                   <button
                     type="button"
                     onClick={() => handleCopySummary(s, empName)}
-                    className="px-3 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer border border-slate-700 transition-all shadow-sm"
+                    className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer border border-slate-700 transition-all shadow-sm"
                     title="کپی متن خلاصه تسویه برای حسابداری یا پیام‌رسان"
                   >
                     {copiedSummary ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
@@ -4953,7 +4953,7 @@ export default function PersonnelSettlementTab({
                   <button
                     type="button"
                     onClick={() => setPrintingSettlement(null)}
-                    className="p-2 text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-750 rounded-xl cursor-pointer transition-colors border border-slate-700"
+                    className="p-2 text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-xl cursor-pointer transition-colors border border-slate-700"
                     title="بستن پنجره پیش‌نمایش"
                   >
                     <X className="h-5 w-5" />

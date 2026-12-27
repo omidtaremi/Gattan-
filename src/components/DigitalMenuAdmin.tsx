@@ -4909,7 +4909,7 @@ export default function DigitalMenuAdmin({
       {/* ===================================================================== */}
       {showAddProductsModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
           onClick={() => setShowAddProductsModal(false)}
         >
           <div
@@ -5227,12 +5227,12 @@ export default function DigitalMenuAdmin({
 
         return (
           <div
-            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+            className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
             onClick={() => setDeleteCategoryTarget(null)}
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl"
+              className="w-full max-w-md bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
               dir="rtl"
             >
               <h3 className="text-sm font-black text-slate-900 dark:text-white">

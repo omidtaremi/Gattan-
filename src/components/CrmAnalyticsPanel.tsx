@@ -484,7 +484,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
       {/* 360 Customer Profile Modal */}
       {selected && (
         <div
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
           onClick={() => setSelected(null)}
         >
           <div

@@ -5,6 +5,7 @@
 
 import React, { useState, useMemo } from 'react';
 import { RialInput } from './ui/RialInput';
+import { SearchableSelect } from './SearchableSelect';
 import { AppDatabase, Product, ProductSale } from '../types';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, printElement, getTodayJalali, normalizePersianString, matchPersianString, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod 
@@ -2688,16 +2689,18 @@ export default function SalesAnalysisDashboard({
                 </select>
 
                 {/* Department combobox */}
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={selectedCategoryFilter}
-                  onChange={(e) => setSelectedCategoryFilter(e.target.value)}
-                  className="bg-slate-900 border border-slate-800 text-slate-100 text-[11px] font-black px-3 py-2 rounded-xl cursor-pointer focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all w-full h-[38px]"
-                >
-                  <option value="ALL">همه دپارتمان‌های تولیدی</option>
-                  {filterDepartments.map(d => (
-                    <option key={d.id} value={d.id}>{d.name}</option>
-                  ))}
-                </select>
+                  onChange={setSelectedCategoryFilter}
+                  placeholder="همه دپارتمان‌های تولیدی"
+                  searchPlaceholder="جستجوی دپارتمان..."
+                  options={[
+                    { value: 'ALL', label: 'همه دپارتمان‌های تولیدی' },
+                    ...filterDepartments.map((d) => ({ value: d.id, label: d.name })),
+                  ]}
+                  className="w-full"
+                />
 
                 {/* Custom Searchable Product Select */}
                 <div ref={productSelectRef} className="relative w-full">
@@ -3450,25 +3453,25 @@ export default function SalesAnalysisDashboard({
 
                 <div className="w-full md:w-64">
                   {peakHoursViewType === 'category' ? (
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={selectedPeakCategoryId}
-                      onChange={(e) => setSelectedPeakCategoryId(e.target.value)}
-                      className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] font-bold px-3 py-2 rounded-xl w-full cursor-pointer"
-                    >
-                      {filterDepartments.map(d => (
-                        <option key={d.id} value={d.id}>{d.name}</option>
-                      ))}
-                    </select>
+                      onChange={setSelectedPeakCategoryId}
+                      placeholder="انتخاب دپارتمان..."
+                      searchPlaceholder="جستجوی دپارتمان..."
+                      options={filterDepartments.map((d) => ({ value: d.id, label: d.name }))}
+                      className="w-full"
+                    />
                   ) : (
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={selectedPeakProductId}
-                      onChange={(e) => setSelectedPeakProductId(e.target.value)}
-                      className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] font-bold px-3 py-2 rounded-xl w-full cursor-pointer"
-                    >
-                      {products.map(p => (
-                        <option key={p.id} value={p.id}>{p.name}</option>
-                      ))}
-                    </select>
+                      onChange={setSelectedPeakProductId}
+                      placeholder="انتخاب کالا..."
+                      searchPlaceholder="جستجوی نام کالا..."
+                      options={products.map((p) => ({ value: p.id, label: p.name }))}
+                      className="w-full"
+                    />
                   )}
                 </div>
               </div>

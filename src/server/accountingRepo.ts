@@ -3332,7 +3332,10 @@ export async function getFinancialStatements(
           acc.allowedSubledgerTypes.some((t) => t === 'cash' || t === 'bank' || t === 'pos'))
     );
 
-  const posted = getEffectivePostedVouchers(allVouchers, filters);
+  const normFrom = filters?.dateFrom ? normalizeAccountingJalaliDate(filters.dateFrom) : '';
+  const posted = getEffectivePostedVouchers(allVouchers, {
+    dateTo: filters?.dateTo,
+  });
   let openingCash = 0;
   let operatingInflow = 0;
   let operatingOutflow = 0;
@@ -3359,7 +3362,8 @@ export async function getFinancialStatements(
       }
     }
     if (voucherCashDelta === 0) continue;
-    if (v.voucherType === 'opening') {
+    const isOpeningOrPrior = v.voucherType === 'opening' || Boolean(normFrom && v.effectiveDate < normFrom);
+    if (isOpeningOrPrior) {
       openingCash += voucherCashDelta;
     } else if (hasFixedAssetCounterpart) {
       investingNet += voucherCashDelta;

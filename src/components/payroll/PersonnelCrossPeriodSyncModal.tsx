@@ -359,7 +359,7 @@ export const PersonnelCrossPeriodSyncModal: React.FC<PersonnelCrossPeriodSyncMod
 
   const modalContent = (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 font-sans"
+      className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 font-sans"
       dir="rtl"
     >
       <div className="bg-slate-900 border border-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden text-right">

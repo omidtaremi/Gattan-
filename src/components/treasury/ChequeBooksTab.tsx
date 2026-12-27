@@ -1655,8 +1655,8 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
 
       {/* MODAL 1: ADD / EDIT CHEQUE BOOK */}
       {isBookModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl relative">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl relative max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <BookOpen className="w-5 h-5 text-teal-400" />
@@ -1798,8 +1798,8 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
 
       {/* MODAL 2: DIRECT CHEQUE ISSUANCE (صدور برگه چک صیادی) */}
       {isIssueModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-xl shadow-2xl relative">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-xl shadow-2xl relative max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-teal-400" />
@@ -1986,8 +1986,8 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
 
       {/* MODAL 3: CHEQUE LIFECYCLE ACTION (وصول / برگشت / ابطال / ویرایش) */}
       {actionLeaf && leafActionType && leafActionType !== 'print' && leafActionType !== 'view' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl relative">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl relative max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 {leafActionType === 'clear' && <CheckCircle className="w-5 h-5 text-emerald-400" />}
@@ -2178,8 +2178,8 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
 
       {/* MODAL 4: OFFICIAL CHEQUE PRINT VOUCHER */}
       {actionLeaf && (leafActionType === 'print' || leafActionType === 'view') && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-2xl shadow-2xl relative">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-2xl shadow-2xl relative max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <Printer className="w-5 h-5 text-cyan-400" />

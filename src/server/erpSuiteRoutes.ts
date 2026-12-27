@@ -19,6 +19,7 @@ import {
   canAccessTab,
   canApproveAccountingVouchers,
   isAdminUser,
+  type SystemTabId,
 } from '../shared/rbac.ts';
 import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations.ts';
 import {
@@ -284,37 +285,37 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
           res.status(400).json({ ok: false, error: 'نوع سند (docType) الزامی است.' });
           return;
         }
-        const allowedTabsByDocType: Record<string, string[]> = {
+        const allowedTabsByDocType: Record<string, SystemTabId[]> = {
           sale_invoice: ['pos', 'sales', 'sepidar_pos'],
           online_order: ['online_store', 'sales', 'pos'],
-          customer_order: ['sales', 'customer_orders', 'production'],
+          customer_order: ['sales', 'customers', 'production_planning'],
           purchase_invoice: ['items', 'procurement', 'suppliers'],
           purchase_receipt: ['items', 'procurement', 'suppliers'],
           procurement_order: ['procurement', 'items', 'suppliers'],
-          inventory_issue: ['items', 'production', 'procurement'],
+          inventory_issue: ['items', 'production_planning', 'procurement'],
           warehouse_transfer: ['items', 'procurement'],
-          production_order: ['production', 'items'],
-          production_receipt: ['production', 'items'],
-          daily_production_order: ['production'],
-          stock_count: ['items', 'production'],
-          stock_count_audit: ['items', 'production'],
-          waste_surplus: ['items', 'production', 'pos'],
-          waste_sale_invoice: ['items', 'sales', 'production'],
+          production_order: ['production_planning', 'items'],
+          production_receipt: ['production_planning', 'items'],
+          daily_production_order: ['production_planning'],
+          stock_count: ['items', 'production_planning'],
+          stock_count_audit: ['items', 'production_planning'],
+          waste_surplus: ['items', 'production_planning', 'daily_waste_surplus', 'pos', 'sales'],
+          waste_sale_invoice: ['items', 'sales', 'production_planning', 'daily_waste_surplus'],
           journal_voucher: ['accounting'],
-          expense_voucher: ['accounting', 'treasury'],
+          expense_voucher: ['accounting', 'expenses', 'treasury'],
           monthly_cogs_closeout: ['accounting', 'cogs'],
           treasury_receipt: ['treasury', 'pos', 'sales'],
           treasury_payment: ['treasury', 'suppliers', 'procurement'],
           treasury_barter: ['treasury'],
           treasury_barter_contract: ['treasury'],
           treasury_settlement: ['treasury', 'sales', 'suppliers'],
-          treasury_shift_closeout: ['treasury', 'pos'],
-          treasury_cash_drawer: ['treasury', 'pos'],
-          treasury_cashier: ['treasury', 'pos'],
-          personnel_code: ['payroll', 'attendance', 'personnel'],
+          treasury_shift_closeout: ['treasury', 'pos', 'sales'],
+          treasury_cash_drawer: ['treasury', 'pos', 'sales'],
+          treasury_cashier: ['treasury', 'pos', 'sales'],
+          personnel_code: ['payroll'],
           personnel_settlement: ['payroll', 'treasury'],
           item_catalog: ['items', 'procurement'],
-          product_catalog: ['items', 'sales', 'pos', 'digital_menu'],
+          product_catalog: ['items', 'sales', 'pos', 'digital_menu', 'online_store'],
           customer_profile: ['customers', 'sales', 'pos'],
           supplier_profile: ['suppliers', 'procurement'],
         };
@@ -327,7 +328,7 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
           isAdminUser(user) ||
           canApproveAccountingVouchers(user) ||
           (tabs.includes('accounting') && canAccessAccountingModule(user)) ||
-          tabs.some((tab) => canAccessTab(user, tab as any));
+          tabs.some((tab) => canAccessTab(user, tab));
         if (!authorized) {
           res.status(403).json({ ok: false, error: 'شما مجوز تخصیص شماره برای این نوع سند را ندارید.' });
           return;

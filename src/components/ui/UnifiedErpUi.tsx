@@ -881,7 +881,7 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
       dir="rtl"
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
       onClick={onClose}
     >
       <div

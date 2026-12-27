@@ -4,6 +4,7 @@
  */
 
 import React, { Suspense, lazy, useState, useMemo, useEffect, useRef } from 'react';
+import { useErpFeedback } from './ui/ToastContext';
 import { createPortal } from 'react-dom';
 import { 
   AppDatabase, Personnel, PersonnelAllocation, PayrollItem, PayrollPeriod, PersonnelBankAccount, ShiftAssignment, SalaryBaseRate, PersonnelChild, PersonnelCategory, SeniorityRateRule, PersonnelContract, ShiftScheme, PayrollCalculationRules, AttendanceRecord, Department 
@@ -1841,6 +1842,7 @@ const renderPersonnelTemplate = (template: string, data: any) => {
 };
 
 export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, activePeriodId }: PayrollManagementProps) {
+  const feedback = useErpFeedback();
   const [showCopyModal, setShowCopyModal] = useState(false);
   const [showPersonnelCrossPeriodSyncModal, setShowPersonnelCrossPeriodSyncModal] = useState(false);
   const periodPayrollRules = useMemo(() => getPeriodPayrollRules(db, activePeriodId), [db, activePeriodId]);
@@ -2220,17 +2222,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const handleAddDraftBankAccount = () => {
     if (!bankName.trim() || !accountNo.trim()) {
-      alert('وارد کردن نام بانک و شماره حساب الزامی است.');
+      feedback.error('وارد کردن نام بانک و شماره حساب الزامی است.');
       return;
     }
     let cleanShaba = shaba.trim().replace(/^IR/i, '');
     if (cleanShaba && cleanShaba.length !== 24) {
-      alert('شماره شبا باید دقیقا ۲۴ رقم باشد (بدون پیشوند IR).');
+      feedback.info('شماره شبا باید دقیقا ۲۴ رقم باشد (بدون پیشوند IR).');
       return;
     }
     let cleanCardNo = cardNo.trim().replace(/-/g, '');
     if (cleanCardNo && cleanCardNo.length !== 16) {
-      alert('شماره کارت باید ۱۶ رقم باشد.');
+      feedback.info('شماره کارت باید ۱۶ رقم باشد.');
       return;
     }
 
@@ -2259,7 +2261,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const normNew = normCatName(name);
     const existingDepts = db.departments || [];
     if (existingDepts.some(d => normCatName(d.name) === normNew && d.periodId === activePeriodId)) {
-      alert('دپارتمانی با این نام در خط تولید این دوره از پیش وجود دارد.');
+      feedback.info('دپارتمانی با این نام در خط تولید این دوره از پیش وجود دارد.');
       return;
     }
     const newDept: Department = {
@@ -2280,7 +2282,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const normEdited = normCatName(trimmed);
     const existingDepts = db.departments || [];
     if (existingDepts.some(d => d.id !== id && d.periodId === activePeriodId && normCatName(d.name) === normEdited)) {
-      alert('دپارتمان دیگری با این نام در این دوره وجود دارد.');
+      feedback.info('دپارتمان دیگری با این نام در این دوره وجود دارد.');
       return;
     }
     const foundInDepts = existingDepts.some(d => d.id === id);
@@ -2498,7 +2500,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           <button
             type="button"
             onClick={handleOpenToggle}
-            className="w-full flex items-center justify-between px-3.5 py-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-extrabold cursor-pointer shadow-sm hover:bg-slate-850 transition-all focus:ring-2 focus:ring-rose-550/20 focus:border-rose-500 focus:outline-none"
+            className="w-full flex items-center justify-between px-3.5 py-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-extrabold cursor-pointer shadow-sm hover:bg-slate-800 transition-all focus:ring-2 focus:ring-rose-600/20 focus:border-rose-500 focus:outline-none"
             dir="rtl"
           >
             <span className="flex items-center gap-2">
@@ -2515,14 +2517,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <button
                   type="button"
                   onClick={prevMonth}
-                  className="p-1 px-3 border border-slate-800 rounded-lg text-slate-200 bg-slate-800 hover:bg-slate-705 font-black transition-colors cursor-pointer text-xs"
+                  className="p-1 px-3 border border-slate-800 rounded-lg text-slate-200 bg-slate-800 hover:bg-slate-700 font-black transition-colors cursor-pointer text-xs"
                 >
                   ◀
                 </button>
                 
                 <div className="flex items-center gap-1.5">
                   <select
-                    className="p-1 px-1.5 text-xs border border-slate-805 rounded-lg bg-slate-800 text-white font-bold cursor-pointer"
+                    className="p-1 px-1.5 text-xs border border-slate-800 rounded-lg bg-slate-800 text-white font-bold cursor-pointer"
                     value={pickerMonth}
                     onChange={(e) => setPickerMonth(Number(e.target.value))}
                   >
@@ -2532,7 +2534,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   </select>
 
                   <select
-                    className="p-1 px-1.5 text-xs border border-slate-805 rounded-lg bg-slate-800 text-white font-mono font-bold cursor-pointer"
+                    className="p-1 px-1.5 text-xs border border-slate-800 rounded-lg bg-slate-800 text-white font-mono font-bold cursor-pointer"
                     value={pickerYear}
                     onChange={(e) => setPickerYear(Number(e.target.value))}
                   >
@@ -2545,7 +2547,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <button
                   type="button"
                   onClick={nextMonth}
-                  className="p-1 px-3 border border-slate-805 rounded-lg text-slate-200 bg-slate-800 hover:bg-slate-705 font-black transition-colors cursor-pointer text-xs"
+                  className="p-1 px-3 border border-slate-800 rounded-lg text-slate-200 bg-slate-800 hover:bg-slate-700 font-black transition-colors cursor-pointer text-xs"
                 >
                   ▶
                 </button>
@@ -2630,7 +2632,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     onChange(`${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`);
                     setOpenDatePickerId(null);
                   }}
-                  className="text-rose-500 hover:text-rose-450 font-black cursor-pointer transition-colors"
+                  className="text-rose-500 hover:text-rose-400 font-black cursor-pointer transition-colors"
                 >
                   انتخاب امروز
                 </button>
@@ -2863,7 +2865,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const otherPeriodSchemes = (db.shiftSchemes || []).filter(s => s.periodId !== activePeriodId);
     const schemes = (db.shiftSchemes || []).filter(s => s.periodId === activePeriodId);
     if (schemes.length <= 1) {
-      alert('امکان حذف تنها شیفت‌بندی تعریف شده وجود ندارد.');
+      feedback.info('امکان حذف تنها شیفت‌بندی تعریف شده وجود ندارد.');
       return;
     }
 
@@ -2871,7 +2873,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!schemeToDelete) return;
 
     if (schemeToDelete.isActive) {
-      alert('امکان حذف شیفت‌بندی فعال جاری وجود ندارد. ابتدا شیفت‌بندی دیگری را فعال کنید.');
+      feedback.info('امکان حذف شیفت‌بندی فعال جاری وجود ندارد. ابتدا شیفت‌بندی دیگری را فعال کنید.');
       return;
     }
 
@@ -2999,7 +3001,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     e.preventDefault();
     const rangeCheck = validateValidityRangeInActivePeriod(rateStartDate, rateEndDate, 'ثوابت پایه دستمزد');
     if (rangeCheck.ok === false) {
-      alert(rangeCheck.message);
+      feedback.info(rangeCheck.message);
       return;
     }
     const normStart = rangeCheck.start;
@@ -3009,7 +3011,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const minActiveYr = activePeriodStartDate.slice(0, 4);
     const maxActiveYr = activePeriodEndDate.slice(0, 4);
     if (derivedYear < minActiveYr || derivedYear > maxActiveYr) {
-      alert(`سال مالی واردشده (${toPersianDigits(derivedYear)}) با بازه دوره کاری فعال سامانه «${activePeriodLabel}» (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) هم‌خوانی ندارد.`);
+      feedback.info(`سال مالی واردشده (${toPersianDigits(derivedYear)}) با بازه دوره کاری فعال سامانه «${activePeriodLabel}» (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) هم‌خوانی ندارد.`);
       return;
     }
 
@@ -3029,7 +3031,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const overlapRange = overlappingRate.startDate && overlappingRate.endDate
         ? `${toPersianDigits(overlappingRate.startDate)} تا ${toPersianDigits(overlappingRate.endDate)}`
         : `کل سال ${toPersianDigits(overlappingRate.year)}`;
-      alert(
+      feedback.info(
         `بازه تاریخی انتخاب‌شده (${toPersianDigits(normStart)} تا ${toPersianDigits(normEnd)}) با دوره ثبت‌شده «${overlappingRate.title || `سال ${toPersianDigits(overlappingRate.year)}`}» (${overlapRange}) هم‌پوشانی دارد.`
       );
       return;
@@ -3093,7 +3095,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     handleCancelEditRate();
-    alert('اطلاعات ثوابت و آیتم‌های حقوق و دستمزد با موفقیت ذخیره گردید.');
+    feedback.success('اطلاعات ثوابت و آیتم‌های حقوق و دستمزد با موفقیت ذخیره گردید.');
   };
 
   const handleDeleteSalaryBaseRate = (id: string, label: string) => {
@@ -3123,7 +3125,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const handleCopySalaryBaseRatesFromPreviousPeriod = () => {
     const prevId = getPreviousPeriodId();
     if (!prevId) {
-      alert('دوره قبلی یافت نشد.');
+      feedback.error('دوره قبلی یافت نشد.');
       return;
     }
 
@@ -3133,7 +3135,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const prevTaxable = (db.taxableSalaryItems || []).filter(item => item.periodId === prevId);
 
     if (prevRates.length === 0 && prevInsured.length === 0 && prevLeaveBuyout.length === 0 && prevTaxable.length === 0) {
-      alert('هیچ قانون، ثوابت دستمزد یا آیتم‌های مشمول بیمه، بازخرید مرخصی و مالیاتی در دوره قبلی یافت نشد.');
+      feedback.error('هیچ قانون، ثوابت دستمزد یا آیتم‌های مشمول بیمه، بازخرید مرخصی و مالیاتی در دوره قبلی یافت نشد.');
       return;
     }
 
@@ -3204,7 +3206,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     if (addedCount === 0 && addedInsuredCount === 0 && addedLeaveBuyoutCount === 0 && addedTaxableCount === 0) {
-      alert('تمامی ثوابت و آیتم‌های مشمول دوره قبل از پیش در این دوره وجود دارند.');
+      feedback.info('تمامی ثوابت و آیتم‌های مشمول دوره قبل از پیش در این دوره وجود دارند.');
       return;
     }
 
@@ -3222,19 +3224,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (addedLeaveBuyoutCount > 0) summaryParts.push(`${toPersianDigits(addedLeaveBuyoutCount)} آیتم مشمول بازخرید مرخصی`);
     if (addedTaxableCount > 0) summaryParts.push(`${toPersianDigits(addedTaxableCount)} آیتم مشمول مالیات`);
 
-    alert(`${summaryParts.join(' و ')} از دوره قبل با موفقیت کپی شد.`);
+    feedback.success(`${summaryParts.join(' و ')} از دوره قبل با موفقیت کپی شد.`);
   };
 
   const handleCopyPersonnelContractsFromPreviousPeriod = () => {
     const prevId = getPreviousPeriodId();
     if (!prevId) {
-      alert('دوره قبلی یافت نشد.');
+      feedback.error('دوره قبلی یافت نشد.');
       return;
     }
 
     const prevContracts = (db.personnelContracts || []).filter(c => c.periodId === prevId);
     if (prevContracts.length === 0) {
-      alert('هیچ قراردادی در دوره قبلی یافت نشد.');
+      feedback.error('هیچ قراردادی در دوره قبلی یافت نشد.');
       return;
     }
 
@@ -3258,7 +3260,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     if (addedCount === 0) {
-      alert('پرونده تمامی قراردادهای دوره قبل از پیش در این دوره وجود دارند.');
+      feedback.info('پرونده تمامی قراردادهای دوره قبل از پیش در این دوره وجود دارند.');
       return;
     }
 
@@ -3275,19 +3277,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       personnelContracts: [...updatedExistingContracts, ...newContracts]
     });
 
-    alert(`${toPersianDigits(addedCount)} قرارداد پرسنلی از دوره قبل با موفقیت کپی شد.`);
+    feedback.success(`${toPersianDigits(addedCount)} قرارداد پرسنلی از دوره قبل با موفقیت کپی شد.`);
   };
 
   const handleCopyPersonnelFromPreviousPeriod = () => {
     const prevId = getPreviousPeriodId();
     if (!prevId) {
-      alert('دوره قبلی یافت نشد.');
+      feedback.error('دوره قبلی یافت نشد.');
       return;
     }
 
     const prevPersonnel = (db.personnel || []).filter(p => p.periodId === prevId);
     if (prevPersonnel.length === 0) {
-      alert('هیچ پرونده پرسنلی در دوره قبلی یافت نشد.');
+      feedback.error('هیچ پرونده پرسنلی در دوره قبلی یافت نشد.');
       return;
     }
 
@@ -3327,7 +3329,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     if (addedCount === 0) {
-      alert('پرونده تمامی پرسنل دوره قبل از پیش در این دوره کپی شده‌اند یا وجود دارند.');
+      feedback.info('پرونده تمامی پرسنل دوره قبل از پیش در این دوره کپی شده‌اند یا وجود دارند.');
       return;
     }
 
@@ -3337,7 +3339,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       personnelAllocations: [...(db.personnelAllocations || []), ...newAllocations]
     });
 
-    alert(`${toPersianDigits(addedCount)} پرونده پرسنلی به همراه تخصیص‌های دپارتمان از دوره قبل با موفقیت کپی شد.`);
+    feedback.success(`${toPersianDigits(addedCount)} پرونده پرسنلی به همراه تخصیص‌های دپارتمان از دوره قبل با موفقیت کپی شد.`);
   };
 
   const handleEditSalaryBaseRate = (rate: SalaryBaseRate) => {
@@ -3392,17 +3394,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const handleSaveSeniorityRateRule = (e: React.FormEvent) => {
     e.preventDefault();
     if (!seniorityYears.toString().trim()) {
-      alert('لطفا میزان سابقه (بر حسب سال کامل) را وارد کنید.');
+      feedback.warning('لطفا میزان سابقه (بر حسب سال کامل) را وارد کنید.');
       return;
     }
     if (!seniorityDailyRate.toString().trim()) {
-      alert('لطفا مبلغ پایه سنوات روزانه را وارد کنید.');
+      feedback.warning('لطفا مبلغ پایه سنوات روزانه را وارد کنید.');
       return;
     }
 
     const rangeCheck = validateValidityRangeInActivePeriod(seniorityStartDate, seniorityEndDate, 'نرخ حق پایه سنوات');
     if (rangeCheck.ok === false) {
-      alert(rangeCheck.message);
+      feedback.info(rangeCheck.message);
       return;
     }
     const normStart = rangeCheck.start;
@@ -3412,7 +3414,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const minActiveYr = activePeriodStartDate.slice(0, 4);
     const maxActiveYr = activePeriodEndDate.slice(0, 4);
     if (derivedFiscalYear < minActiveYr || derivedFiscalYear > maxActiveYr) {
-      alert(`سال مالی واردشده (${toPersianDigits(derivedFiscalYear)}) با بازه دوره کاری فعال سامانه «${activePeriodLabel}» (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) هم‌خوانی ندارد.`);
+      feedback.info(`سال مالی واردشده (${toPersianDigits(derivedFiscalYear)}) با بازه دوره کاری فعال سامانه «${activePeriodLabel}» (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) هم‌خوانی ندارد.`);
       return;
     }
 
@@ -3422,7 +3424,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const cleanFiscalYear = derivedFiscalYear;
 
     if (isNaN(parsedYears) || parsedYears < 0) {
-      alert('میزان سابقه باید یک عدد معتبر بزرگتر یا مساوی صفر باشد.');
+      feedback.info('میزان سابقه باید یک عدد معتبر بزرگتر یا مساوی صفر باشد.');
       return;
     }
 
@@ -3442,7 +3444,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const overlapRange = overlapping.startDate && overlapping.endDate
         ? `${toPersianDigits(overlapping.startDate)} تا ${toPersianDigits(overlapping.endDate)}`
         : `کل سال ${toPersianDigits(overlapping.fiscalYear)}`;
-      alert(`بازه تاریخ انتخاب‌شده برای سابقه ${toPersianDigits(parsedYears)} سال با نرخ ثبت‌شده (${overlapRange}) همپوشانی دارد. لطفاً بازه غیرمتداخل انتخاب کنید یا رکورد قبلی را اصلاح نمایید.`);
+      feedback.warning(`بازه تاریخ انتخاب‌شده برای سابقه ${toPersianDigits(parsedYears)} سال با نرخ ثبت‌شده (${overlapRange}) همپوشانی دارد. لطفاً بازه غیرمتداخل انتخاب کنید یا رکورد قبلی را اصلاح نمایید.`);
       return;
     }
 
@@ -5595,7 +5597,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const exportAttendancePerformanceXLSX = async () => {
     const rows = activeAttendancePerfRows || [];
     if (rows.length === 0) {
-      alert('هیچ اطلاعات کارکردی برای این ماه جهت خروجی اکسل یافت نشد.');
+      feedback.error('هیچ اطلاعات کارکردی برای این ماه جهت خروجی اکسل یافت نشد.');
       return;
     }
     const { exportAttendanceWorksheetToExcel } = await import('../utils/excelService');
@@ -5605,7 +5607,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   // Professional Print Handler for Attendance Performance Summary Table (جدول کارنامه عملکرد حضور و غیاب پرسنل)
   const handlePrintAttendancePerformanceTable = () => {
     if (!activeAttendancePerfRows || activeAttendancePerfRows.length === 0) {
-      alert('هیچ اطلاعاتی برای چاپ کارنامه عملکرد پرسنل در این دوره وجود ندارد.');
+      feedback.info('هیچ اطلاعاتی برای چاپ کارنامه عملکرد پرسنل در این دوره وجود ندارد.');
       return;
     }
 
@@ -6193,7 +6195,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     }
 
     if (rowsToPrint.length === 0) {
-      alert('هیچ اطلاعات محاسبه حقوقی برای این دوره جهت چاپ یافت نشد.');
+      feedback.error('هیچ اطلاعات محاسبه حقوقی برای این دوره جهت چاپ یافت نشد.');
       return;
     }
 
@@ -6992,7 +6994,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     }
 
     if (rows.length === 0) {
-      alert('هیچ اطلاعات محاسباتی برای این ماه جهت خروجی اکسل یافت نشد.');
+      feedback.error('هیچ اطلاعات محاسباتی برای این ماه جهت خروجی اکسل یافت نشد.');
       return;
     }
     const { exportMonthlySalaryCalculationsToExcel } = await import('../utils/excelService');
@@ -7162,7 +7164,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!emp) return;
 
     if (!isCapable(emp, deptId)) {
-      alert(`خطا در انتساب: پرسنل "${emp.fullName}" توانایی کار در بخش "${catMap[deptId] || 'نامشخص'}" را ندارد. ابتدا توانمندی ایشان را تیک بزنید.`);
+      feedback.error(`خطا در انتساب: پرسنل "${emp.fullName}" توانایی کار در بخش "${catMap[deptId] || 'نامشخص'}" را ندارد. ابتدا توانمندی ایشان را تیک بزنید.`);
       return;
     }
 
@@ -7173,7 +7175,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     );
     if (existingAssignOnDay) {
       const activeDeptName = catMap[existingAssignOnDay.deptId] || 'بخش دیگری';
-      alert(`خطا در انتساب: پرسنل "${emp.fullName}" قبلاً در روز ${day} ماه ${curMonthName} در بخش "${activeDeptName}" گماشته شده است و امکان فعالیت یا انتساب در شیفت دیگری در همان روز وجود ندارد.`);
+      feedback.error(`خطا در انتساب: پرسنل "${emp.fullName}" قبلاً در روز ${day} ماه ${curMonthName} در بخش "${activeDeptName}" گماشته شده است و امکان فعالیت یا انتساب در شیفت دیگری در همان روز وجود ندارد.`);
       return;
     }
 
@@ -7236,7 +7238,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const runAutoScheduler = () => {
     const activeStaff = personnel.filter(p => isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth)));
     if (activeStaff.length === 0) {
-      alert('هیچ کارگر فعالی در سیستم وجود ندارد.');
+      feedback.info('هیچ کارگر فعالی در سیستم وجود ندارد.');
       return;
     }
 
@@ -7582,7 +7584,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const targetAssign = draftAssignments.find(a => a.id === assignId);
       const targetEmp = personnel.find(p => p.employeeCode === empCode);
       if (targetAssign && targetEmp && !isCapable(targetEmp, targetAssign.deptId)) {
-        alert(`خطا در انتساب: پرسنل "${targetEmp.fullName}" توانایی کار در بخش "${catMap[targetAssign.deptId] || 'نامشخص'}" را در ماتریس ارزیابی توانمندی ندارد.`);
+        feedback.error(`خطا در انتساب: پرسنل "${targetEmp.fullName}" توانایی کار در بخش "${catMap[targetAssign.deptId] || 'نامشخص'}" را در ماتریس ارزیابی توانمندی ندارد.`);
         return;
       }
     }
@@ -7930,7 +7932,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           shiftAssignments: [...otherMonthAssigns, ...sameMonthDateOverrides, ...liveAssigns]
         });
 
-        alert(`برنامه زمان‌بندی هوشمند ماه «${curMonthName} ${toPersianDigits(calcYear)}» با موفقیت بر روی جدول فعال اعمال شد.`);
+        feedback.success(`برنامه زمان‌بندی هوشمند ماه «${curMonthName} ${toPersianDigits(calcYear)}» با موفقیت بر روی جدول فعال اعمال شد.`);
         setDraftShow(false);
         setDraftAssignments(null);
       }
@@ -7948,14 +7950,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!subEmp) return;
 
     if (!isCapable(subEmp, assignObj.deptId)) {
-      alert(`عدم امکان جانشینی: پرسنل جانشین "${subEmp.fullName}" فاقد توانایی فعالیت در بخش "${catMap[assignObj.deptId] || 'نامشخص'}" می‌باشد.`);
+      feedback.error(`عدم امکان جانشینی: پرسنل جانشین "${subEmp.fullName}" فاقد توانایی فعالیت در بخش "${catMap[assignObj.deptId] || 'نامشخص'}" می‌باشد.`);
       return;
     }
 
     const status = findStaffStatusInShift(substituteEmpCode, assignObj.dayName, assignObj.shiftId);
     if (status) {
       const activeDeptName = catMap[status.deptId] || 'بخش دیگری';
-      alert(`عدم امکان جانشینی: پرسنل جانشین انتخابی (${subEmp.fullName}) در همین شیفت در بخش "${activeDeptName}" مشغول به کار است یا به عنوان جانشین گماشته شده است.`);
+      feedback.info(`عدم امکان جانشینی: پرسنل جانشین انتخابی (${subEmp.fullName}) در همین شیفت در بخش "${activeDeptName}" مشغول به کار است یا به عنوان جانشین گماشته شده است.`);
       return;
     }
 
@@ -8043,10 +8045,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           month: Number(calcMonth)
         });
         onUpdateDb(updatedDb);
-        alert(`برنامه شیفت‌ها، انتساب‌های ماه ${curMonthName} ${toPersianDigits(calcYear)} و بخش‌های تولید با موفقیت از اکسل بازیابی شد.`);
+        feedback.success(`برنامه شیفت‌ها، انتساب‌های ماه ${curMonthName} ${toPersianDigits(calcYear)} و بخش‌های تولید با موفقیت از اکسل بازیابی شد.`);
       } catch (err) {
         console.error(err);
-        alert('خطا در خواندن فایل اکسل. لطفاً ساختار فایل را بررسی کنید.');
+        feedback.error('خطا در خواندن فایل اکسل. لطفاً ساختار فایل را بررسی کنید.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -8069,10 +8071,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         const { importCapabilityMatrixFromExcel } = await import('../utils/excelService');
         const updatedDb = importCapabilityMatrixFromExcel(buffer, db);
         onUpdateDb(updatedDb);
-        alert('ماتریس ارزیابی توانمندی پرسنل با موفقیت از اکسل بازیابی شد.');
+        feedback.success('ماتریس ارزیابی توانمندی پرسنل با موفقیت از اکسل بازیابی شد.');
       } catch (err) {
         console.error(err);
-        alert('خطا در خواندن فایل اکسل. لطفاً ساختار فایل را بررسی کنید.');
+        feedback.error('خطا در خواندن فایل اکسل. لطفاً ساختار فایل را بررسی کنید.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -8097,7 +8099,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     );
 
     if (srcWeeklyAssignments.length === 0) {
-      alert(`برنامه شیفت‌بندی معتبری در ماه قبل (${srcMonthName} ${toPersianDigits(srcYear)}) یافت نشد.`);
+      feedback.error(`برنامه شیفت‌بندی معتبری در ماه قبل (${srcMonthName} ${toPersianDigits(srcYear)}) یافت نشد.`);
       return;
     }
 
@@ -8114,7 +8116,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const eligibleCopySource = srcWeeklyAssignments.filter(a => commonEligibleSet.has(a.employeeCode));
 
     if (eligibleCopySource.length === 0) {
-      alert(`هیچ انتساب شیفتی برای پرسنل مشترک بین ${srcMonthName} ${toPersianDigits(srcYear)} و ${curMonthName} ${toPersianDigits(calcYear)} یافت نشد.`);
+      feedback.error(`هیچ انتساب شیفتی برای پرسنل مشترک بین ${srcMonthName} ${toPersianDigits(srcYear)} و ${curMonthName} ${toPersianDigits(calcYear)} یافت نشد.`);
       return;
     }
 
@@ -8150,7 +8152,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           shiftAssignments: [...otherMonthAssigns, ...sameMonthDateOverrides, ...copied]
         });
 
-        alert(
+        feedback.success(
           `کپی برنامه شیفت از ${srcMonthName} ${toPersianDigits(srcYear)} به ${curMonthName} ${toPersianDigits(calcYear)} برای پرسنل مشترک با موفقیت انجام شد (${toPersianDigits(copied.length)} انتساب).` +
           (clearedSubsCount > 0 ? `\n${toPersianDigits(clearedSubsCount)} جانشین غیرفعال در ماه جدید پاک‌سازی شد.` : '')
         );
@@ -8160,13 +8162,13 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const handleCopyFromPreviousPeriod = () => {
     if (!previousPeriod) {
-      alert('دوره قبلی جهت کپی اطلاعات یافت نشد.');
+      feedback.error('دوره قبلی جهت کپی اطلاعات یافت نشد.');
       return;
     }
 
     const previousAssignments = (db.shiftAssignments || []).filter(a => !a.date && a.periodId === previousPeriod.id);
     if (previousAssignments.length === 0) {
-      alert(`برنامه زمان‌بندی معتبری در دوره قبلی (${previousPeriod.name}) یافت نشد.`);
+      feedback.error(`برنامه زمان‌بندی معتبری در دوره قبلی (${previousPeriod.name}) یافت نشد.`);
       return;
     }
 
@@ -8200,7 +8202,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           shiftAssignments: [...otherMonthAssigns, ...sameMonthDateOverrides, ...copied]
         });
 
-        alert(`کپی برنامه هفتگی از دوره قبل برای ماه ${curMonthName} ${toPersianDigits(calcYear)} با موفقیت انجام شد.`);
+        feedback.success(`کپی برنامه هفتگی از دوره قبل برای ماه ${curMonthName} ${toPersianDigits(calcYear)} با موفقیت انجام شد.`);
       }
     );
   };
@@ -10018,7 +10020,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       contractHolidayText: conHolidayText,
       contractPersonnelText: conPersonnelText
     });
-    alert('متن تمامی بخش‌های قرارداد کار با موفقیت ذخیره و به‌روزرسانی شد.');
+    feedback.success('متن تمامی بخش‌های قرارداد کار با موفقیت ذخیره و به‌روزرسانی شد.');
   };
 
   React.useEffect(() => {
@@ -10047,8 +10049,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     }
   }, [batchStartDate, batchEndDate]);
 
-  const handleResetContractTemplateText = () => {
-    if (confirm('آیا از بازنشانی متن تمامی بندها به قالب پیش‌فرض کارگاه اطمینان دارید؟')) {
+  const handleResetContractTemplateText = async () => {
+    if (await feedback.confirm({ title: 'بازنشانی متن قرارداد', message: 'آیا از بازنشانی متن تمامی بندها به قالب پیش‌فرض کارگاه اطمینان دارید؟', confirmLabel: 'بازنشانی', variant: 'danger' })) {
       setConTemplateText(DEFAULT_CONTRACT_TEMPLATE);
       setConIntroText(DEFAULT_CONTRACT_INTRO);
       setConEmployerText(DEFAULT_CONTRACT_EMPLOYER);
@@ -10069,7 +10071,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         contractHolidayText: DEFAULT_CONTRACT_HOLIDAY,
         contractPersonnelText: DEFAULT_CONTRACT_PERSONNEL
       });
-      alert('متن تمامی بخش‌های قرارداد به قالب پیش‌فرض بازنشانی و ذخیره شد.');
+      feedback.success('متن تمامی بخش‌های قرارداد به قالب پیش‌فرض بازنشانی و ذخیره شد.');
     }
   };
 
@@ -10229,7 +10231,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
     const rangeCheck = validateValidityRangeInActivePeriod(insuredItemStartDate, insuredItemEndDate, 'آیتم مشمول بیمه');
     if (rangeCheck.ok === false) {
-      alert(rangeCheck.message);
+      feedback.info(rangeCheck.message);
       return;
     }
 
@@ -10261,7 +10263,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         return iStart === sDate && iEnd === eDate;
       });
       if (exists) {
-        alert('این آیتم از پیش با همین بازه زمانی در سیستم ثبت شده است.');
+        feedback.success('این آیتم از پیش با همین بازه زمانی در سیستم ثبت شده است.');
         return;
       }
       updatedList.push(newItem);
@@ -10276,7 +10278,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setInsuredItemKey('dailyBaseSalary');
     setInsuredItemCustomName('');
     setIsConstantFormOpen(false);
-    alert(editingInsuredItemId ? 'آیتم مشمول بیمه با موفقیت ویرایش شد.' : 'آیتم مشمول بیمه جدید با موفقیت ثبت شد.');
+    feedback.success(editingInsuredItemId ? 'آیتم مشمول بیمه با موفقیت ویرایش شد.' : 'آیتم مشمول بیمه جدید با موفقیت ثبت شد.');
   };
 
   const handleEditInsuredItem = (item: any) => {
@@ -10301,7 +10303,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           ...db,
           insuredSalaryItems: remaining
         });
-        alert('آیتم متبوع با موفقیت از سیستم حذف شد.');
+        feedback.success('آیتم متبوع با موفقیت از سیستم حذف شد.');
       }
     );
   };
@@ -10312,7 +10314,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
     const rangeCheck = validateValidityRangeInActivePeriod(leaveBuyoutItemStartDate, leaveBuyoutItemEndDate, 'آیتم مشمول بازخرید مرخصی');
     if (rangeCheck.ok === false) {
-      alert(rangeCheck.message);
+      feedback.info(rangeCheck.message);
       return;
     }
 
@@ -10344,7 +10346,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         return iStart === sDate && iEnd === eDate;
       });
       if (exists) {
-        alert('این آیتم از پیش با همین بازه زمانی در لیست بازخرید مرخصی ثبت شده است.');
+        feedback.success('این آیتم از پیش با همین بازه زمانی در لیست بازخرید مرخصی ثبت شده است.');
         return;
       }
       updatedList.push(newItem);
@@ -10359,7 +10361,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setLeaveBuyoutItemKey('dailyBaseSalary');
     setLeaveBuyoutItemCustomName('');
     setIsConstantFormOpen(false);
-    alert(editingLeaveBuyoutItemId ? 'آیتم مشمول بازخرید مرخصی با موفقیت ویرایش شد.' : 'آیتم مشمول بازخرید مرخصی جدید با موفقیت ثبت شد.');
+    feedback.success(editingLeaveBuyoutItemId ? 'آیتم مشمول بازخرید مرخصی با موفقیت ویرایش شد.' : 'آیتم مشمول بازخرید مرخصی جدید با موفقیت ثبت شد.');
   };
 
   const handleEditLeaveBuyoutItem = (item: any) => {
@@ -10384,7 +10386,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           ...db,
           leaveBuyoutSalaryItems: remaining
         });
-        alert('آیتم مورد نظر با موفقیت حذف شد.');
+        feedback.success('آیتم مورد نظر با موفقیت حذف شد.');
       }
     );
   };
@@ -10394,7 +10396,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
     const rangeCheck = validateValidityRangeInActivePeriod(taxableItemStartDate, taxableItemEndDate, 'آیتم مشمول مالیات');
     if (rangeCheck.ok === false) {
-      alert(rangeCheck.message);
+      feedback.info(rangeCheck.message);
       return;
     }
 
@@ -10425,7 +10427,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         return iStart === sDate && iEnd === eDate;
       });
       if (exists) {
-        alert('این آیتم از پیش با همین بازه زمانی به عنوان مشمول مالیات ثبت شده است.');
+        feedback.success('این آیتم از پیش با همین بازه زمانی به عنوان مشمول مالیات ثبت شده است.');
         return;
       }
       updatedList.push(newItem);
@@ -10441,7 +10443,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setTaxableItemKey('dailyBaseSalary');
     setTaxableItemCustomName('');
     setIsConstantFormOpen(false);
-    alert(editingTaxableItemId ? 'آیتم مشمول مالیات با موفقیت ویرایش شد.' : 'آیتم مشمول مالیات جدید با موفقیت ثبت شد.');
+    feedback.success(editingTaxableItemId ? 'آیتم مشمول مالیات با موفقیت ویرایش شد.' : 'آیتم مشمول مالیات جدید با موفقیت ثبت شد.');
   };
 
   const handleEditTaxableItem = (item: any) => {
@@ -10466,7 +10468,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           ...db,
           taxableSalaryItems: remaining
         });
-        alert('آیتم مربوطه با موفقیت از سیستم حذف شد.');
+        feedback.success('آیتم مربوطه با موفقیت از سیستم حذف شد.');
       }
     );
   };
@@ -11139,7 +11141,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         p => p.periodId === activePeriodId && p.employeeCode.trim() === targetEmpCode && p.employeeCode.trim() !== oldEmpCode
       );
       if (collision) {
-        alert(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً برای پرسنل دیگری تعریف شده است. لطفاً یک کد یکتا وارد فرمایید.`);
+        feedback.warning(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً برای پرسنل دیگری تعریف شده است. لطفاً یک کد یکتا وارد فرمایید.`);
         return;
       }
     }
@@ -11319,9 +11321,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setIsContractFormOpen(false);
 
     if (hasCodeChanged) {
-      alert(`قرارداد با موفقیت ثبت شد و کد پرسنلی با موفقیت از «${toPersianDigits(oldEmpCode)}» به «${toPersianDigits(targetEmpCode)}» تغییر یافت.\n\nکلیه ارجاعات در پرونده پرسنلی، قراردادها، تخصیص بخش‌ها، سوابق تردد حضور و غیاب، و فیش‌های حقوقی به طور خودکار اصلاح و همگام‌سازی شدند.`);
+      feedback.success(`قرارداد با موفقیت ثبت شد و کد پرسنلی با موفقیت از «${toPersianDigits(oldEmpCode)}» به «${toPersianDigits(targetEmpCode)}» تغییر یافت.\n\nکلیه ارجاعات در پرونده پرسنلی، قراردادها، تخصیص بخش‌ها، سوابق تردد حضور و غیاب، و فیش‌های حقوقی به طور خودکار اصلاح و همگام‌سازی شدند.`);
     } else {
-      alert(editContractId ? 'قرارداد با موفقیت به روزرسانی شد.' : 'قرارداد پرسنلی جدید با موفقیت ثبت گردید.');
+      feedback.success(editContractId ? 'قرارداد با موفقیت به روزرسانی شد.' : 'قرارداد پرسنلی جدید با موفقیت ثبت گردید.');
     }
   };
 
@@ -11412,9 +11414,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const calculatedMonthly = Math.round(dailyNum * 30);
       setConDailySalary(formatWithCommas(dailyNum));
       setConBaseSalary(formatWithCommas(calculatedMonthly));
-      alert(`محاسبه با موفقیت انجام شد: حقوق پایه ماهانه بر اساس حقوق روزانه ${toPersianDigits(formatWithCommas(dailyNum))} ریال به مبلغ ${toPersianDigits(formatWithCommas(calculatedMonthly))} ریال تنظیم گردید.`);
+      feedback.success(`محاسبه با موفقیت انجام شد: حقوق پایه ماهانه بر اساس حقوق روزانه ${toPersianDigits(formatWithCommas(dailyNum))} ریال به مبلغ ${toPersianDigits(formatWithCommas(calculatedMonthly))} ریال تنظیم گردید.`);
     } else {
-      alert('لطفاً ابتدا مبلغ حقوق پایه روزانه معتبری در فیلد مربوطه وارد نمایید.');
+      feedback.warning('لطفاً ابتدا مبلغ حقوق پایه روزانه معتبری در فیلد مربوطه وارد نمایید.');
     }
   };
 
@@ -12032,7 +12034,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       ...db,
       attendanceRecords: updatedRecords
     });
-    alert(`تردد روز ${toPersianDigits(dateStr)} جهت پرسنل با موفقیت اصلاح و ثبت مجدد گردید.`);
+    feedback.success(`تردد روز ${toPersianDigits(dateStr)} جهت پرسنل با موفقیت اصلاح و ثبت مجدد گردید.`);
   };
 
 
@@ -12073,7 +12075,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!newBankNameInput.trim()) return;
     const name = newBankNameInput.trim();
     if (activeBanks.includes(name)) {
-      alert('این بانک قبلاً در لیست موجود است.');
+      feedback.info('این بانک قبلاً در لیست موجود است.');
       return;
     }
     const updatedCustoms = [...(db.customBanks || []), name];
@@ -12086,7 +12088,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const handleDeleteCustomBank = (name: string) => {
     if (defaultBanks.includes(name)) {
-      alert('بانک‌های رسمی پیش‌فرض سیستم قابل حذف نیستند.');
+      feedback.info('بانک‌های رسمی پیش‌فرض سیستم قابل حذف نیستند.');
       return;
     }
     askConfirm(
@@ -12115,7 +12117,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const name = newPersonnelCatName.trim();
     const normNew = normCatName(name);
     if ((db.personnelCategories || []).some(c => c.periodId === activePeriodId && normCatName(c.name) === normNew)) {
-      alert('این دسته‌بندی پرسنل قبلاً تعریف شده است.');
+      feedback.info('این دسته‌بندی پرسنل قبلاً تعریف شده است.');
       return;
     }
     const newCat = {
@@ -12135,7 +12137,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!trimmed) return;
     const normEdited = normCatName(trimmed);
     if ((db.personnelCategories || []).some(c => c.periodId === activePeriodId && c.id !== id && normCatName(c.name) === normEdited)) {
-      alert('دسته‌بندی دیگری با این نام وجود دارد.');
+      feedback.info('دسته‌بندی دیگری با این نام وجود دارد.');
       return;
     }
     const updated = (db.personnelCategories || []).map(c =>
@@ -12285,24 +12287,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     }
 
     if (!resolvedEmpCode || !firstName.trim() || !lastName.trim()) {
-      alert('کد پرسنلی، نام و نام خانوادگی الزامی می‌باشد.');
+      feedback.error('کد پرسنلی، نام و نام خانوادگی الزامی می‌باشد.');
       return;
     }
 
     if (nationalId.trim() && !isValidNationalId(nationalId.trim())) {
-      alert('کد ملی وارد شده نامعتبر است. لطفاً کد ملی ۱۰ رقمی با فرمت صحیح وارد کنید.');
+      feedback.error('کد ملی وارد شده نامعتبر است. لطفاً کد ملی ۱۰ رقمی با فرمت صحیح وارد کنید.');
       return;
     }
     if (postalCode.trim() && !isValidPostalCode(postalCode.trim())) {
-      alert('کد پستی وارد شده نامعتبر است. لطفاً یک کد پستی ۱۰ رقمی وارد قالب نمایید.');
+      feedback.error('کد پستی وارد شده نامعتبر است. لطفاً یک کد پستی ۱۰ رقمی وارد قالب نمایید.');
       return;
     }
     if (newMobile.trim() && !isValidMobile(newMobile.trim())) {
-      alert('تلفن همراه مایل به استفاده باید شماره موبایل ایران (مثلاً 09123456789) باشد.');
+      feedback.info('تلفن همراه مایل به استفاده باید شماره موبایل ایران (مثلاً 09123456789) باشد.');
       return;
     }
     if (emergencyMobile.trim() && !isValidMobile(emergencyMobile.trim())) {
-      alert('تلفن همراه اضطراری باید شماره موبایل معتبر ایران باشد.');
+      feedback.info('تلفن همراه اضطراری باید شماره موبایل معتبر ایران باشد.');
       return;
     }
 
@@ -12315,12 +12317,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         p => p.id !== editingEmp.id && p.employeeCode.trim() === targetEmpCode && p.periodId === activePeriodId
       );
       if (collision) {
-        alert(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً برای پرسنل دیگری در این دوره تعریف شده است. لطفاً یک کد یکتا وارد فرمایید.`);
+        feedback.warning(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً برای پرسنل دیگری در این دوره تعریف شده است. لطفاً یک کد یکتا وارد فرمایید.`);
         return;
       }
     } else if (!isEdit) {
       if (db.personnel.some(p => p.employeeCode.trim() === targetEmpCode && p.periodId === activePeriodId)) {
-        alert(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً در سیستم ثبت شده است. لطفاً یک کد دلخواه دیگر انتخاب فرمایید.`);
+        feedback.success(`کد پرسنلی «${toPersianDigits(targetEmpCode)}» قبلاً در سیستم ثبت شده است. لطفاً یک کد دلخواه دیگر انتخاب فرمایید.`);
         return;
       }
     }
@@ -12328,7 +12330,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (shiftScheduleType === 'fixed' && fixedShiftId && fixedShiftId !== 'none') {
       const empCaps = isEdit ? (editingEmp.capabilities || []) : [];
       if (!empCaps.includes(fixedShiftId)) {
-        alert('خطا در انتساب شیفت ثابت: شیفت انتخاب‌شده جزو شیفت‌های مجاز تعریف‌شده در «ماتریس ارزیابی توانمندی پرسنل در بخش‌های تولیدی» برای این پرسنل نیست.');
+        feedback.error('خطا در انتساب شیفت ثابت: شیفت انتخاب‌شده جزو شیفت‌های مجاز تعریف‌شده در «ماتریس ارزیابی توانمندی پرسنل در بخش‌های تولیدی» برای این پرسنل نیست.');
         return;
       }
     }
@@ -12509,7 +12511,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         setEditingEmp(null);
         resetForm();
 
-        alert(`اطلاعات پرونده پرسنلی با موفقیت ذخیره شد و کد پرسنلی با موفقیت از «${toPersianDigits(oldEmpCode)}» به «${toPersianDigits(targetEmpCode)}» اصلاح گردید.\n\nکلیه ارجاعات در پرونده پرسنلی، قراردادها، تخصیص بخش‌ها، سوابق تردد حضور و غیاب، شیفت‌ها و فیش‌های حقوقی به طور خودکار اصلاح و همگام‌سازی شدند.`);
+        feedback.success(`اطلاعات پرونده پرسنلی با موفقیت ذخیره شد و کد پرسنلی با موفقیت از «${toPersianDigits(oldEmpCode)}» به «${toPersianDigits(targetEmpCode)}» اصلاح گردید.\n\nکلیه ارجاعات در پرونده پرسنلی، قراردادها، تخصیص بخش‌ها، سوابق تردد حضور و غیاب، شیفت‌ها و فیش‌های حقوقی به طور خودکار اصلاح و همگام‌سازی شدند.`);
         return;
       } else {
         let updatedPersonnel = db.personnel.map(p => p.id === editingEmp.id ? personnelRow : p);
@@ -12542,7 +12544,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
         setEditingEmp(null);
         resetForm();
-        alert('اصلاحات پرونده پرسنلی با موفقیت ذخیره گردید.');
+        feedback.success('اصلاحات پرونده پرسنلی با موفقیت ذخیره گردید.');
         return;
       }
     } else {
@@ -12564,7 +12566,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       });
 
       resetForm();
-      alert(`پرونده پرسنلی جدید با کد پرسنلی «${toPersianDigits(targetEmpCode)}» با موفقیت در سیستم ثبت گردید.`);
+      feedback.success(`پرونده پرسنلی جدید با کد پرسنلی «${toPersianDigits(targetEmpCode)}» با موفقیت در سیستم ثبت گردید.`);
     }
   };
 
@@ -12817,7 +12819,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           rows = XLSX.utils.sheet_to_json<any[]>(firstSheet, { header: 1 });
         } catch (err) {
           console.error(err);
-          alert('خطا در خواندن فایل اکسل پرسنل. لطفاً ساختار فایل را بررسی فرمایید.');
+          feedback.error('خطا در خواندن فایل اکسل پرسنل. لطفاً ساختار فایل را بررسی فرمایید.');
           return;
         }
       } else {
@@ -12959,7 +12961,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         personnel: updatedPersonnel,
         personnelAllocations: updatedAllocations
       });
-      alert(`${importCount} پرونده پرسنلی با فیلدهای تکمیلی و تخصیص مستقیم دپارتمان با موفقیت از سیستم اکسل بارگذاری گردید.`);
+      feedback.success(`${importCount} پرونده پرسنلی با فیلدهای تکمیلی و تخصیص مستقیم دپارتمان با موفقیت از سیستم اکسل بارگذاری گردید.`);
     };
     reader.readAsArrayBuffer(file);
   };
@@ -13020,7 +13022,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const exportPersonnelToExcel = async () => {
     if (personnel.length === 0) {
-      alert('هیچ اطلاعات پرسنلی برای خروجی اکسل یافت نشد.');
+      feedback.error('هیچ اطلاعات پرسنلی برای خروجی اکسل یافت نشد.');
       return;
     }
     const XLSX = await import('xlsx');
@@ -13179,7 +13181,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     try {
       const rows = await readSpreadsheetRows(file);
       if (rows.length === 0) {
-        alert('فایل انتخابی خالی است یا ساختار معتبری ندارد.');
+        feedback.warning('فایل انتخابی خالی است یا ساختار معتبری ندارد.');
         return;
       }
       const existing = [...(db.personnelContracts || [])];
@@ -13229,14 +13231,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       });
 
       if (added === 0) {
-        alert('هیچ قرارداد معتبری با کد پرسنلی در فایل یافت نشد.');
+        feedback.error('هیچ قرارداد معتبری با کد پرسنلی در فایل یافت نشد.');
         return;
       }
       onUpdateDb({ ...db, personnelContracts: existing });
-      alert(`${toPersianDigits(added)} قرارداد پرسنلی با موفقیت از فایل وارد شد.`);
+      feedback.success(`${toPersianDigits(added)} قرارداد پرسنلی با موفقیت از فایل وارد شد.`);
     } catch (err) {
       console.error(err);
-      alert('خطا در خواندن فایل قراردادها. لطفاً فایل نمونه را بررسی فرمایید.');
+      feedback.error('خطا در خواندن فایل قراردادها. لطفاً فایل نمونه را بررسی فرمایید.');
     }
   };
 
@@ -13260,7 +13262,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           rows = XLSX.utils.sheet_to_json<any[]>(firstSheet, { header: 1 });
         } catch (err) {
           console.error(err);
-          alert('خطا در خواندن فایل اکسل ثوابت. لطفاً فایل را بررسی فرمایید.');
+          feedback.error('خطا در خواندن فایل اکسل ثوابت. لطفاً فایل را بررسی فرمایید.');
           return;
         }
       } else {
@@ -13381,20 +13383,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         salaryBaseRates: updatedRates
       });
       if (skippedOutOfPeriodCount > 0) {
-        alert(`${toPersianDigits(importCount)} رکورد بارگذاری شد و ${toPersianDigits(skippedOutOfPeriodCount)} رکورد به دلیل قرار داشتن خارج از بازه دوره کاری فعال (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) نادیده گرفته شد.`);
+        feedback.info(`${toPersianDigits(importCount)} رکورد بارگذاری شد و ${toPersianDigits(skippedOutOfPeriodCount)} رکورد به دلیل قرار داشتن خارج از بازه دوره کاری فعال (${toPersianDigits(activePeriodStartDate)} تا ${toPersianDigits(activePeriodEndDate)}) نادیده گرفته شد.`);
       } else {
-        alert(`${toPersianDigits(importCount)} رکورد قوانین و ثوابت حقوق دستمزد از فایل اکسل/CSV با موفقیت بارگذاری شد.`);
+        feedback.success(`${toPersianDigits(importCount)} رکورد قوانین و ثوابت حقوق دستمزد از فایل اکسل/CSV با موفقیت بارگذاری شد.`);
       }
     };
     reader.readAsArrayBuffer(file);
   };
 
-  const handleReevaluateMonthlyShiftScheme = () => {
+  const handleReevaluateMonthlyShiftScheme = async () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت‌بندی وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت‌بندی وجود ندارد.');
       return;
     }
-    if (!confirm(`آیا از بازنشانی شیفت‌بندی و محاسبه مجدد ترددهای ماه «${curMonthName} ${toPersianDigits(calcYear)}» بر اساس الگوی پایه شیفت‌بندی اطمینان دارید؟ تمام تغییرات دستی شیفت‌ها بازنشانی خواهند شد.`)) {
+    if (!(await feedback.confirm({ title: 'بازنشانی شیفت‌بندی ماهانه', message: `آیا از بازنشانی شیفت‌بندی و محاسبه مجدد ترددهای ماه «${curMonthName} ${toPersianDigits(calcYear)}» بر اساس الگوی پایه شیفت‌بندی اطمینان دارید؟ تمام تغییرات دستی شیفت‌ها بازنشانی خواهند شد.`, confirmLabel: 'بازنشانی', variant: 'danger' }))) {
       return;
     }
     const ymPrefix = `${calcYear}/${String(calcMonth).padStart(2, '0')}`;
@@ -13423,7 +13425,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       shiftAssignments: updatedAssignments,
       attendanceRecords: updatedAttendance
     });
-    alert(`شیفت‌بندی و اطلاعات تردد ماه ${curMonthName} با موفقیت بازنشانی شد و بر اساس الگوی پایه مجدداً محاسبه گردید.`);
+    feedback.success(`شیفت‌بندی و اطلاعات تردد ماه ${curMonthName} با موفقیت بازنشانی شد و بر اساس الگوی پایه مجدداً محاسبه گردید.`);
   };
 
   const handleRecalculatePayrollOnly = () => {
@@ -13435,7 +13437,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           ...prev,
           [currentMonthLockKey]: true
         }));
-        alert(`محاسبه مجدد کارکرد و حقوق و دستمزد ماه ${curMonthName} با موفقیت انجام شد (شیفت‌بندی‌ها بدون تغییر حفظ شدند).`);
+        feedback.success(`محاسبه مجدد کارکرد و حقوق و دستمزد ماه ${curMonthName} با موفقیت انجام شد (شیفت‌بندی‌ها بدون تغییر حفظ شدند).`);
       }
     );
   };
@@ -13449,7 +13451,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           ...prev,
           [currentMonthLockKey]: true
         }));
-        alert(`قفل سند حقوق ماه ${curMonthName} با موفقیت باز شد. اطلاعات حقوق، دستمزد، ترددها و شیفت‌ها دست‌نخورده باقی ماندند و اکنون می‌توانید مقادیر دلخواه را اصلاح نمایید.`);
+        feedback.success(`قفل سند حقوق ماه ${curMonthName} با موفقیت باز شد. اطلاعات حقوق، دستمزد، ترددها و شیفت‌ها دست‌نخورده باقی ماندند و اکنون می‌توانید مقادیر دلخواه را اصلاح نمایید.`);
       }
     );
   };
@@ -13469,7 +13471,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const targetLockKey = `${targetYear}-${targetMonth}`;
     if (targetPeriodExists && !recalculatedMonths[targetLockKey]) {
       if (!options?.silent) {
-        alert(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت اصلاح یا ثبت مجدد ابتدا دکمه «بازگشایی قفل و محاسبه مجدد حقوق» را بزنید.`);
+        feedback.info(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت اصلاح یا ثبت مجدد ابتدا دکمه «بازگشایی قفل و محاسبه مجدد حقوق» را بزنید.`);
       }
       return;
     }
@@ -13703,7 +13705,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           attendanceRecords: updatedAttendanceRecords
         });
       }
-      alert(`هیچ محاسبات یا پرسنلی برای ماه ${monthName} سال ${toPersianDigits(targetYear)} یافت نشد. لطفاً ابتدا از ورود پرسنل یا ثبت کارکرد و ترددها در سامانه حضور و غیاب اطمینان حاصل فرمایید.`);
+      feedback.error(`هیچ محاسبات یا پرسنلی برای ماه ${monthName} سال ${toPersianDigits(targetYear)} یافت نشد. لطفاً ابتدا از ورود پرسنل یا ثبت کارکرد و ترددها در سامانه حضور و غیاب اطمینان حاصل فرمایید.`);
       return;
     }
 
@@ -13816,7 +13818,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       : '';
 
     if (!options?.silent) {
-      alert(`لیست حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» با موفقیت برای دوره جاری ثبت و نهایی گردید.\n\n✓ تعداد ${toPersianDigits(totalEmployees)} فیش حقوقی ثبت شد.\n✓ جمع کل خالص پرداختی: ${toPersianDigits(formatWithCommas(totalNetPayable))} ریال\n✓ جمع هزینه کارفرما (حقوق + بیمه ۲۳٪): ${toPersianDigits(formatWithCommas(totalCost))} ریال${attendanceSyncNote}${unknownRegisteredNote}`);
+      feedback.success(`لیست حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» با موفقیت برای دوره جاری ثبت و نهایی گردید.\n\n✓ تعداد ${toPersianDigits(totalEmployees)} فیش حقوقی ثبت شد.\n✓ جمع کل خالص پرداختی: ${toPersianDigits(formatWithCommas(totalNetPayable))} ریال\n✓ جمع هزینه کارفرما (حقوق + بیمه ۲۳٪): ${toPersianDigits(formatWithCommas(totalCost))} ریال${attendanceSyncNote}${unknownRegisteredNote}`);
     }
   };
 
@@ -13930,7 +13932,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         action
       });
     } else {
-      alert(
+      feedback.success(
         action === 'save'
           ? `ترک کار پرسنل «${empName}» به تاریخ ${toPersianDigits(normalizedDepDate)} با موفقیت ثبت شد و محاسبات ماه ${curMonthName} به‌روزرسانی گردید.`
           : `ترک کار پرسنل «${empName}» لغو شد و وضعیت به شاغل فعال بازگشت.`
@@ -13955,24 +13957,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     handleRegisterMonthlyPayroll(month, year, { silent: true });
 
     const monthName = PERSIAN_MONTHS_NAMES[month - 1] || `ماه ${month}`;
-    alert(
+    feedback.success(
       action === 'save'
         ? `ترک کار پرسنل «${employeeName}» به تاریخ ${toPersianDigits(expectedDepartureDate)} ثبت شد؛ قفل سند ماه «${monthName} ${toPersianDigits(year)}» به‌صورت خودکار باز، محاسبات به‌روزرسانی و سند مجدداً قفل گردید.`
         : `ترک کار پرسنل «${employeeName}» لغو شد؛ قفل سند ماه «${monthName} ${toPersianDigits(year)}» به‌صورت خودکار باز، محاسبات به‌روزرسانی و سند مجدداً قفل گردید.`
     );
   }, [pendingDepartureRelock, db.personnel, recalculatedMonths, attendancePayrollCalculations, calcYear, calcMonth, activePeriodId]);
 
-  const handleDeleteMonthlyPayroll = (targetMonth: number, targetYear: number) => {
+  const handleDeleteMonthlyPayroll = async (targetMonth: number, targetYear: number) => {
     const monthName = PERSIAN_MONTHS_NAMES[targetMonth - 1] || `ماه ${targetMonth}`;
     const targetPeriodExists = (db.payrollPeriods || []).some(
       pp => pp.periodId === activePeriodId && Number(pp.year) === Number(targetYear) && Number(pp.month) === Number(targetMonth)
     );
     const targetLockKey = `${targetYear}-${targetMonth}`;
     if (targetPeriodExists && !recalculatedMonths[targetLockKey]) {
-      alert(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت حذف یا اصلاح سند ابتدا قفل ماه را بازگشایی نمایید.`);
+      feedback.info(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت حذف یا اصلاح سند ابتدا قفل ماه را بازگشایی نمایید.`);
       return;
     }
-    if (!confirm(`آیا از حذف دائم لیست حقوق ثبت‌شده ماه «${monthName} ${toPersianDigits(targetYear)}» اطمینان دارید؟`)) {
+    if (!(await feedback.confirm({ title: 'حذف دائم لیست حقوق', message: `آیا از حذف دائم لیست حقوق ثبت‌شده ماه «${monthName} ${toPersianDigits(targetYear)}» اطمینان دارید؟`, confirmLabel: 'حذف دائم', variant: 'danger' }))) {
       return;
     }
 
@@ -13996,7 +13998,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       return next;
     });
 
-    alert(`لیست حقوق ماه ${monthName} با موفقیت حذف گردید.`);
+    feedback.success(`لیست حقوق ماه ${monthName} با موفقیت حذف گردید.`);
   };
 
 
@@ -14345,7 +14347,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     return (
       <div className="bg-slate-950 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4" dir="rtl">
         {/* Top bar: Title, Year Switcher, Annual Summary */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-850 pb-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div className="flex items-center gap-3">
             <div className={`p-2.5 rounded-2xl shrink-0 ${subTabContext.iconColor}`}>
               <Calendar className="h-5 w-5" />
@@ -14382,7 +14384,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             <button
               type="button"
               onClick={() => setShowYearlySummaryModal(true)}
-              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-850 border border-slate-750 text-slate-200 hover:text-white text-xs font-bold px-3 py-2 rounded-2xl transition-all cursor-pointer shadow-sm"
+              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold px-3 py-2 rounded-2xl transition-all cursor-pointer shadow-sm"
               title="مشاهده کارنامه تجمیعی ۱۲ ماهه سال"
             >
               <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
@@ -14408,7 +14410,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     ? 'bg-rose-950/50 border-rose-500 shadow-md shadow-rose-950/30 ring-2 ring-rose-500/50'
                     : registeredList
                       ? 'bg-slate-900/80 border-emerald-500/30 hover:border-emerald-500/60 hover:bg-slate-900'
-                      : 'bg-slate-900/40 border-slate-850 hover:border-slate-750 hover:bg-slate-900'
+                      : 'bg-slate-900/40 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
                 }`}
               >
                 <div className="flex items-center justify-between w-full">
@@ -14529,7 +14531,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 className={`w-full px-4 py-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
                   isMonthLocked
                     ? 'bg-slate-900/50 text-slate-600 cursor-not-allowed border border-slate-800'
-                    : 'bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white border border-slate-750 cursor-pointer shadow-sm'
+                    : 'bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white border border-slate-700 cursor-pointer shadow-sm'
                 }`}
                 title="بازنشانی شیفت‌بندی و محاسبه مجدد اطلاعات تردد بر اساس الگوی پایه"
               >
@@ -16304,7 +16306,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   onClick={() => {
                                     const ageNum = parseInt(childAge, 10);
                                     if (isNaN(ageNum) || ageNum < 0) {
-                                      alert('لطفاً سن معتبری وارد نمایید.');
+                                      feedback.warning('لطفاً سن معتبری وارد نمایید.');
                                       return;
                                     }
                                     const isEligForAllow = childGender === 'دختر' || ageNum < 18 || (childGender === 'پسر' && ageNum >= 18 && childIsStudent);
@@ -16401,7 +16403,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                       if (!newBankNameInput.trim()) return;
                                       const b = newBankNameInput.trim();
                                       if (activeBanks.includes(b)) {
-                                        alert('این بانک در لیست موجود است.');
+                                        feedback.info('این بانک در لیست موجود است.');
                                         return;
                                       }
                                       onUpdateDb({
@@ -16774,8 +16776,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               </div>
 
               {/* DEFINITION OF SHIFT CONFIGURATIONS (تعریف شیفت‌بندی) */}
-              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-850 space-y-4 shadow-xl">
-                <div className="flex flex-col md:flex-row items-start md:items-center justify-between border-b border-slate-850 pb-4 gap-4">
+              <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-xl">
+                <div className="flex flex-col md:flex-row items-start md:items-center justify-between border-b border-slate-800 pb-4 gap-4">
                   <div>
                     <h2 className="text-sm font-black text-white flex items-center gap-1.5">
                       <span className="p-1.5 bg-rose-500/10 rounded-lg text-rose-500">
@@ -16817,7 +16819,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         className={`p-4 rounded-2xl border transition-all relative flex flex-col justify-between ${
                           isActive
                             ? 'bg-rose-950/15 border-rose-500/40 text-white shadow-md shadow-rose-950/5'
-                            : 'bg-slate-900/30 border-slate-850 hover:border-slate-800 text-slate-300'
+                            : 'bg-slate-900/30 border-slate-800 hover:border-slate-800 text-slate-300'
                         }`}
                       >
                         <div>
@@ -16842,7 +16844,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 mt-4 pt-3 border-t border-slate-850">
+                        <div className="flex items-center gap-2 mt-4 pt-3 border-t border-slate-800">
                           {!isActive ? (
                             <button
                               type="button"
@@ -16875,7 +16877,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
               {/* HEADER / STATISTICS INFO CARDS (Live indicators) */}
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 text-right min-w-0">
+                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-right min-w-0">
                   <span className="text-[10px] text-slate-400 font-extrabold block">پرسنل مجاز ماه {curMonthName}</span>
                   <div className="flex items-baseline gap-1 mt-1">
                     <span className="text-sm sm:text-[15px] font-bold font-mono tabular-nums tracking-tight text-white">{personnel.filter(p => isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth))).length}</span>
@@ -16884,7 +16886,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   <p className="text-[9px] text-slate-500 mt-0.5">نیروی کار واجد شرایط در این ماه</p>
                 </div>
 
-                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 text-right min-w-0">
+                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-right min-w-0">
                   <span className="text-[10px] text-slate-400 font-extrabold block">بخش‌های مستقل تولید</span>
                   <div className="flex items-baseline gap-1 mt-1">
                     <span className="text-sm sm:text-[15px] font-bold font-mono tabular-nums tracking-tight text-rose-500">{productionSectionsList.length}</span>
@@ -16893,7 +16895,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   <p className="text-[9px] text-slate-500 mt-0.5">بخش‌های مستقل مشترک دوره</p>
                 </div>
 
-                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 text-right min-w-0">
+                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-right min-w-0">
                   <span className="text-[10px] text-slate-400 font-extrabold block">تخصیص‌های ماه {curMonthName}</span>
                   <div className="flex items-baseline gap-1 mt-1">
                     <span className="text-sm sm:text-[15px] font-bold font-mono tabular-nums tracking-tight text-emerald-400">{shiftAssignmentsList.length}</span>
@@ -16902,7 +16904,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   <p className="text-[9px] text-slate-500 mt-0.5">مجموع حضورهای هفتگی این ماه</p>
                 </div>
 
-                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 text-right min-w-0">
+                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 text-right min-w-0">
                   <span className="text-[10px] text-slate-400 font-extrabold block">تعطیلی هفته و جانشینی معین</span>
                   <div className="flex items-baseline gap-1 mt-1">
                     <span className="text-sm sm:text-[15px] font-bold font-mono tabular-nums tracking-tight text-blue-400">
@@ -17160,11 +17162,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <div className="lg:col-span-2 space-y-6">
                   
                   {/* PERSONNEL CAPABILITY MATRIX / CHECKBOX AREA */}
-                  <div className="bg-slate-955 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-xl">
-                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b border-slate-850 pb-3 gap-2">
+                  <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-xl">
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b border-slate-800 pb-3 gap-2">
                       <div>
                         <h3 className="text-xs font-black text-white flex items-center gap-1.5">
-                          <span className="p-1.5 bg-rose-500/10 rounded-lg text-rose-550">
+                          <span className="p-1.5 bg-rose-500/10 rounded-lg text-rose-600">
                             <Users className="h-4 w-4" />
                           </span>
                           ماتریس ارزیابی توانمندی پرسنل مجاز ماه {curMonthName}
@@ -17182,7 +17184,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <FileSpreadsheet className="h-3.5 w-3.5" /> خروجی Excel ماتریس
                         </button>
                         {/* Excel Import */}
-                        <label className="bg-slate-800 hover:bg-slate-755 text-slate-100 font-bold text-[10px] py-1 px-2.5 rounded-lg flex items-center gap-1 transition-all border border-slate-700 shadow-md active:scale-95 font-sans cursor-pointer">
+                        <label className="bg-slate-800 hover:bg-slate-700 text-slate-100 font-bold text-[10px] py-1 px-2.5 rounded-lg flex items-center gap-1 transition-all border border-slate-700 shadow-md active:scale-95 font-sans cursor-pointer">
                           <Download className="h-3.5 w-3.5" /> ورودی Excel ماتریس
                           <input
                             type="file"
@@ -17207,10 +17209,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     {personnel.length === 0 ? (
                       <div className="text-center py-6 text-slate-500 text-xs">هیچ پرونده پرسنلی برای این دوره ثبت یا بارگذاری نشده است.</div>
                     ) : (
-                      <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-950/20 overflow-x-auto">
+                      <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/20 overflow-x-auto">
                         <table className="w-full text-right text-xs border-collapse">
                           <thead>
-                            <tr className="bg-slate-950 border-b border-slate-850 font-bold text-slate-300">
+                            <tr className="bg-slate-950 border-b border-slate-800 font-bold text-slate-300">
                               <th className="px-3 py-2 text-right">پرسنل کارگاه</th>
                               {productionSectionsList.map(sec => (
                                 <th key={sec.id} className="px-3 py-2 text-center text-[10.5px]">
@@ -17219,7 +17221,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               ))}
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-slate-850 bg-slate-950/10">
+                          <tbody className="divide-y divide-slate-800 bg-slate-950/10">
                             {personnel
                               .filter(p => {
                                 if (!isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth))) return false;
@@ -17294,7 +17296,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   </div>
 
                   {/* WEEKLY PLANNING BOARD AND LIVE ASSIGNMENT BAR */}
-                  <div className="bg-slate-955 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-2xl">
+                  <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4 shadow-2xl">
 
                     {/* WEEKLY DRAFT SMART SCHEDULING INTERACTIVE BOARD */}
                     {draftShow && draftAssignments && (
@@ -17332,7 +17334,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             <button
                               type="button"
                               onClick={runAutoScheduler}
-                              className="bg-slate-800 hover:bg-slate-755 text-slate-100 font-bold text-[10.5px] py-1.5 px-3 rounded-xl flex items-center gap-1 cursor-pointer transition-all border border-slate-700"
+                              className="bg-slate-800 hover:bg-slate-700 text-slate-100 font-bold text-[10.5px] py-1.5 px-3 rounded-xl flex items-center gap-1 cursor-pointer transition-all border border-slate-700"
                             >
                               🔄 بازنمایی و تولید مجدد
                             </button>
@@ -17353,7 +17355,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         {draftProposals.length > 0 && (
                           <div className="bg-slate-900 border border-indigo-950 p-3.5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-right" dir="rtl">
                             <div className="space-y-1">
-                              <label htmlFor="proposal-select" className="text-xs font-black text-indigo-305 flex items-center gap-1">
+                              <label htmlFor="proposal-select" className="text-xs font-black text-indigo-300 flex items-center gap-1">
                                 📋 گزینش سناریوی پیشنهادی شیفت‌بندی هوشمند:
                               </label>
                               <p className="text-[10px] text-slate-400">
@@ -17385,9 +17387,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           {WEEKDAYS.map(day => {
                             const dayAssigns = draftAssignments.filter(a => a.dayName === day);
                             return (
-                              <div key={day} className="bg-slate-900/60 border border-slate-850 p-3.5 rounded-2xl space-y-3">
-                                <div className="flex items-center justify-between border-b border-slate-850 pb-2">
-                                  <span className="text-xs font-black text-white bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-850">{day}</span>
+                              <div key={day} className="bg-slate-900/60 border border-slate-800 p-3.5 rounded-2xl space-y-3">
+                                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                                  <span className="text-xs font-black text-white bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800">{day}</span>
                                   <span className="text-[9.5px] font-mono text-slate-500 font-semibold">
                                     تعداد تخصیص: {dayAssigns.filter(a => !a.isPlaceholder).length} نفر
                                   </span>
@@ -17412,10 +17414,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                             const surplusCount = secAssigns.filter(a => a.isSurplus).length;
 
                                             return (
-                                              <div key={sec.id} className={`border p-2 rounded-xl bg-slate-950/20 space-y-1.5 transition-all ${surplusCount > 0 ? 'border-amber-500/30 bg-amber-955/5' : 'border-slate-850/60'}`}>
-                                                <div className="flex justify-between items-center text-[10px] font-bold text-slate-350">
+                                              <div key={sec.id} className={`border p-2 rounded-xl bg-slate-950/20 space-y-1.5 transition-all ${surplusCount > 0 ? 'border-amber-500/30 bg-amber-950/5' : 'border-slate-800/60'}`}>
+                                                <div className="flex justify-between items-center text-[10px] font-bold text-slate-300">
                                                   <span className="flex items-center gap-1.5">
-                                                    بخش: <strong className="text-rose-450">{sec.name}</strong>
+                                                    بخش: <strong className="text-rose-400">{sec.name}</strong>
                                                     {surplusCount > 0 && (
                                                       <span className="px-1.5 py-0.5 bg-amber-500/10 text-amber-300 border border-amber-500/25 text-[8.5px] rounded-md font-black animate-pulse">⭐ {surplusCount} مازاد</span>
                                                     )}
@@ -17499,7 +17501,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                                                 <button
                                                                   type="button"
                                                                   onClick={() => setSwappingAssignId(assign.id)}
-                                                                  className="px-1 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-350 rounded border border-slate-700 text-[8.5px] font-bold cursor-pointer transition-all"
+                                                                  className="px-1 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded border border-slate-700 text-[8.5px] font-bold cursor-pointer transition-all"
                                                                   title="جابجایی این نیرو با یک نیروی هم‌تخصص در همین روز"
                                                                 >
                                                                   ⇅ جابجایی
@@ -17537,7 +17539,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     )}
                     
                     {/* Visual Tab controller for Jalali Weekdays */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-850 pb-3 gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-3 gap-3">
                       <div>
                         <h3 className="text-xs font-black text-white flex items-center gap-1.5">
                           <span className="p-1.5 bg-rose-500/10 rounded-lg text-rose-500">
@@ -17560,7 +17562,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         </button>
 
                         {/* Per-Month Excel Import */}
-                        <label className="text-[10.5px] bg-slate-800 hover:bg-slate-750 border border-slate-700 hover:border-slate-600 text-slate-200 font-bold py-1.5 px-3 rounded-xl flex items-center justify-center gap-1 transition-all hover:text-white cursor-pointer" title={`بازیابی شیفت‌بندی ماه ${curMonthName} از اکسل`}>
+                        <label className="text-[10.5px] bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-slate-600 text-slate-200 font-bold py-1.5 px-3 rounded-xl flex items-center justify-center gap-1 transition-all hover:text-white cursor-pointer" title={`بازیابی شیفت‌بندی ماه ${curMonthName} از اکسل`}>
                           <Download className="h-3.5 w-3.5" /> بازیابی اکسل ({curMonthName})
                           <input
                             type="file"
@@ -17626,12 +17628,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             className={`flex-grow md:flex-initial px-3 py-1.5 text-[11px] font-extrabold rounded-lg transition-all cursor-pointer ${
                               active 
                                 ? 'bg-rose-600 text-white shadow' 
-                                : 'text-slate-450 hover:text-white hover:bg-slate-900'
+                                : 'text-slate-400 hover:text-white hover:bg-slate-900'
                             }`}
                           >
                             {day}
                             {count > 0 && (
-                              <span className={`mr-1 px-1 py-0.5 rounded-full text-[8.5px] font-mono font-bold ${active ? 'bg-white text-rose-600' : 'bg-slate-850 text-slate-450'}`}>
+                              <span className={`mr-1 px-1 py-0.5 rounded-full text-[8.5px] font-mono font-bold ${active ? 'bg-white text-rose-600' : 'bg-slate-800 text-slate-400'}`}>
                                 {count}
                               </span>
                             )}
@@ -17685,11 +17687,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                          isViolated 
                                            ? 'bg-rose-950/10 border-rose-500/50 shadow-inner' 
                                            : matchedAssigns.some(a => a.isSurplus)
-                                           ? 'bg-amber-955/10 border-amber-500/40 shadow-sm'
-                                           : 'bg-slate-900/60 border-slate-850'
+                                           ? 'bg-amber-950/10 border-amber-500/40 shadow-sm'
+                                           : 'bg-slate-900/60 border-slate-800'
                                        }`}>
                                          <div className="space-y-2.5">
-                                           <div className="flex justify-between items-center bg-slate-955 border border-slate-850 p-1.5 rounded-lg">
+                                           <div className="flex justify-between items-center bg-slate-950 border border-slate-800 p-1.5 rounded-lg">
                                              <span className="text-[10.5px] font-extrabold text-[#be123c] font-sans flex items-center gap-1.5 flex-wrap">
                                                <span>{sec.name}</span>
                                                {sec.startTime && sec.endTime && (
@@ -17706,7 +17708,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                                            {/* Violation Warning Tag */}
                                            {isViolated && (
-                                             <div className="p-1.5 bg-rose-500/10 border border-rose-500/20 text-rose-450 rounded-lg text-[9px] font-bold text-center leading-relaxed">
+                                             <div className="p-1.5 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-lg text-[9px] font-bold text-center leading-relaxed">
                                                ⚠️ هشدار: تعداد نیرو کمتر از حداقل مجاز ({presentCount} از {sec.minStaff} نفر)
                                              </div>
                                            )}
@@ -17718,7 +17720,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                                const subObj = a.substitutedEmployeeCode ? personnel.find(p => p.employeeCode === a.substitutedEmployeeCode) : null;
 
                                                return (
-                                                 <div key={a.id} className={`p-2 rounded-lg border flex flex-col gap-1.5 text-xs animate-scaleIn ${a.isSurplus ? 'bg-amber-955/20 border-amber-600/30' : 'bg-slate-950/60 border-slate-800'}`}>
+                                                 <div key={a.id} className={`p-2 rounded-lg border flex flex-col gap-1.5 text-xs animate-scaleIn ${a.isSurplus ? 'bg-amber-950/20 border-amber-600/30' : 'bg-slate-950/60 border-slate-800'}`}>
                                                    <div className="flex items-center justify-between font-sans">
                                                      <div>
                                                        <div className="flex items-center gap-1.5">
@@ -17737,7 +17739,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                                      <button
                                                        type="button"
                                                        onClick={() => handleRemoveAssignment(a.id)}
-                                                       className="text-[9px] text-rose-450 p-1 bg-rose-950/15 border border-rose-900/30 rounded font-bold hover:bg-rose-950/45 cursor-pointer"
+                                                       className="text-[9px] text-rose-400 p-1 bg-rose-950/15 border border-rose-900/30 rounded font-bold hover:bg-rose-950/45 cursor-pointer"
                                                        title="حذف از شیفت"
                                                      >
                                                        حذف
@@ -17745,16 +17747,16 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                                    </div>
 
                                                    {/* Status indicators and Leave substitute button */}
-                                                   <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-850 mt-1">
+                                                   <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-800 mt-1">
                                                      {a.substitutedEmployeeCode ? (
                                                        <div className="w-full flex justify-between items-center gap-1">
-                                                         <span className="text-[8.5px] bg-red-955 text-red-400 border border-red-900/40 px-1.5 py-0.5 rounded font-black leading-tight">
+                                                         <span className="text-[8.5px] bg-red-950 text-red-400 border border-red-900/40 px-1.5 py-0.5 rounded font-black leading-tight">
                                                            [مرخصی] جانشین: {subObj?.fullName || 'نامشخص'}
                                                          </span>
                                                          <button
                                                            type="button"
                                                            onClick={() => handleCancelLeave(a.id)}
-                                                           className="text-[8px] bg-slate-800 text-slate-350 font-extrabold px-1.5 py-0.5 rounded border border-slate-700 hover:bg-slate-700 cursor-pointer"
+                                                           className="text-[8px] bg-slate-800 text-slate-300 font-extrabold px-1.5 py-0.5 rounded border border-slate-700 hover:bg-slate-700 cursor-pointer"
                                                          >
                                                            لغو
                                                          </button>
@@ -17787,7 +17789,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                          {/* Add Worker Form Trigger */}
                                          <div className="pt-2">
                                            {isAdding ? (
-                                             <div className="space-y-1.5 bg-slate-955 p-2 rounded-lg border border-slate-800 animate-scaleIn">
+                                             <div className="space-y-1.5 bg-slate-950 p-2 rounded-lg border border-slate-800 animate-scaleIn">
                                                <SearchableSelect
                                                  variant="dark"
                                                  value={addingEmpCode}
@@ -17864,8 +17866,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 const capablePersonnel = personnel.filter(p => isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth)) && p.employeeCode !== assign.employeeCode && isCapable(p, assign.deptId));
                 
                 return (
-                  <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xs p-4 font-sans text-right" dir="rtl">
-                    <div className="bg-slate-900 border border-slate-850 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 animate-scaleIn text-slate-100">
+                  <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 font-sans text-right" dir="rtl">
+                    <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 animate-scaleIn text-slate-100 max-h-[90vh] overflow-y-auto">
                       <div>
                         <h3 className="text-base font-extrabold text-white flex items-center gap-2">
                            <span className="p-1.5 bg-rose-500/10 rounded-lg text-rose-500 text-xs">📅</span>
@@ -17909,7 +17911,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               setLeaveAssignmentId(null);
                               setSubstituteEmpCode('');
                             }}
-                            className="px-4 py-2 bg-slate-800 hover:bg-slate-755 text-zinc-350 text-xs rounded-xl font-bold cursor-pointer transition-all border border-slate-700"
+                            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-zinc-300 text-xs rounded-xl font-bold cursor-pointer transition-all border border-slate-700"
                           >
                             انصراف
                           </button>
@@ -17981,15 +17983,15 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   
                   {/* Reports Grid Header */}
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-                    <div className="p-4 bg-slate-950 border border-slate-850 rounded-2xl text-right shadow-sm min-w-0">
+                    <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl text-right shadow-sm min-w-0">
                       <span className="block text-[11px] font-bold text-slate-400">مجموع تعداد کارگران حقوق بگیر</span>
                       <strong className="block text-xs sm:text-sm font-extrabold text-white mt-1.5 font-mono tabular-nums tracking-tight">{toPersianDigits(reportGrandTotals.empCount)} <span className="text-[10px] font-sans font-bold text-slate-400">نفر</span></strong>
                     </div>
-                    <div className="p-4 bg-slate-950 border border-slate-850 rounded-2xl text-right shadow-sm min-w-0">
+                    <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl text-right shadow-sm min-w-0">
                       <span className="block text-[11px] font-bold text-slate-400">حقوق ناخالص متمم پرداختنی</span>
                       <strong className="block text-xs sm:text-sm font-extrabold text-emerald-400 mt-1.5 font-mono tabular-nums tracking-tight break-words">{formatWithCommas(reportGrandTotals.paySum)} <span className="text-[10px] font-sans font-bold text-slate-400">ریال</span></strong>
                     </div>
-                    <div className="p-4 bg-slate-950 border border-slate-850 rounded-2xl text-right shadow-sm min-w-0">
+                    <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl text-right shadow-sm min-w-0">
                       <span className="block text-[11px] font-bold text-slate-400">حق بیمه قانونی تأمین اجتماعی (۲۳٪)</span>
                       <strong className="block text-xs sm:text-sm font-extrabold text-amber-400 mt-1.5 font-mono tabular-nums tracking-tight break-words">{formatWithCommas(reportGrandTotals.insSum)} <span className="text-[10px] font-sans font-bold text-slate-400">ریال</span></strong>
                     </div>
@@ -18024,7 +18026,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             <th className="px-4 py-3 font-semibold text-slate-300 text-center">درصد سهم انبار</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-850">
+                        <tbody className="divide-y divide-slate-800">
                           {departmentAllocationReport.map(r => {
                             const ratio = reportGrandTotals.grandSum > 0 ? (r.totalWagesCost / reportGrandTotals.grandSum * 100) : 0;
                             return (
@@ -18059,7 +18061,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                 </div>
               ) : (
-                <div className="bg-slate-950 border border-slate-850 rounded-3xl p-8 text-center text-slate-300 space-y-4 font-sans shadow-inner">
+                <div className="bg-slate-950 border border-slate-800 rounded-3xl p-8 text-center text-slate-300 space-y-4 font-sans shadow-inner">
                   <div className="p-4 bg-amber-500/10 text-amber-400 rounded-full w-14 h-14 flex items-center justify-center mx-auto border border-amber-500/20">
                     <AlertTriangle className="h-6 w-6" />
                   </div>
@@ -18172,7 +18174,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
               {calcSubSection === 'attendance_perf' ? (
                 <>
-                  <div className="bg-slate-950 border border-slate-850 rounded-3xl p-6 shadow-xl space-y-6" dir="rtl">
+                  <div className="bg-slate-950 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-6" dir="rtl">
                     <div className="flex justify-between items-center flex-wrap gap-4">
                       <div className="space-y-0.5 text-right">
                         <h4 className="text-sm font-black text-slate-100">جدول کارنامه عملکرد حضور و غیاب پرسنل</h4>
@@ -18202,7 +18204,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         <button
                           type="button"
                           onClick={exportAttendancePerformanceCSV}
-                          className="text-xs font-bold bg-slate-900 text-slate-300 border border-slate-800 p-2.5 px-3 rounded-xl hover:bg-slate-850 flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                          className="text-xs font-bold bg-slate-900 text-slate-300 border border-slate-800 p-2.5 px-3 rounded-xl hover:bg-slate-800 flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
                           title="دانلود خروجی متنی CSV"
                         >
                           <Download className="h-4 w-4 text-slate-400" /> دانلود CSV
@@ -18275,7 +18277,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             <th className="px-2 py-1.5 font-bold text-center border-l bg-teal-50/50 text-teal-800 font-black">مانده مرخصی</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-250 text-slate-800 font-medium whitespace-nowrap text-[11px] bg-white">
+                        <tbody className="divide-y divide-slate-300 text-slate-800 font-medium whitespace-nowrap text-[11px] bg-white">
                           {activeAttendancePerfRows.length === 0 ? (
                             <tr>
                               <td colSpan={27} className="text-center p-8 text-slate-400 font-bold">هیچ پرسنل فعالی در این ماه یافت نشد یا داده‌ای ثبت نگردیده است.</td>
@@ -18287,7 +18289,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 <tr 
                                   key={row.employee.id} 
                                   onClick={() => setSelectedEvalEmpCode(row.employee.employeeCode)}
-                                  className={`transition-all cursor-pointer divide-x divide-slate-150 ${
+                                  className={`transition-all cursor-pointer divide-x divide-slate-200 ${
                                     selectedEvalEmpCode === row.employee.employeeCode
                                       ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
                                       : isWarning 
@@ -18436,7 +18438,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         </tbody>
                         {attendancePerfTotals && (
                             <tfoot className="bg-slate-100 text-slate-900 font-extrabold font-mono text-[10px] divide-y divide-slate-300 border-t-2 border-slate-400">
-                              <tr className="divide-x divide-slate-250">
+                              <tr className="divide-x divide-slate-300">
                                 <td colSpan={3} className="px-2 py-2.5 text-center font-sans font-black bg-slate-200 border-l text-xs">
                                   سرجمع کل کارگاه ({toPersianDigits(attendancePerfTotals.count)} نفر)
                                 </td>
@@ -18472,7 +18474,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   </div>
                   </>
                 ) : (
-                <div className="bg-slate-950 border border-slate-850 rounded-3xl p-6 shadow-xl space-y-6" dir="rtl">
+                <div className="bg-slate-950 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-6" dir="rtl">
 
 
                   {/* Summary Dashboard Cards */}
@@ -18573,7 +18575,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       <button
                         type="button"
                         onClick={exportSalaryCalculationsCSV}
-                        className="text-xs font-bold bg-slate-900 text-slate-300 border border-slate-800 p-2.5 px-3 rounded-xl hover:bg-slate-850 flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
+                        className="text-xs font-bold bg-slate-900 text-slate-300 border border-slate-800 p-2.5 px-3 rounded-xl hover:bg-slate-800 flex items-center gap-1.5 shadow-xs cursor-pointer transition-all"
                         title="دانلود خروجی متنی CSV"
                       >
                         <Download className="h-4 w-4 text-slate-400" /> دانلود CSV
@@ -18633,9 +18635,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <th colSpan={2} className="px-2 py-1.5 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">امور مالیاتی</th>
                           
                           <th rowSpan={2} className="px-2 py-3 font-extrabold text-center border-l border-b border-slate-200 bg-slate-100 text-slate-800">بیمه تکمیلی</th>
-                          <th rowSpan={2} className="px-3 py-3 font-black text-center border-l border-b border-slate-250 bg-slate-100 text-slate-800 text-xs">جمع کسورات</th>
-                          <th rowSpan={2} className="px-4 py-3 font-black text-left border-l border-b border-slate-250 bg-emerald-600 text-white text-xs">خالص پرداختی نهایی</th>
-                          <th rowSpan={2} className="px-3 py-3 font-black text-center border-b border-slate-250 bg-slate-200 text-slate-900 text-xs">فیش رسمی</th>
+                          <th rowSpan={2} className="px-3 py-3 font-black text-center border-l border-b border-slate-300 bg-slate-100 text-slate-800 text-xs">جمع کسورات</th>
+                          <th rowSpan={2} className="px-4 py-3 font-black text-left border-l border-b border-slate-300 bg-emerald-600 text-white text-xs">خالص پرداختی نهایی</th>
+                          <th rowSpan={2} className="px-3 py-3 font-black text-center border-b border-slate-300 bg-slate-200 text-slate-900 text-xs">فیش رسمی</th>
                         </tr>
                         <tr className="divide-x divide-slate-200">
                           {/* Group 1 Subheaders */}
@@ -18685,7 +18687,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <th className="px-2 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800 font-black">مالیات کارگر</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-250 text-slate-800 font-medium whitespace-nowrap text-[11px]">
+                      <tbody className="divide-y divide-slate-300 text-slate-800 font-medium whitespace-nowrap text-[11px]">
                         {(isMonthLocked && monthlyRegisteredPayrollItems.length > 0) ? (
                             monthlyRegisteredPayrollItems.map((item, idx) => {
                               const emp = personnelByCodeMap.get(item.employeeCode) || {
@@ -18714,7 +18716,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 <tr 
                                   key={item.id || idx} 
                                   onClick={() => setSelectedPayrollRowEmpCode(item.employeeCode)}
-                                  className={`transition-all cursor-pointer divide-x divide-slate-150 ${
+                                  className={`transition-all cursor-pointer divide-x divide-slate-200 ${
                                     selectedPayrollRowEmpCode === item.employeeCode
                                       ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
                                       : 'hover:bg-slate-50 bg-emerald-50/10'
@@ -18907,7 +18909,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             <tr 
                               key={row.employee.id} 
                               onClick={() => setSelectedPayrollRowEmpCode(row.employee.employeeCode)}
-                              className={`transition-all cursor-pointer divide-x divide-slate-150 ${
+                              className={`transition-all cursor-pointer divide-x divide-slate-200 ${
                                 selectedPayrollRowEmpCode === row.employee.employeeCode
                                   ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
                                   : 'hover:bg-slate-50 bg-white'
@@ -19186,7 +19188,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       </tbody>
                       {/* TABLE FOOTER SHOWING SUM OF ALL COLUMNS FOR LOCKED MONTH */}
                       {lockedPayrollTotals && (
-                        <tfoot className="bg-slate-200 !text-black font-black border-t-2 border-slate-350 whitespace-nowrap text-[10px]">
+                        <tfoot className="bg-slate-200 !text-black font-black border-t-2 border-slate-300 whitespace-nowrap text-[10px]">
                           <tr className="divide-x divide-slate-300 !text-black">
                             <td colSpan={5} className="px-2 py-3 text-center font-black bg-slate-300 !text-black">
                               مجموع کل ثبت‌شده ({toPersianDigits(lockedPayrollTotals.count)} نفر):
@@ -19233,7 +19235,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                       {/* TABLE FOOTER SHOWING SUM OF ALL COLUMNS FOR ACTIVE RECALCULATION */}
                       {activePayrollTotals && (
-                        <tfoot className="bg-slate-200 !text-black font-black border-t-2 border-slate-350 whitespace-nowrap text-[10px]">
+                        <tfoot className="bg-slate-200 !text-black font-black border-t-2 border-slate-300 whitespace-nowrap text-[10px]">
                           <tr className="divide-x divide-slate-300 !text-black">
                             <td colSpan={5} className="px-2 py-3 text-center font-black bg-slate-300 !text-black">مجموع کل ستون‌ها:</td>
                             <td className="px-2 py-3 text-center font-mono bg-sky-100 !text-black">{toPersianDigits(formatMinutesToHMHelper(activePayrollTotals.sumWorkedMinutes))}</td>
@@ -19286,7 +19288,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     const totalWorkedMinDisplay = isShowingLocked ? lockedPayrollTotals!.sumWorkedMin : (activePayrollTotals?.sumWorkedMinutes || 0);
 
                     return (
-                    <div className="bg-slate-950 border border-slate-850 rounded-2xl p-4 flex flex-col md:flex-row justify-between items-center gap-4 text-xs font-bold text-slate-300 text-right">
+                    <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row justify-between items-center gap-4 text-xs font-bold text-slate-300 text-right">
                       <div className="flex items-center gap-2">
                         <span className="w-3.5 h-3.5 bg-emerald-600 rounded-md"></span>
                         <span>
@@ -21470,7 +21472,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   importAccept=".xlsx,.xls,.csv"
                   onExportExcel={async () => {
                     if (filteredContracts.length === 0) {
-                      alert('هیچ قراردادی برای خروجی اکسل یافت نشد.');
+                      feedback.error('هیچ قراردادی برای خروجی اکسل یافت نشد.');
                       return;
                     }
                     const depTag = contractDepartureFilter === 'departed_only'
@@ -21691,7 +21693,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
               return (
                 <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 animate-scaleIn shadow-xl">
-                  <div className="flex items-center justify-between border-b border-slate-850 pb-3">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                     <div>
                       <h4 className="text-xs font-black text-emerald-400 uppercase tracking-widest border-r-4 border-emerald-500 pr-2">
                         تنظیمات صدور دسته‌جمعی قراردادها جهت کلیه پرسنل
@@ -21745,7 +21747,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         placeholder="محاسبه خودکار..."
                         value={batchDurationMonths ? `${toPersianDigits(batchDurationMonths)} ماه` : ''}
                         readOnly
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-emerald-450 font-extrabold focus:outline-none transition-colors font-mono text-center font-bold"
+                        className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-emerald-400 font-extrabold focus:outline-none transition-colors font-mono text-center font-bold"
                       />
                     </div>
                   </div>
@@ -22150,7 +22152,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       <div className={`p-2 rounded-xl border ${
                         conIsActive 
                           ? 'bg-emerald-500/20 border-emerald-500/30 text-emerald-400' 
-                          : 'bg-slate-800 border-slate-750 text-slate-400'
+                          : 'bg-slate-800 border-slate-700 text-slate-400'
                       }`}>
                         <FileCheck className="h-5 w-5" />
                       </div>
@@ -22201,7 +22203,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     );
                     if (priorContracts.length === 0) return null;
                     return (
-                      <div className="mt-2.5 pt-2 border-t border-slate-850 flex items-center gap-1.5 text-[10.5px] text-amber-400">
+                      <div className="mt-2.5 pt-2 border-t border-slate-800 flex items-center gap-1.5 text-[10.5px] text-amber-400">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                         <span>
                           این پرسنل دارای {toPersianDigits(priorContracts.length)} قرارداد در سیستم است. با ثبت این قرارداد جدید، آخرین قرارداد به عنوان قرارداد فعال منظور و قرارداد قبلی غیرفعال می‌شود.
@@ -22267,7 +22269,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       onChange={(e) => setConEmployeeCode(toEnglishDigits(e.target.value).trim())}
                       placeholder="کد پرسنلی (مثلاً 1001)..."
                       disabled={!selContractEmpCode}
-                      className="w-full bg-slate-900 border border-slate-750 focus:border-amber-500 rounded-xl px-3 py-1.5 text-xs text-white font-mono text-center tracking-wider transition-all disabled:opacity-50"
+                      className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-1.5 text-xs text-white font-mono text-center tracking-wider transition-all disabled:opacity-50"
                     />
                     <p className="text-[9px] text-slate-400 leading-normal">
                       💡 با ویرایش کد پرسنلی در این فرم، کلید اصلی پرسنل در پرونده، قراردادها، تخصیص بخش‌ها، سوابق ورود و خروج حضور و غیاب و فیش‌های حقوقی اصلاح می‌گردد.
@@ -22781,7 +22783,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       placeholder="محاسبه خودکار..."
                       value={conDurationMonths ? `${toPersianDigits(conDurationMonths)} ماه` : ''}
                       readOnly
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-emerald-450 font-extrabold focus:outline-none transition-colors font-mono text-center"
+                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-emerald-400 font-extrabold focus:outline-none transition-colors font-mono text-center"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -22798,7 +22800,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                 {selectedEmployee?.isDailyWage && (
                   <div className="bg-rose-500/5 p-4 rounded-xl border border-rose-500/10 space-y-2">
-                    <label className="text-[10.5px] font-black text-rose-450 block">مقدار حقوق روزانه روزمزد (ریال):</label>
+                    <label className="text-[10.5px] font-black text-rose-400 block">مقدار حقوق روزانه روزمزد (ریال):</label>
                     <input
                       type="text"
                       placeholder="مثلاً ۶,۰۰۰,۰۰۰"
@@ -23583,7 +23585,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           </div>
                         </div>
                       </div>
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-slate-350">
+                      <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-slate-300">
                         <div className="flex justify-between items-center bg-slate-900/40 p-1.5 rounded border border-slate-800/30">
                           <span>حقوق پایه ماهانه:</span>
                           <span className="font-bold text-white font-mono text-[9px]">{toPersianDigits(formatWithCommas(dispBaseSalary))} ریال</span>
@@ -23667,7 +23669,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <span className="font-bold text-white font-mono text-[10.5px]">{toPersianDigits(formatWithCommas(grossWithAccruals - calWorkerPremium))} ریال</span>
                         </div>
                         <div className="flex justify-between items-center bg-slate-900/60 p-2 rounded border border-slate-800/40">
-                          <span className="font-semibold text-emerald-450">جمع خالص قابل پرداخت (با احتساب عیدی و سنوات پایان خدمت و کسر بیمه سهم کارگر و بیمه تکمیلی):</span>
+                          <span className="font-semibold text-emerald-400">جمع خالص قابل پرداخت (با احتساب عیدی و سنوات پایان خدمت و کسر بیمه سهم کارگر و بیمه تکمیلی):</span>
                           <span className="font-bold text-emerald-400 font-mono text-[10.5px]">{toPersianDigits(formatWithCommas(netWithAccruals))} ریال</span>
                         </div>
                         <div className="flex flex-col gap-1 bg-emerald-950/20 p-2.5 rounded-xl border border-emerald-500/20 mt-1">
@@ -23779,7 +23781,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <div className="p-4">
 
                 {filteredContracts.length === 0 ? (
-                  <div className="text-center py-12 bg-slate-950/40 rounded-2xl border border-slate-850/60 text-slate-500">
+                  <div className="text-center py-12 bg-slate-950/40 rounded-2xl border border-slate-800/60 text-slate-500">
                     <FileCheck className="h-10 w-10 text-slate-600 mx-auto mb-2 opacity-30" />
                     <span className="text-xs block font-bold">هیچ قرارداد مکتوبی برای پرسنل در این دوره به ثبت نرسیده است.</span>
                     <span className="text-[10px] block opacity-80 mt-1">از فرم بالا برای ثبت اولین قرارداد پرسنلی کارگر استفاده کنید.</span>
@@ -23814,7 +23816,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <th className="font-extrabold pb-2.5 text-center">عملیات جاری</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-850">
+                      <tbody className="divide-y divide-slate-800">
                         {filteredContracts.map((c, idx) => {
                           const emp = activeEmployees.find(e => e.employeeCode === c.employeeCode) || db.personnel.find(e => e.employeeCode === c.employeeCode);
                           const empName = emp ? (emp.fullName || `${emp.firstName || ''} ${emp.lastName || ''}`) : 'پرسنل حذف شده';
@@ -23842,7 +23844,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   </td>
                                 </tr>
                               )}
-                              <tr className={`hover:bg-slate-850/30 transition-colors group ${!isCurrentlyActive ? 'opacity-75' : ''} ${isSelectedRow ? 'bg-rose-950/20' : ''}`}>
+                              <tr className={`hover:bg-slate-800/30 transition-colors group ${!isCurrentlyActive ? 'opacity-75' : ''} ${isSelectedRow ? 'bg-rose-950/20' : ''}`}>
                                 <td className="py-3 text-center print:hidden">
                                   <button
                                     type="button"
@@ -23894,7 +23896,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black border transition-all cursor-pointer ${
                                     isCurrentlyActive
                                       ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/25 shadow-xs'
-                                      : 'bg-slate-800/80 text-slate-400 border-slate-750 hover:bg-slate-750 hover:text-slate-200'
+                                      : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:bg-slate-700 hover:text-slate-200'
                                   }`}
                                 >
                                   {isCurrentlyActive ? (
@@ -23939,7 +23941,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                         setContractModalEmployee(emp);
                                         setContractModalContractData(c);
                                       } else {
-                                        alert('متاسفانه پرونده اصلی این پرسنل یافت نشد.');
+                                        feedback.error('متاسفانه پرونده اصلی این پرسنل یافت نشد.');
                                       }
                                     }}
                                     className="bg-emerald-600/10 hover:bg-emerald-600 text-emerald-400 hover:text-white p-1.5 rounded-lg border border-emerald-500/20 transition-all cursor-pointer"
@@ -24034,7 +24036,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                 return (
                   <div
-                    className="fixed inset-0 z-[9998] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 font-sans"
+                    className="fixed inset-0 overflow-y-auto z-[90] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 font-sans"
                     dir="rtl"
                     onClick={() => setShowUncontractedModal(false)}
                   >
@@ -24398,7 +24400,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       })()}
 
       {showContractSettings && (
-        <div className="fixed inset-0 z-[200] flex items-start sm:items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4 font-sans overflow-y-auto" dir="rtl">
+        <div className="fixed inset-0 z-[200] flex items-start sm:items-center justify-center bg-slate-950/70 backdrop-blur-sm p-3 sm:p-4 font-sans overflow-y-auto" dir="rtl">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-4xl w-full shadow-2xl text-right animate-scaleIn my-auto max-h-[calc(100dvh-2rem)] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4">
               <div className="flex items-center gap-2">
@@ -24415,7 +24417,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               <button
                 type="button"
                 onClick={() => setShowContractSettings(false)}
-                className="text-slate-400 hover:text-white bg-slate-850 hover:bg-slate-800 p-2 rounded-xl transition-all cursor-pointer"
+                className="text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-800 p-2 rounded-xl transition-all cursor-pointer"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -24492,7 +24494,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-[11px] leading-relaxed text-slate-100 focus:outline-none focus:border-amber-500 transition-colors font-sans"
                   placeholder="نوشته‌های عمومی مشخصات پرسنل را در اینجا بنویسید..."
                 />
-                <div className="bg-slate-950/50 p-2.5 rounded-lg border border-slate-850 text-[10px] leading-5 text-slate-400 space-y-1 text-justify">
+                <div className="bg-slate-950/50 p-2.5 rounded-lg border border-slate-800 text-[10px] leading-5 text-slate-400 space-y-1 text-justify">
                   <p className="font-bold text-slate-300">راهنما و کلیدهای هوشمند قابل استفاده در متن فوق:</p>
                   <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9.5px]">
                     <span><code className="text-amber-500 bg-slate-900 px-1 py-0.5 rounded">[نام]</code>: نام کامل</span>
@@ -24532,7 +24534,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               <button
                 type="button"
                 onClick={handleResetContractTemplateText}
-                className="px-3 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 text-[10.5px] font-bold rounded-xl border border-slate-700 transition-all cursor-pointer"
+                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10.5px] font-bold rounded-xl border border-slate-700 transition-all cursor-pointer"
               >
                 بازنشانی به متن پیش‌فرض کارگاه
               </button>
@@ -24541,7 +24543,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <button
                   type="button"
                   onClick={() => setShowContractSettings(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 text-[11px] font-bold rounded-xl border border-slate-700 transition-all cursor-pointer"
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold rounded-xl border border-slate-700 transition-all cursor-pointer"
                 >
                   انصراف
                 </button>
@@ -24563,8 +24565,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       )}
 
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 font-sans" dir="rtl">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 font-sans" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn max-h-[90vh] overflow-y-auto">
             <h3 className="text-base font-extrabold text-slate-100 flex items-center gap-2 mb-2">
               <span className="text-rose-500 text-xl font-bold">⚠️</span>
               {confirmModal.title}
@@ -24858,7 +24860,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         return (
           <div
             id="contract-print-portal"
-            className="fixed inset-0 z-[200] flex items-start justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto print:static print:inset-auto print:block print:bg-white print:p-0 print:overflow-visible"
+            className="fixed inset-0 z-[200] flex items-start justify-center bg-slate-950/70 backdrop-blur-sm p-3 sm:p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto print:static print:inset-auto print:block print:bg-white print:p-0 print:overflow-visible"
             dir="rtl"
           >
             <style>{`
@@ -24923,14 +24925,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               <button
                 type="button"
                 onClick={closeContractModal}
-                className="text-slate-400 hover:text-white p-1 rounded-xl bg-slate-850 hover:bg-slate-800 border border-slate-800 cursor-pointer transition-all"
+                className="text-slate-400 hover:text-white p-1 rounded-xl bg-slate-800 hover:bg-slate-800 border border-slate-800 cursor-pointer transition-all"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {/* Print & Action Buttons Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 bg-slate-950/65 p-3.5 rounded-2xl border border-slate-850 print-hidden-element print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 bg-slate-950/65 p-3.5 rounded-2xl border border-slate-800 print-hidden-element print:hidden">
               <div className="flex flex-wrap gap-2.5 items-center">
                 <button
                   type="button"
@@ -24987,7 +24989,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <button
                   type="button"
                   onClick={closeContractModal}
-                  className="bg-slate-800 hover:bg-slate-755 text-slate-350 text-xs font-bold px-4 py-2.5 rounded-xl transition-all border border-slate-700 cursor-pointer"
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold px-4 py-2.5 rounded-xl transition-all border border-slate-700 cursor-pointer"
                 >
                   انصراف و خروج
                 </button>
@@ -25446,7 +25448,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               <button
                 type="button"
                 onClick={closeContractModal}
-                className="px-4 py-1.5 bg-slate-800 hover:bg-slate-755 text-white rounded-lg font-bold cursor-pointer border border-slate-750 transition-colors"
+                className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-bold cursor-pointer border border-slate-700 transition-colors"
               >
                 بستن پنجره
               </button>
@@ -25493,12 +25495,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       {/* Quick Departure Declaration / Edit Modal from Payroll Calculation Table */}
       {departureModalState && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn font-sans"
+          className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fadeIn font-sans"
           dir="rtl"
           onClick={() => setDepartureModalState(null)}
         >
           <div
-            className="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden text-right"
+            className="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden text-right max-h-[90vh]"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
@@ -25659,11 +25661,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
       {/* 12-Month Annual Payroll Summary Modal */}
       {showYearlySummaryModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fadeIn" dir="rtl">
           <div className="bg-slate-950 border border-slate-800 rounded-3xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             
             {/* Modal Header */}
-            <div className="p-6 border-b border-slate-850 flex items-center justify-between bg-slate-900/60">
+            <div className="p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/60">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-2xl shrink-0">
                   <FileSpreadsheet className="h-6 w-6" />
@@ -25687,9 +25689,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
             {/* Modal Content - Table */}
             <div className="p-6 overflow-y-auto space-y-4">
-              <div className="border border-slate-850 rounded-2xl overflow-hidden shadow-inner">
+              <div className="border border-slate-800 rounded-2xl overflow-hidden shadow-inner">
                 <table className="w-full text-right text-xs">
-                  <thead className="bg-slate-900 text-slate-300 border-b border-slate-850 font-bold">
+                  <thead className="bg-slate-900 text-slate-300 border-b border-slate-800 font-bold">
                     <tr>
                       <th className="p-3 text-center w-12">#</th>
                       <th className="p-3">ماه کاری</th>
@@ -25701,7 +25703,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       <th className="p-3 text-center w-28">عملیات</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-850/60">
+                  <tbody className="divide-y divide-slate-800/60">
                     {PERSIAN_MONTHS_NAMES.map((mName, idx) => {
                       const mNum = idx + 1;
                       const reg = (db.payrollPeriods || []).find(
@@ -25771,7 +25773,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     const totalCost = allRegistered.reduce((sum, r) => sum + (r.totalCost || 0), 0);
 
                     return (
-                      <tfoot className="bg-slate-900 border-t-2 border-slate-750 font-black">
+                      <tfoot className="bg-slate-900 border-t-2 border-slate-700 font-black">
                         <tr>
                           <td colSpan={3} className="p-3.5 text-center text-slate-200 font-black">
                             مجموع کل سالانه ({toPersianDigits(allRegistered.length)} ماه ثبت شده):
@@ -25798,7 +25800,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
 
             {/* Modal Footer */}
-            <div className="p-4 border-t border-slate-850 flex items-center justify-between bg-slate-900/40 text-xs">
+            <div className="p-4 border-t border-slate-800 flex items-center justify-between bg-slate-900/40 text-xs">
               <span className="text-slate-400">
                 جهت ثبت یا ویرایش هر ماه، روی دکمه «ورود به این ماه» کلیک فرمایید.
               </span>

@@ -324,7 +324,7 @@ export default function PrintQueueModal({
 
   const modalNode = (
     <div
-      className="fixed inset-0 z-[200] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-[200] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto"
       dir="rtl"
       role="dialog"
       aria-modal="true"

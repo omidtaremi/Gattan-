@@ -2492,7 +2492,7 @@ export default function ProductionPlanning({
                                 <button
                                   disabled={index === 0}
                                   onClick={() => handleMoveRackPriority(order.id, 'up')}
-                                  className="p-1.5 bg-zinc-900 border border-zinc-850 text-zinc-400 hover:text-white rounded-lg disabled:opacity-25 transition-all cursor-pointer"
+                                  className="p-1.5 bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white rounded-lg disabled:opacity-25 transition-all cursor-pointer"
                                   title="افزایش اولویت"
                                 >
                                   <ArrowUp className="h-3.5 w-3.5" />
@@ -2500,7 +2500,7 @@ export default function ProductionPlanning({
                                 <button
                                   disabled={index === orders.length - 1}
                                   onClick={() => handleMoveRackPriority(order.id, 'down')}
-                                  className="p-1.5 bg-zinc-900 border border-zinc-850 text-zinc-400 hover:text-white rounded-lg disabled:opacity-25 transition-all cursor-pointer"
+                                  className="p-1.5 bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white rounded-lg disabled:opacity-25 transition-all cursor-pointer"
                                   title="کاهش اولویت"
                                 >
                                   <ArrowDown className="h-3.5 w-3.5" />
@@ -2522,7 +2522,7 @@ export default function ProductionPlanning({
                                     </button>
                                     <button
                                       onClick={() => setDeletingOrderId(null)}
-                                      className="p-1 bg-zinc-850 hover:bg-zinc-800 text-zinc-300 rounded text-[9px] font-bold px-2 cursor-pointer transition-colors"
+                                      className="p-1 bg-zinc-800 hover:bg-zinc-800 text-zinc-300 rounded text-[9px] font-bold px-2 cursor-pointer transition-colors"
                                     >
                                       خیر
                                     </button>
@@ -2531,7 +2531,7 @@ export default function ProductionPlanning({
                                   <>
                                     <button
                                       onClick={() => setEditingRackOrder(order)}
-                                      className="p-1.5 px-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-850 rounded-lg text-zinc-300 text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer"
+                                      className="p-1.5 px-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 rounded-lg text-zinc-300 text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer"
                                     >
                                       <Edit className="h-3.5 w-3.5 text-zinc-400" />
                                       ویرایش سفارشات
@@ -2539,7 +2539,7 @@ export default function ProductionPlanning({
 
                                     <button
                                       onClick={() => setDeletingOrderId(order.id)}
-                                      className="p-1.5 bg-zinc-900 hover:bg-rose-950/50 hover:border-rose-800 border border-zinc-850 rounded-lg text-rose-500 transition-all cursor-pointer"
+                                      className="p-1.5 bg-zinc-900 hover:bg-rose-950/50 hover:border-rose-800 border border-zinc-800 rounded-lg text-rose-500 transition-all cursor-pointer"
                                       title="حذف راک"
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
@@ -2924,7 +2924,7 @@ export default function ProductionPlanning({
                                     
                                     {/* Custom CSS Tooltip */}
                                     <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                         <p className="font-black text-amber-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
                                           <span className="h-2 w-2 rounded-full bg-amber-500"></span>
                                           فرآیند خمیرگیری: {prodName}
@@ -2932,7 +2932,7 @@ export default function ProductionPlanning({
                                         <p className="font-mono text-zinc-300">ساعت: {toPersianDigits(minutesToClockString(absStart))} الی {toPersianDigits(minutesToClockString(absEnd))}</p>
                                         <p className="text-zinc-500 text-[9.5px]">مدت: {toPersianDigits(duration)} دقیقه</p>
                                       </div>
-                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                     </div>
                                   </div>
                                 );
@@ -2974,7 +2974,7 @@ export default function ProductionPlanning({
                                     
                                     {/* Custom CSS Tooltip */}
                                     <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                         <p className="font-black text-blue-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
                                           <span className="h-2 w-2 rounded-full bg-blue-500"></span>
                                           تولید و فرم‌دهی چانه: {prodName}
@@ -2982,7 +2982,7 @@ export default function ProductionPlanning({
                                         <p className="font-mono text-zinc-300">ساعت: {toPersianDigits(minutesToClockString(absStart))} الی {toPersianDigits(minutesToClockString(absEnd))}</p>
                                         <p className="text-zinc-500 text-[9.5px]">مدت: {toPersianDigits(duration)} دقیقه</p>
                                       </div>
-                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                     </div>
                                   </div>
                                 );
@@ -3000,7 +3000,7 @@ export default function ProductionPlanning({
                                   
                                   {/* Custom CSS Tooltip */}
                                   <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                       <p className="font-black text-purple-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
                                         <span className="h-2 w-2 rounded-full bg-purple-500"></span>
                                         تخمیر نهایی در گرمخانه
@@ -3008,7 +3008,7 @@ export default function ProductionPlanning({
                                       <p className="font-mono text-zinc-300">زمان: {toPersianDigits(minutesToClockString(stages.proofing.start))} الی {toPersianDigits(minutesToClockString(stages.proofing.end))}</p>
                                       <p className="text-zinc-500 text-[9.5px]">مدت: {toPersianDigits(stages.proofing.duration)} دقیقه</p>
                                     </div>
-                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                   </div>
                                 </div>
                               )}
@@ -3046,9 +3046,9 @@ export default function ProductionPlanning({
                                     
                                     {/* Custom CSS Tooltip */}
                                     <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                      <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                         <p className="font-black text-rose-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
-                                          <span className="h-2 w-2 rounded-full bg-rose-555"></span>
+                                          <span className="h-2 w-2 rounded-full bg-rose-500"></span>
                                           پخت در {ovenName}
                                         </p>
                                         {stages.baking.hasCollision && (
@@ -3060,7 +3060,7 @@ export default function ProductionPlanning({
                                         <p className="text-rose-300 text-[9.5px]">مدت: {toPersianDigits(stages.baking.duration)} دقیقه | دمای پخت: {toPersianDigits(item.analysis.bakingTemp || 200)} درجه</p>
                                         <p className="text-zinc-500 text-[9px] pt-0.5">سایر جزئیات فر: {toPersianDigits(ovenName)}</p>
                                       </div>
-                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                      <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                     </div>
                                   </div>
                                 );
@@ -3078,7 +3078,7 @@ export default function ProductionPlanning({
                                   
                                   {/* Custom CSS Tooltip */}
                                   <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                       <p className="font-black text-teal-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
                                         <span className="h-2 w-2 rounded-full bg-teal-500"></span>
                                         مرحله خنک شدن راک
@@ -3086,7 +3086,7 @@ export default function ProductionPlanning({
                                       <p className="font-mono text-zinc-300">زمان: {toPersianDigits(minutesToClockString(stages.cooling.start))} الی {toPersianDigits(minutesToClockString(stages.cooling.end))}</p>
                                       <p className="text-zinc-500 text-[9.5px]">مدت: {toPersianDigits(stages.cooling.duration)} دقیقه</p>
                                     </div>
-                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                   </div>
                                 </div>
                               )}
@@ -3103,7 +3103,7 @@ export default function ProductionPlanning({
                                   
                                   {/* Custom CSS Tooltip */}
                                   <div className="absolute bottom-full mb-2.5 right-1/2 translate-x-1/2 hidden group-hover:flex flex-col items-center z-30 animate-fade-in pointer-events-none">
-                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-850 shadow-2xl whitespace-nowrap space-y-1 text-right">
+                                    <div className="bg-zinc-950 text-white text-[10px] rounded-xl p-2.5 border border-zinc-800 shadow-2xl whitespace-nowrap space-y-1 text-right">
                                       <p className="font-black text-indigo-400 border-b border-zinc-900 pb-1 flex items-center gap-1.5">
                                         <span className="h-2 w-2 rounded-full bg-indigo-500"></span>
                                         مرحله بسته‌بندی نهایی
@@ -3111,7 +3111,7 @@ export default function ProductionPlanning({
                                       <p className="font-mono text-zinc-300">زمان: {toPersianDigits(minutesToClockString(stages.packaging.start))} الی {toPersianDigits(minutesToClockString(stages.packaging.end))}</p>
                                       <p className="text-zinc-500 text-[9.5px]">مدت: {toPersianDigits(stages.packaging.duration)} دقیقه</p>
                                     </div>
-                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-850 rotate-45 -mt-1.5" />
+                                    <div className="w-2.5 h-2.5 bg-zinc-950 border-r border-b border-zinc-800 rotate-45 -mt-1.5" />
                                   </div>
                                 </div>
                               )}
@@ -3391,10 +3391,10 @@ export default function ProductionPlanning({
 
             {/* --- 7. EDIT RACK MODAL / SLIDE-IN PANEL --- */}
             {editingRackOrder && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+              <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
                 <div className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-2xl w-full shadow-2xl space-y-6 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   
-                  <div className="flex items-center justify-between border-b border-zinc-850 pb-3">
+                  <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
                     <h3 className="text-sm font-black text-white flex items-center gap-2">
                       <Settings className="h-5 w-5 text-emerald-400" />
                       ویرایش و اولویت‌بندی محصولات راک {toPersianDigits(editingRackOrder.rackNumber || '')}
@@ -3469,7 +3469,7 @@ export default function ProductionPlanning({
                             className="w-full bg-zinc-900 border border-zinc-800 rounded-xl p-2 pr-3 pl-8 text-xs text-white placeholder-zinc-500 font-sans outline-none focus:border-emerald-500 transition-all font-bold"
                           />
                           <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                            <Search className="h-3.5 w-3.5 text-zinc-550" />
+                            <Search className="h-3.5 w-3.5 text-zinc-600" />
                           </span>
                           
                           {isOpenRackProductDropdown && (
@@ -3549,7 +3549,7 @@ export default function ProductionPlanning({
                       const isShortage = requestedTrays > trayStatus.free;
 
                       return (
-                        <div className="p-3 bg-zinc-900/50 border border-zinc-850 rounded-xl space-y-1.5 animate-fade-in">
+                        <div className="p-3 bg-zinc-900/50 border border-zinc-800 rounded-xl space-y-1.5 animate-fade-in">
                           <div className="flex items-center justify-between text-xs">
                             <span className="font-bold text-zinc-300">سینی مجاز محصول:</span>
                             <span className="text-emerald-400 font-extrabold">{trayType.name}</span>
@@ -3560,7 +3560,7 @@ export default function ProductionPlanning({
                               سینی‌های آزاد موجود: <strong className={`font-mono ${trayStatus.free > 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{toPersianDigits(trayStatus.free)}</strong>
                             </div>
                           </div>
-                          <div className="flex items-center justify-between text-xs pt-1 border-t border-zinc-850/50">
+                          <div className="flex items-center justify-between text-xs pt-1 border-t border-zinc-800/50">
                             <span className="font-bold text-zinc-300">زمان خنک شدن راک:</span>
                             <span className="text-amber-400 font-bold">{toPersianDigits(assign.coolingTimePerUnit)} دقیقه</span>
                           </div>
@@ -3589,7 +3589,7 @@ export default function ProductionPlanning({
                           const isEditingRow = editingOrderItemId === item.productId;
 
                           return (
-                            <div key={item.productId} className="p-3 bg-zinc-900 rounded-xl border border-zinc-850 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs font-medium">
+                            <div key={item.productId} className="p-3 bg-zinc-900 rounded-xl border border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs font-medium">
                               {isEditingRow ? (
                                 <div className="flex flex-col gap-2 flex-grow">
                                   <div className="flex flex-wrap items-center gap-2">
@@ -3823,7 +3823,7 @@ export default function ProductionPlanning({
                           const activeProductId = newOrderItem.productId || (editingOrderItemId ? editingOrderItemProdId : null);
                           if (!activeProductId) {
                             return (
-                              <div className="col-span-1 sm:col-span-2 p-2.5 rounded-xl border border-zinc-850 bg-zinc-950 text-zinc-400 text-center italic text-[10px]">
+                              <div className="col-span-1 sm:col-span-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-950 text-zinc-400 text-center italic text-[10px]">
                                 برای مشاهده سینی‌های مجاز و آزاد موجود، یک کالا را در بخش بالا انتخاب کنید.
                               </div>
                             );
@@ -3863,7 +3863,7 @@ export default function ProductionPlanning({
                   )}
 
                   {/* Actions footer */}
-                  <div className="flex items-center justify-end gap-2 border-t border-zinc-850 pt-4">
+                  <div className="flex items-center justify-end gap-2 border-t border-zinc-800 pt-4">
                     <button
                       type="button"
                       onClick={handleCancelEditingRackOrder}
@@ -3991,7 +3991,7 @@ export default function ProductionPlanning({
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {settings.racks.map(r => (
-                    <div key={r.id} className="p-4 bg-[#121214] border border-zinc-850 rounded-2xl flex items-center justify-between text-xs font-medium hover:border-zinc-700 transition-colors">
+                    <div key={r.id} className="p-4 bg-[#121214] border border-zinc-800 rounded-2xl flex items-center justify-between text-xs font-medium hover:border-zinc-700 transition-colors">
                       <div className="space-y-1">
                         <div className="flex items-center gap-2">
                           <strong className="text-white text-xs">{r.name}</strong>
@@ -4005,7 +4005,7 @@ export default function ProductionPlanning({
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => setEditingRack(r)}
-                          className="p-1.5 bg-zinc-900 hover:bg-zinc-850 rounded-lg text-zinc-400 hover:text-white transition-all cursor-pointer"
+                          className="p-1.5 bg-zinc-900 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white transition-all cursor-pointer"
                           title="ویرایش"
                         >
                           <Edit className="h-3.5 w-3.5" />
@@ -4044,7 +4044,7 @@ export default function ProductionPlanning({
 
                 <div className="space-y-2 max-h-56 overflow-y-auto">
                   {settings.ovens.map(o => (
-                    <div key={o.id} className="p-3 bg-[#121214] border border-zinc-850 rounded-xl flex items-center justify-between text-xs font-medium">
+                    <div key={o.id} className="p-3 bg-[#121214] border border-zinc-800 rounded-xl flex items-center justify-between text-xs font-medium">
                       <div>
                         <strong className="text-zinc-200">{o.name}</strong>
                         <div className="text-[10px] text-zinc-400 mt-0.5 space-x-2 space-x-reverse">
@@ -4061,7 +4061,7 @@ export default function ProductionPlanning({
                       <div className="flex items-center gap-1.5">
                         <button
                           onClick={() => setEditingOven(o)}
-                          className="p-1 bg-zinc-900 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
+                          className="p-1 bg-zinc-900 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
                         >
                           <Edit className="h-3.5 w-3.5" />
                         </button>
@@ -4094,7 +4094,7 @@ export default function ProductionPlanning({
 
                 <div className="space-y-2 max-h-56 overflow-y-auto">
                   {settings.trays.map(t => (
-                    <div key={t.id} className="p-3 bg-[#121214] border border-zinc-850 rounded-xl flex items-center justify-between text-xs font-medium">
+                    <div key={t.id} className="p-3 bg-[#121214] border border-zinc-800 rounded-xl flex items-center justify-between text-xs font-medium">
                       <div>
                         <strong className="text-zinc-200">{t.name}</strong>
                         <div className="text-[10px] text-zinc-400 mt-0.5 space-x-2 space-x-reverse">
@@ -4107,7 +4107,7 @@ export default function ProductionPlanning({
                       <div className="flex items-center gap-1.5">
                         <button
                           onClick={() => setEditingTray(t)}
-                          className="p-1 bg-zinc-900 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
+                          className="p-1 bg-zinc-900 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
                         >
                           <Edit className="h-3.5 w-3.5" />
                         </button>
@@ -4207,7 +4207,7 @@ export default function ProductionPlanning({
                               <div className="inline-flex gap-1">
                                 <button
                                   onClick={() => setEditingAssignment(a)}
-                                  className="p-1 bg-zinc-900 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
+                                  className="p-1 bg-zinc-900 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white transition-all cursor-pointer"
                                 >
                                   <Edit className="h-3.5 w-3.5" />
                                 </button>
@@ -4232,8 +4232,8 @@ export default function ProductionPlanning({
             
             {/* 1. Oven Edit Modal */}
             {editingOven && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in font-sans" dir="rtl">
-                <form onSubmit={handleSaveOven} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+              <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in font-sans" dir="rtl">
+                <form onSubmit={handleSaveOven} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     {editingOven.id ? 'ویرایش فر پخت' : 'تعریف فر جدید برای کارگاه'}
                   </h3>
@@ -4278,7 +4278,7 @@ export default function ProductionPlanning({
                     <button
                       type="button"
                       onClick={() => setEditingOven(null)}
-                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-850 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
+                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
                     >
                       انصراف
                     </button>
@@ -4295,8 +4295,8 @@ export default function ProductionPlanning({
 
             {/* 2. Tray Edit Modal */}
             {editingTray && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in font-sans" dir="rtl">
-                <form onSubmit={handleSaveTray} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+              <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in font-sans" dir="rtl">
+                <form onSubmit={handleSaveTray} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     {editingTray.id ? 'ویرایش نوع سینی' : 'تعریف سینی تولید جدید'}
                   </h3>
@@ -4339,7 +4339,7 @@ export default function ProductionPlanning({
                     <button
                       type="button"
                       onClick={() => setEditingTray(null)}
-                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-850 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
+                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
                     >
                       انصراف
                     </button>
@@ -4356,7 +4356,7 @@ export default function ProductionPlanning({
 
             {/* 3. Product Tray Assignment Edit Modal */}
             {editingAssignment && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+              <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
                 <form onSubmit={handleSaveAssignment} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-xl w-full shadow-2xl space-y-4 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     انتساب سینی، زمان‌بندی و پخت فر اختصاصی محصول
@@ -4654,7 +4654,7 @@ export default function ProductionPlanning({
                     <span className="block text-[10.5px] font-black text-emerald-400">مراحل فعال فرآیند تولید برای این محصول:</span>
                     <p className="text-[9.5px] text-zinc-500">مراحل غیرفعال از محاسبات زمان‌بندی و زنجیره تولید این محصول به طور کامل خارج می‌شوند.</p>
                     <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasKneading !== false}
@@ -4664,7 +4664,7 @@ export default function ProductionPlanning({
                         <span>۱. خمیرگیری</span>
                       </label>
 
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasProduction !== false}
@@ -4674,7 +4674,7 @@ export default function ProductionPlanning({
                         <span>۲. تولید</span>
                       </label>
 
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasProofing !== false}
@@ -4684,7 +4684,7 @@ export default function ProductionPlanning({
                         <span>۳. گرمخانه</span>
                       </label>
 
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasBaking !== false}
@@ -4694,7 +4694,7 @@ export default function ProductionPlanning({
                         <span>۴. پخت در فر</span>
                       </label>
 
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasCooling !== false}
@@ -4704,7 +4704,7 @@ export default function ProductionPlanning({
                         <span>۵. خنک شدن</span>
                       </label>
 
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-850 transition-colors select-none">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-zinc-300 bg-zinc-900 p-2 rounded-xl border border-zinc-800 hover:bg-zinc-800 transition-colors select-none">
                         <input 
                           type="checkbox"
                           checked={editingAssignment.hasPackaging !== false}
@@ -4776,7 +4776,7 @@ export default function ProductionPlanning({
                         };
 
                         return (
-                          <div key={oven.id} className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center bg-zinc-900/60 p-2.5 rounded-xl border border-zinc-850">
+                          <div key={oven.id} className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center bg-zinc-900/60 p-2.5 rounded-xl border border-zinc-800">
                             <span className="text-xs font-bold text-white">{oven.name}:</span>
                             <div className="flex items-center gap-1.5 text-xs text-zinc-400">
                               <span>دما:</span>
@@ -4805,7 +4805,7 @@ export default function ProductionPlanning({
                   </div>
 
                   {/* Actions */}
-                  <div className="flex justify-end gap-1.5 pt-3 border-t border-zinc-850">
+                  <div className="flex justify-end gap-1.5 pt-3 border-t border-zinc-800">
                     <button
                       type="button"
                       onClick={() => setEditingAssignment(null)}
@@ -4826,7 +4826,7 @@ export default function ProductionPlanning({
 
             {/* 4. Rack Edit Modal */}
             {editingRack && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+              <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
                 <form onSubmit={handleSaveRack} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     {editingRack.id ? 'ویرایش مشخصات راک تولیدی' : 'تعریف راک تولیدی جدید'}
@@ -4872,7 +4872,7 @@ export default function ProductionPlanning({
                     <button
                       type="button"
                       onClick={() => setEditingRack(null)}
-                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-850 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
+                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 rounded-lg text-[10.5px] font-bold text-zinc-400 transition-colors"
                     >
                       انصراف
                     </button>
@@ -5110,11 +5110,11 @@ export default function ProductionPlanning({
 
       {/* ================= PRINT REPORT SELECTION MODAL ================= */}
       {showPrintModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm z-50 flex items-center justify-center p-4" dir="rtl">
           <motion.div 
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-[#0d0d0f] border border-zinc-800 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 text-right"
+            className="bg-[#0d0d0f] border border-zinc-800 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 text-right max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-zinc-900 pb-3">
               <h3 className="text-sm font-black text-white flex items-center gap-1.5">

@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useMemo, useEffect } from 'react';
+import { useErpFeedback } from './ui/ToastContext';
 import { 
   AppDatabase, Product, Item, DibalScaleConfig, DibalPLUMapping, DibalWeighingTicket
 } from '../types';
@@ -67,6 +68,7 @@ export function cleanIpAddress(ip: string): string {
 }
 
 export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }: DibalScaleManagementProps) {
+  const feedback = useErpFeedback();
   const [activeTab, setActiveTab] = useState<'config' | 'plus' | 'keypad' | 'tickets' | 'reports' | 'label_design' | 'terminal' | 'manual'>('config');
   const [showCopyModal, setShowCopyModal] = useState(false);
 
@@ -455,7 +457,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
     const otherPeriodScales = (db.dibalScales || []).filter(s => s.periodId !== activePeriodId);
     const updatedScales = [...otherPeriodScales, updatedForm];
     onUpdateDb({ ...db, dibalScales: updatedScales });
-    alert(`تنظیمات شبکه و پورت‌های ترازو دیبال Tower M-525 با موفقیت در سامانه ذخیره گردید.\nآدرس IP استاندارد: ${sanitizedIp}`);
+    feedback.success(`تنظیمات شبکه و پورت‌های ترازو دیبال Tower M-525 با موفقیت در سامانه ذخیره گردید.\nآدرس IP استاندارد: ${sanitizedIp}`);
   };
 
   // Helper for sending real TCP requests via dibal-bridge (http://localhost:8080/send-scale)
@@ -631,7 +633,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
       : pluList;
 
     if (targetPLUs.length === 0) {
-      alert('هیچ کالایی برای ارسال انتخاب نشده است.');
+      feedback.warning('هیچ کالایی برای ارسال انتخاب نشده است.');
       return;
     }
 
@@ -677,7 +679,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
       };
       setTerminalLogs(prev => [logItem, ...prev]);
 
-      alert(`ارسال زنده تعداد ${toPersianDigits(targetPLUs.length)} کالا به ترازو با موفقیت انجام شد!\nپاسخ سوکت ترازو: ${bridgeResult.responseHex || 'ACK OK'}`);
+      feedback.success(`ارسال زنده تعداد ${toPersianDigits(targetPLUs.length)} کالا به ترازو با موفقیت انجام شد!\nپاسخ سوکت ترازو: ${bridgeResult.responseHex || 'ACK OK'}`);
     } else {
       const errLog = {
         id: `log-${Date.now()}`,
@@ -737,9 +739,9 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
     setTerminalLogs(prev => [logItem, ...prev]);
 
     if (bridgeResult.success) {
-      alert(`دریافت زنده کاتالوگ کالاها از ترازو موفقیت‌آمیز بود!\nداده دریافت شده: ${bridgeResult.responseAscii || bridgeResult.responseHex}`);
+      feedback.success(`دریافت زنده کاتالوگ کالاها از ترازو موفقیت‌آمیز بود!\nداده دریافت شده: ${bridgeResult.responseAscii || bridgeResult.responseHex}`);
     } else {
-      alert(`خطا در استعلام کاتالوگ از ترازو:\n${bridgeResult.error}`);
+      feedback.error(`خطا در استعلام کاتالوگ از ترازو:\n${bridgeResult.error}`);
     }
   };
 
@@ -755,7 +757,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
       };
       exportDibalDataToExcel(scopedDb);
     } catch (e) {
-      alert('خطا در خروجی گرفتن اکسل ترازو دیبال: ' + String(e));
+      feedback.error('خطا در خروجی گرفتن اکسل ترازو دیبال: ' + String(e));
     }
   };
 
@@ -784,10 +786,10 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
           dibalPLUs: [...otherPlus, ...(importedDb.dibalPLUs || []).map(p => ({ ...p, periodId: activePeriodId }))],
           dibalTickets: [...otherTickets, ...(importedDb.dibalTickets || []).map(t => ({ ...t, periodId: activePeriodId }))],
         });
-        alert('اطلاعات فرم مدیریت ترازو دیبال با موفقیت از فایل اکسل بازیابی و همگام گردید.');
+        feedback.success('اطلاعات فرم مدیریت ترازو دیبال با موفقیت از فایل اکسل بازیابی و همگام گردید.');
       } catch (err) {
         console.error('Excel Import Error:', err);
-        alert('خطا در قالب فایل اکسل وارد شده.');
+        feedback.error('خطا در قالب فایل اکسل وارد شده.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -849,9 +851,9 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
     savePeriodTicketList([newTicket, ...ticketList]);
 
     if (bridgeResult.success) {
-      alert(`قبض زنده شماره ${toPersianDigits(newTicket.ticketNumber)} از ترازوی دیبال با موفقیت دریافت و همگام شد.\nپاسخ سوکت: ${bridgeResult.responseHex}`);
+      feedback.success(`قبض زنده شماره ${toPersianDigits(newTicket.ticketNumber)} از ترازوی دیبال با موفقیت دریافت و همگام شد.\nپاسخ سوکت: ${bridgeResult.responseHex}`);
     } else {
-      alert(`استعلام قبض از ترازو انجام شد (وضعیت پل ارتباطی: ${bridgeResult.error}).`);
+      feedback.success(`استعلام قبض از ترازو انجام شد (وضعیت پل ارتباطی: ${bridgeResult.error}).`);
     }
   };
 
@@ -859,7 +861,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
   const handleConvertTicketToSale = (ticket: DibalWeighingTicket) => {
     const updatedTickets = ticketList.map(t => t.id === ticket.id ? { ...t, status: 'converted_to_sale' as const } : t);
     savePeriodTicketList(updatedTickets);
-    alert(`قبض شماره ${toPersianDigits(ticket.ticketNumber)} با مبلغ ${formatWithCommas(ticket.totalPrice)} ریال با موفقیت به بخش ثبت فروش سامانه متصل شد.`);
+    feedback.success(`قبض شماره ${toPersianDigits(ticket.ticketNumber)} با مبلغ ${formatWithCommas(ticket.totalPrice)} ریال با موفقیت به بخش ثبت فروش سامانه متصل شد.`);
   };
 
   // Send Terminal Command via dibal-bridge
@@ -1040,7 +1042,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
           <form onSubmit={handleSaveConfig} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             
             {/* Main Network Configuration */}
-            <div className="lg:col-span-2 bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
+            <div className="lg:col-span-2 bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
                   <Server className="h-4.5 w-4.5 text-rose-500" />
@@ -1313,7 +1315,7 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
             <div className="space-y-5">
               
               {/* Connection Diagnostic Card */}
-              <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
+              <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
                 <h3 className="text-xs font-black text-slate-100 border-b border-slate-800 pb-3 flex items-center gap-2">
                   <Activity className="h-4 w-4 text-rose-500" />
                   وضعیت سنجش و تست ارتباط پورت‌ها
@@ -1575,12 +1577,12 @@ app.listen(8080, () => {
                                   });
                                   const data = await res.json();
                                   if (data.success) {
-                                    alert(`ارتباط زنده برقرار شد! پاسخ ترازو (ACK): ${data.responseHex}`);
+                                    feedback.info(`ارتباط زنده برقرار شد! پاسخ ترازو (ACK): ${data.responseHex}`);
                                   } else {
-                                    alert(`خطا: ${data.error}`);
+                                    feedback.error(`خطا: ${data.error}`);
                                   }
                                 } catch (err: any) {
-                                  alert(`اسکریپت پل ارتباطی در حال اجرا نیست.\nخطا: ${err.message}`);
+                                  feedback.error(`اسکریپت پل ارتباطی در حال اجرا نیست.\nخطا: ${err.message}`);
                                 }
                               }}
                               className="text-[10px] bg-rose-600 hover:bg-rose-500 text-white font-bold px-2.5 py-1.5 rounded-lg shadow cursor-pointer transition-all flex items-center gap-1"
@@ -1604,12 +1606,12 @@ app.listen(8080, () => {
                                   });
                                   const data = await res.json();
                                   if (data.success) {
-                                    alert(`ارتباط با کد همگانی 00 موفق بود! پاسخ ترازو: ${data.responseHex}`);
+                                    feedback.success(`ارتباط با کد همگانی 00 موفق بود! پاسخ ترازو: ${data.responseHex}`);
                                   } else {
-                                    alert(`خطا: ${data.error}`);
+                                    feedback.error(`خطا: ${data.error}`);
                                   }
                                 } catch (err: any) {
-                                  alert(`اسکریپت پل ارتباطی در حال اجرا نیست.\nخطا: ${err.message}`);
+                                  feedback.error(`اسکریپت پل ارتباطی در حال اجرا نیست.\nخطا: ${err.message}`);
                                 }
                               }}
                               className="text-[10px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1.5 rounded-lg shadow cursor-pointer transition-all flex items-center gap-1"
@@ -1637,7 +1639,7 @@ app.listen(8080, () => {
           
           {!isPluFormOpen && (
           /* Dibal M-525 Memory Audit & Conflict Banner */
-          <div className="bg-slate-850/80 border border-slate-800 p-4 rounded-2xl backdrop-blur-md shadow-lg flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+          <div className="bg-slate-800/80 border border-slate-800 p-4 rounded-2xl backdrop-blur-md shadow-lg flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className={`p-2.5 rounded-xl border ${auditMetrics.isCompliant ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-400' : 'bg-rose-950/60 border-rose-500/40 text-rose-400'}`}>
                 {auditMetrics.isCompliant ? <ShieldCheck className="h-6 w-6" /> : <AlertTriangle className="h-6 w-6 animate-pulse" />}
@@ -1709,7 +1711,7 @@ app.listen(8080, () => {
 
           {isPluFormOpen ? (
             /* Create / Edit PLU Form - Full Width Toggleable View */
-            <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-5 sm:p-6 rounded-2xl h-fit space-y-4 shadow-xl">
+            <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-5 sm:p-6 rounded-2xl h-fit space-y-4 shadow-xl">
               <div className="border-b border-slate-800 pb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
@@ -2132,7 +2134,7 @@ app.listen(8080, () => {
             <div className="space-y-4">
               
               {/* Table Action Bar */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-850/60 p-4 rounded-2xl border border-slate-800 backdrop-blur-md">
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-800/60 p-4 rounded-2xl border border-slate-800 backdrop-blur-md">
                 <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
                   <div className="relative w-full sm:w-52">
                     <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none">
@@ -2250,7 +2252,7 @@ app.listen(8080, () => {
                         const isDuplicateKey = plu.directKeyNumber ? pluList.filter(p => p.directKeyNumber === plu.directKeyNumber).length > 1 : false;
 
                         return (
-                          <tr key={plu.id} className={`hover:bg-slate-850/50 transition-all ${isDuplicateCode || isDuplicateKey ? 'bg-rose-950/20' : ''}`}>
+                          <tr key={plu.id} className={`hover:bg-slate-800/50 transition-all ${isDuplicateCode || isDuplicateKey ? 'bg-rose-950/20' : ''}`}>
                             <td className="px-3 py-3.5 text-center">
                               <input
                                 type="checkbox"
@@ -2382,7 +2384,7 @@ app.listen(8080, () => {
       {/* ================= TAB 3: KEYPAD PRESET KEYS ================= */}
       {activeTab === 'keypad' && (
         <div id="dibal-active-printable" className="space-y-6">
-          <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-6 shadow-xl">
+          <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-6 shadow-xl">
             <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
               <div>
                 <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
@@ -2535,7 +2537,7 @@ app.listen(8080, () => {
       {/* ================= TAB 4: WEIGHING TICKETS ================= */}
       {activeTab === 'tickets' && (
         <div id="dibal-active-printable" className="space-y-6">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-850/60 p-4 rounded-2xl border border-slate-800 backdrop-blur-md">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-800/60 p-4 rounded-2xl border border-slate-800 backdrop-blur-md">
             <div className="relative w-full sm:w-72">
               <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none">
                 <Search className="h-4 w-4 text-slate-500" />
@@ -2585,7 +2587,7 @@ app.listen(8080, () => {
                   filteredTickets.map(t => {
                     const isUnit = t.itemType === 'unit' || t.netWeightKg === 0;
                     return (
-                      <tr key={t.id} className="hover:bg-slate-850/50 transition-all">
+                      <tr key={t.id} className="hover:bg-slate-800/50 transition-all">
                         <td className="px-4 py-4 font-mono font-black text-rose-400">
                           #{toPersianDigits(t.ticketNumber)}
                         </td>
@@ -2651,7 +2653,7 @@ app.listen(8080, () => {
         <div id="dibal-active-printable" className="space-y-6">
           
           {/* Read Stored Formats from Dibal M-525 Flash Memory Panel */}
-          <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl space-y-4 shadow-xl">
+          <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl space-y-4 shadow-xl">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div>
                 <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
@@ -2781,7 +2783,7 @@ app.listen(8080, () => {
 
             {/* Dynamic Live Thermal Label Preview Panel (TOP) */}
             <div className="space-y-4">
-              <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl space-y-4 shadow-xl">
+              <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl space-y-4 shadow-xl">
                 <div className="flex flex-wrap items-center justify-between border-b border-slate-800 pb-3 gap-2">
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-amber-400" />
@@ -3148,7 +3150,7 @@ app.listen(8080, () => {
             </div>
             
             {/* Format Items Inspector & Editor Controls Panel (BELOW) */}
-            <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
+            <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
               
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
                 <div>
@@ -3725,9 +3727,9 @@ app.listen(8080, () => {
 
                     setTerminalLogs(prev => [...newLogs, ...prev]);
                     if (bridgeResult.success) {
-                      alert(`تعداد ${toPersianDigits(activeItemsCount)} آیتم و عنصر چاپی با موفقیت از طریق پل ارتباطی (dibal-bridge) در خانه حافظه Slot #${toPersianDigits(activeFormatSlot)} ترازو دیبال بارگذاری و ذخیره گردید.`);
+                      feedback.success(`تعداد ${toPersianDigits(activeItemsCount)} آیتم و عنصر چاپی با موفقیت از طریق پل ارتباطی (dibal-bridge) در خانه حافظه Slot #${toPersianDigits(activeFormatSlot)} ترازو دیبال بارگذاری و ذخیره گردید.`);
                     } else {
-                      alert(`نتیجه ارسال قالب به ترازو:\n${bridgeResult.error}`);
+                      feedback.info(`نتیجه ارسال قالب به ترازو:\n${bridgeResult.error}`);
                     }
                   }}
                   className="w-full py-3 bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-500 hover:to-rose-400 text-white font-extrabold rounded-xl text-xs shadow-lg shadow-rose-600/25 transition-all cursor-pointer flex items-center justify-center gap-2"
@@ -3750,7 +3752,7 @@ app.listen(8080, () => {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             
             {/* Direct Command Buttons */}
-            <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
+            <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
               <h3 className="text-xs font-black text-slate-100 border-b border-slate-800 pb-3 flex items-center gap-2">
                 <Zap className="h-4 w-4 text-rose-500" />
                 دستورات مستقیم پروتکل دیبال (Native Command Terminal)
@@ -3923,7 +3925,7 @@ app.listen(8080, () => {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
 
             {/* SECTION 1: HARDWARE & INVOICING MANUAL */}
-            <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
+            <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h4 className="text-sm font-black text-amber-400 flex items-center gap-2">
                   <Scale className="h-5 w-5 text-amber-500" />
@@ -4100,7 +4102,7 @@ app.listen(8080, () => {
             </div>
 
             {/* SECTION 2: ALL SCALE FEATURES & ADVANCED OPERATIONS */}
-            <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
+            <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-6 rounded-2xl space-y-5 shadow-xl">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h4 className="text-sm font-black text-rose-400 flex items-center gap-2">
                   <Zap className="h-5 w-5 text-rose-500" />
@@ -4359,8 +4361,8 @@ app.listen(8080, () => {
         </div>
       )}
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fade-in">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <h3 className="text-sm font-black text-rose-400 flex items-center gap-2">
               <AlertTriangle className="h-5 w-5 text-rose-500" />
               {confirmModal.title}
@@ -4396,7 +4398,7 @@ app.listen(8080, () => {
         <div id="dibal-active-printable" className="space-y-6 animate-fade-in">
           
           {/* Top Bar / Command Actions */}
-          <div className="bg-slate-850/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl shadow-xl flex flex-wrap items-center justify-between gap-4">
+          <div className="bg-slate-800/60 border border-slate-800 backdrop-blur-md p-5 rounded-2xl shadow-xl flex flex-wrap items-center justify-between gap-4">
             <div>
               <h3 className="text-sm font-black text-white flex items-center gap-2">
                 <BarChart3 className="h-5 w-5 text-emerald-400" />
@@ -4462,7 +4464,7 @@ app.listen(8080, () => {
               <button
                 type="button"
                 onClick={() => {
-                  alert('فایل خروجی اکسل گزارش فروش ترازو دیبال با موفقیت ایجاد و دانلود شد.');
+                  feedback.success('فایل خروجی اکسل گزارش فروش ترازو دیبال با موفقیت ایجاد و دانلود شد.');
                 }}
                 className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl border border-slate-700 transition-all cursor-pointer flex items-center gap-2"
               >
@@ -4523,7 +4525,7 @@ app.listen(8080, () => {
 
           {/* Metric Overview Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-slate-850/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
+            <div className="bg-slate-800/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
               <div className="absolute top-0 right-0 w-2 h-full bg-emerald-500" />
               <div className="flex justify-between items-start">
                 <div>
@@ -4548,7 +4550,7 @@ app.listen(8080, () => {
               </div>
             </div>
 
-            <div className="bg-slate-850/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
+            <div className="bg-slate-800/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
               <div className="absolute top-0 right-0 w-2 h-full bg-rose-500" />
               <div className="flex justify-between items-start">
                 <div>
@@ -4566,7 +4568,7 @@ app.listen(8080, () => {
               </div>
             </div>
 
-            <div className="bg-slate-850/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
+            <div className="bg-slate-800/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
               <div className="absolute top-0 right-0 w-2 h-full bg-sky-500" />
               <div className="flex justify-between items-start">
                 <div>
@@ -4584,7 +4586,7 @@ app.listen(8080, () => {
               </div>
             </div>
 
-            <div className="bg-slate-850/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
+            <div className="bg-slate-800/60 border border-slate-800 p-5 rounded-2xl shadow-lg relative overflow-hidden">
               <div className="absolute top-0 right-0 w-2 h-full bg-amber-500" />
               <div className="flex justify-between items-start">
                 <div>
@@ -4602,7 +4604,7 @@ app.listen(8080, () => {
           </div>
 
           {/* Vendors Breakdown (V1 to V6) */}
-          <div className="bg-slate-850/60 border border-slate-800 p-6 rounded-2xl space-y-4 shadow-xl">
+          <div className="bg-slate-800/60 border border-slate-800 p-6 rounded-2xl space-y-4 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
                 <Users className="h-4.5 w-4.5 text-rose-500" />
@@ -4665,7 +4667,7 @@ app.listen(8080, () => {
           </div>
 
           {/* PLU Sales Analysis Table */}
-          <div className="bg-slate-850/60 border border-slate-800 p-6 rounded-2xl space-y-4 shadow-xl">
+          <div className="bg-slate-800/60 border border-slate-800 p-6 rounded-2xl space-y-4 shadow-xl">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="flex items-center gap-3">
                 <h3 className="text-xs font-black text-slate-100 flex items-center gap-2">
@@ -4793,8 +4795,8 @@ app.listen(8080, () => {
 
           {/* Printable Z-Report Modal */}
           {showZReportModal && (
-            <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-rose-500/40 w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-4 relative animate-fade-in">
+            <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-rose-500/40 w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-4 relative animate-fade-in max-h-[90vh] overflow-y-auto">
                 <button
                   type="button"
                   onClick={() => setShowZReportModal(false)}
@@ -4863,7 +4865,7 @@ app.listen(8080, () => {
                   <button
                     type="button"
                     onClick={() => {
-                      alert('دستور چاپ قبض Z به پرینتر حرارتی ترازو ارسال گردید.');
+                      feedback.success('دستور چاپ قبض Z به پرینتر حرارتی ترازو ارسال گردید.');
                       setShowZReportModal(false);
                     }}
                     className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-black text-xs rounded-xl shadow-lg shadow-rose-600/20 cursor-pointer flex items-center justify-center gap-2"

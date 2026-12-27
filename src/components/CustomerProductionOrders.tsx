@@ -3537,11 +3537,11 @@ export default function CustomerProductionOrders({
       {/* ==================== MODAL 1: FULLSCREEN SAMPLE IMAGE LIGHTBOX ==================== */}
       {lightboxImage && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs"
+          className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm"
           onClick={() => setLightboxImage(null)}
         >
           <div
-            className="relative max-w-3xl w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xl"
+            className="relative max-w-3xl w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xl max-h-[90vh]"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
@@ -3568,9 +3568,9 @@ export default function CustomerProductionOrders({
 
       {/* ==================== MODAL 2: DELETE CONFIRMATION ==================== */}
       {deleteTargetOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <div
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right max-h-[90vh] overflow-y-auto"
             dir="rtl"
           >
             <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400">

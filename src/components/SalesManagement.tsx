@@ -5015,7 +5015,7 @@ export default function SalesManagement({
                       className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer border ${
                         (editingProduct ? (editingProduct.barcodeType || 'simple') : (newProduct.barcodeType || 'simple')) === 'simple'
                           ? 'bg-indigo-600/25 text-indigo-300 border-indigo-500/50 shadow-sm'
-                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:bg-slate-850 hover:text-slate-200'
+                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:bg-slate-800 hover:text-slate-200'
                       }`}
                     >
                       <BarcodeIcon className="h-3.5 w-3.5" />
@@ -5033,7 +5033,7 @@ export default function SalesManagement({
                         (editingProduct ? editingProduct.barcodeType : newProduct.barcodeType) === 'weighted_composite' || 
                         (editingProduct ? editingProduct.barcodeType : newProduct.barcodeType) === 'count_composite'
                           ? 'bg-rose-600/25 text-rose-300 border-rose-500/50 shadow-sm'
-                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:bg-slate-850 hover:text-slate-200'
+                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:bg-slate-800 hover:text-slate-200'
                       }`}
                     >
                       <Scale className="h-3.5 w-3.5" />
@@ -5677,7 +5677,7 @@ export default function SalesManagement({
                     type="text"
                     required
                     placeholder="مثال: گروه کیک و بیسکوئیت"
-                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-650"
+                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-500"
                     value={newPcatName}
                     onChange={(e) => setNewPcatName(e.target.value)}
                   />
@@ -5903,7 +5903,7 @@ export default function SalesManagement({
                       <th className="px-4 py-3.5 text-center font-bold tracking-wider w-[16%]">عملیات مدیریت</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-900/50 text-zinc-350">
+                  <tbody className="divide-y divide-zinc-900/50 text-zinc-300">
                     {searchedPCats.length === 0 ? (
                       <tr>
                         <td colSpan={5} className="px-4 py-8 text-center text-zinc-500 text-xs">
@@ -5938,16 +5938,16 @@ export default function SalesManagement({
                                   e.preventDefault();
                                   savePCatEdit(c.id);
                                 }}
-                                className="flex flex-wrap gap-2 items-center text-zinc-101"
+                                className="flex flex-wrap gap-2 items-center text-zinc-100"
                               >
                                 <input
                                   id={`pcat-edit-inp-${c.id}`}
-                                  className="px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-101 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                                  className="px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
                                   value={pcatNameInput}
                                   onChange={(e) => setPcatNameInput(e.target.value)}
                                 />
                                 <button type="submit" className="bg-emerald-600 hover:bg-emerald-500 text-white p-2 px-4 rounded-xl text-xs font-bold cursor-pointer shadow-md transition-all">ثبت</button>
-                                <button type="button" onClick={() => setEditingPcatId(null)} className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 border border-zinc-700 rounded-xl text-xs transition-colors cursor-pointer">لغو</button>
+                                <button type="button" onClick={() => setEditingPcatId(null)} className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 rounded-xl text-xs transition-colors cursor-pointer">لغو</button>
                               </form>
                             ) : (
                               <div className="flex items-center gap-2 flex-wrap">
@@ -6018,7 +6018,7 @@ export default function SalesManagement({
                               <button 
                                 type="button"
                                 onClick={() => deletePCat(c.id)}
-                                className="text-xs text-rose-455 hover:text-rose-400 border border-rose-955/25 bg-rose-955/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
+                                className="text-xs text-rose-400 hover:text-rose-400 border border-rose-950/25 bg-rose-950/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
                               >
                                 حذف
                               </button>
@@ -6055,7 +6055,7 @@ export default function SalesManagement({
                     type="text"
                     required
                     placeholder="مثال: سلفون، شیرینک، جعبه کادویی"
-                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-650"
+                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-500"
                     value={editingPkgType ? editingPkgType.name : newPkgType.name}
                     onChange={(e) => editingPkgType ? setEditingPkgType({ ...editingPkgType, name: e.target.value }) : setNewPkgType({ ...newPkgType, name: e.target.value })}
                   />
@@ -6067,7 +6067,7 @@ export default function SalesManagement({
                     id="pkg-desc-input"
                     rows={3}
                     placeholder="توضیحات درباره جنس، ابعاد یا مشخصات ظاهری بسته‌بندی..."
-                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-650"
+                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 placeholder-zinc-500"
                     value={editingPkgType ? (editingPkgType.description || '') : newPkgType.description}
                     onChange={(e) => editingPkgType ? setEditingPkgType({ ...editingPkgType, description: e.target.value }) : setNewPkgType({ ...newPkgType, description: e.target.value })}
                   />
@@ -6163,7 +6163,7 @@ export default function SalesManagement({
                                 <button
                                   type="button"
                                   onClick={() => handleDeletePkgType(pt.id)}
-                                  className="text-xs text-rose-455 hover:text-rose-400 border border-rose-955/25 bg-rose-955/15 p-1 px-3 rounded-lg transition-all cursor-pointer"
+                                  className="text-xs text-rose-400 hover:text-rose-400 border border-rose-950/25 bg-rose-950/15 p-1 px-3 rounded-lg transition-all cursor-pointer"
                                 >
                                   حذف
                                 </button>
@@ -6584,7 +6584,7 @@ export default function SalesManagement({
                 <button
                   type="button"
                   onClick={() => handleSelectAllShelfTags(false)}
-                  className="text-xs px-3 py-1 bg-slate-800 hover:bg-slate-750 text-slate-400 rounded-lg font-bold transition-colors cursor-pointer border border-slate-700"
+                  className="text-xs px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded-lg font-bold transition-colors cursor-pointer border border-slate-700"
                 >
                   لغو انتخاب‌ها
                 </button>
@@ -6610,7 +6610,7 @@ export default function SalesManagement({
                     <th className="p-3.5 text-left">قیمت مصوب ({shelfTagCurrencyLabel})</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-850 text-slate-200">
+                <tbody className="divide-y divide-slate-800 text-slate-200">
                   {shelfTagFilteredProducts.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="text-center py-12 text-slate-500 font-medium">
@@ -6679,7 +6679,7 @@ export default function SalesManagement({
           : undefined;
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4" dir="rtl">
+          <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4" dir="rtl">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 max-w-lg w-full shadow-2xl text-right space-y-4 max-h-[90vh] overflow-y-auto">
               <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
                 <div>
@@ -6847,7 +6847,7 @@ export default function SalesManagement({
 
       {salePriceHistoryModalProduct && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           dir="rtl"
           onClick={() => setSalePriceHistoryModalProductId(null)}
         >
@@ -6880,8 +6880,8 @@ export default function SalesManagement({
       )}
 
       {confirmModal && (
-        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn">
+        <div className="fixed inset-0 overflow-y-auto z-[150] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
                 <AlertTriangle className="h-6 w-6 text-rose-500 animate-pulse" />

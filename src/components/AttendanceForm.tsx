@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { useErpFeedback } from './ui/ToastContext';
 import { AppDatabase, Personnel, AttendanceRecord, PayrollCalculationRules, ShiftAssignment } from '../types';
 import { toPersianDigits, toEnglishDigits, formatWithCommas, parseNumber, getTodayJalali, isEmployeeEligibleForMonth, isEmployeeDepartedInMonth, getDefaultYearMonthFromPeriod, isShiftAssignmentInMonth } from '../utils/persianUtils';
 import { getPeriodPayrollRules, getPeriodPersonnelCapabilities } from '../utils/periodIsolation';
@@ -537,6 +538,7 @@ const isDummyUnknownPersonnel = (p: Personnel): boolean => {
 };
 
 export default function AttendanceForm(props: AttendanceFormProps) {
+  const feedback = useErpFeedback();
   const { db, onUpdateDb, activePeriodId, isMonthLocked } = props;
 
   // Parse active period to default year and month
@@ -953,7 +955,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleRevertShiftToDefault = (mismatch: any) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
       return;
     }
     const cleanDate = normalizeDateStr(mismatch.dateStr);
@@ -974,12 +976,12 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     });
   };
 
-  const handleReevaluateMonthlyShiftScheme = () => {
+  const handleReevaluateMonthlyShiftScheme = async () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
       return;
     }
-    if (!confirm('آیا از بازنشانی و اعمال شیفت‌بندی جدید پایه برای این ماه اطمینان دارید؟ تمام تغییرات دستی این ماه بازنشانی خواهند شد.')) {
+    if (!(await feedback.confirm({ title: 'بازنشانی شیفت‌بندی ماهانه', message: 'آیا از بازنشانی و اعمال شیفت‌بندی جدید پایه برای این ماه اطمینان دارید؟ تمام تغییرات دستی این ماه بازنشانی خواهند شد.', confirmLabel: 'بازنشانی', variant: 'danger' }))) {
       return;
     }
     const ymPrefix = `${selectedYear}/${String(selectedMonth).padStart(2, '0')}`;
@@ -993,7 +995,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       ...db,
       shiftAssignments: updatedAssignments
     });
-    alert('شیفت‌بندی این ماه با موفقیت بازنشانی و طبق الگوی پایه مجدداً محاسبه گردید.');
+    feedback.success('شیفت‌بندی این ماه با موفقیت بازنشانی و طبق الگوی پایه مجدداً محاسبه گردید.');
   };
 
   const { personnelWithCirculation, personnelWithoutCirculation, presentPersonnelList } = useMemo(() => {
@@ -1096,7 +1098,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleRunSmartShiftDiagnostic = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان پایش و تغییر شیفت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان پایش و تغییر شیفت وجود ندارد.');
       return;
     }
 
@@ -1126,7 +1128,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     });
 
     if (candidates.length === 0) {
-      alert('پایش هوشمند انجام شد: هیچ شیفت پیشنهادی مناسب‌تر یا قابل تاییدی (منطبق با ماتریس توانمندی پرسنل) برای ترددهای دارای عدم تطابق، بدون شیفت، تایید شده یا مغایرت‌های غیرمجاز پیدا نشد.');
+      feedback.success('پایش هوشمند انجام شد: هیچ شیفت پیشنهادی مناسب‌تر یا قابل تاییدی (منطبق با ماتریس توانمندی پرسنل) برای ترددهای دارای عدم تطابق، بدون شیفت، تایید شده یا مغایرت‌های غیرمجاز پیدا نشد.');
       return;
     }
 
@@ -1145,7 +1147,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleApplySmartShiftFixes = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
       return;
     }
 
@@ -1246,19 +1248,19 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const summaryParts: string[] = [];
     if (assignedCount > 0) summaryParts.push(`${toPersianDigits(assignedCount)} مورد اصلاح و انتساب بهترین شیفت مجاز`);
     if (approvedCount > 0) summaryParts.push(`${toPersianDigits(approvedCount)} مورد تایید مغایرت غیرمجاز با انتخاب بهترین شیفت مجاز`);
-    alert(`عملیات پایش هوشمند با موفقیت برای ${toPersianDigits(totalProcessed)} مورد ثبت شد (${summaryParts.join(' و ')}).`);
+    feedback.success(`عملیات پایش هوشمند با موفقیت برای ${toPersianDigits(totalProcessed)} مورد ثبت شد (${summaryParts.join(' و ')}).`);
   };
 
   const handleUpdateShiftForDay = (empObj: any, weekdayName: string, selectedSectionId: string, dateStr?: string, customApprovedMismatches?: string[]) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر شیفت وجود ندارد.');
       return;
     }
     const isNoShift = selectedSectionId === 'none';
     if (!isNoShift) {
       const empCapabilities = getAuthorizedCapabilitiesForEmployee(empObj);
       if (!empCapabilities.includes(selectedSectionId)) {
-        alert(`خطا در انتساب شیفت: شیفت انتخاب‌شده جزو بخش‌های مجاز تعریف‌شده در «ماتریس ارزیابی توانمندی پرسنل در بخش‌های تولیدی» برای «${empObj?.fullName || 'این پرسنل'}» نیست.`);
+        feedback.error(`خطا در انتساب شیفت: شیفت انتخاب‌شده جزو بخش‌های مجاز تعریف‌شده در «ماتریس ارزیابی توانمندی پرسنل در بخش‌های تولیدی» برای «${empObj?.fullName || 'این پرسنل'}» نیست.`);
         return;
       }
     }
@@ -1411,7 +1413,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleSaveInlineAttendance = (mismatch: any, entryStr: string, exitStr: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان ویرایش تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان ویرایش تردد وجود ندارد.');
       return;
     }
     const timeRegex = /^([01]?[0-9]|2[0-3]):[0-5][0-9]$/;
@@ -1423,7 +1425,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     if (cleanExit && timeRegex.test(cleanExit)) parts.push(cleanExit);
 
     if (parts.length === 0) {
-      alert('لطفاً حداقل یک ساعت ورود یا خروج معتبر با فرمت HH:MM وارد نمایید (مثال: 08:00)');
+      feedback.warning('لطفاً حداقل یک ساعت ورود یا خروج معتبر با فرمت HH:MM وارد نمایید (مثال: 08:00)');
       return;
     }
 
@@ -1479,7 +1481,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleApproveMismatch = (mismatch: any, mode: 'mismatch' | 'anomaly' = 'mismatch') => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تایید یا تغییر مغایرت وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تایید یا تغییر مغایرت وجود ندارد.');
       return;
     }
     const recordKey = `${mismatch.employee.id}-${mismatch.dateStr}`;
@@ -1504,7 +1506,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   const handleUnapproveMismatch = (item: any) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر وضعیت تایید وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر وضعیت تایید وجود ندارد.');
       return;
     }
     const recordKey = `${item.employee.id}-${item.dateStr}`;
@@ -4051,7 +4053,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   // Handle file upload (supporting .dat, .txt, .csv, .log formats from attendance devices)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان بارگذاری تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان بارگذاری تردد وجود ندارد.');
       e.target.value = '';
       return;
     }
@@ -4060,17 +4062,17 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
     const reader = new FileReader();
 
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const text = event.target?.result as string;
         if (!text) {
-          alert('فایل تهی است یا محتوای معتبری ندارد.');
+          feedback.warning('فایل تهی است یا محتوای معتبری ندارد.');
           return;
         }
 
         const lines = text.split(/\r?\n/);
         if (lines.length === 0) {
-          alert('فایل تهی است.');
+          feedback.warning('فایل تهی است.');
           return;
         }
 
@@ -4234,7 +4236,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         });
 
         if (groupedMap.size === 0) {
-          alert(`هیچ رکورد تردد معتبری در این فایل پیدا نشد.\n\nتعداد کل ردیف‌های فایل: ${toPersianDigits(totalLinesParsed + skippedLinesCount)}`);
+          feedback.info(`هیچ رکورد تردد معتبری در این فایل پیدا نشد.\n\nتعداد کل ردیف‌های فایل: ${toPersianDigits(totalLinesParsed + skippedLinesCount)}`);
           return;
         }
 
@@ -4304,9 +4306,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         } else {
           // If no records strictly matched (for example, the file dates had another year/month or days only),
           // offer to assign them to the currently selected month:
-          const shouldAssignToSelectedMonth = confirm(
-            `تاریخ‌های موجود در فایل با ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» منطبق نیستند.\n\nآیا مایلید رکوردهای کارکرد این فایل به عنوان ترددهای ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» ثبت و ذخیره گردند؟\n\n(با تایید، روزهای کارکرد موجود به ماه ${curMonthLabel} منتسب می‌شوند)`
-          );
+          const shouldAssignToSelectedMonth = await feedback.confirm({
+            title: 'تطبیق ماه تردد',
+            confirmLabel: 'انتساب به ماه انتخابی',
+            variant: 'primary',
+            message: (
+            `تاریخ‌های موجود در فایل با ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» منطبق نیستند.\n\nآیا مایلید رکوردهای کارکرد این فایل به عنوان ترددهای ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» ثبت و ذخیره گردند؟\n\n(با تایید، روزهای کارکرد موجود به ماه ${curMonthLabel} منتسب می‌شوند)`)
+          });
           if (shouldAssignToSelectedMonth) {
             finalRecordsForThisMonth = newRecords.map(r => {
               const dayStr = (r.date || '').split('/')[2] || '01';
@@ -4321,7 +4327,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
               };
             });
           } else {
-            alert(`عملیات بارگذاری تردد لغو گردید. لطفاً فایل تردد مربوط به ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» را بارگذاری فرمایید.`);
+            feedback.warning(`عملیات بارگذاری تردد لغو گردید. لطفاً فایل تردد مربوط به ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» را بارگذاری فرمایید.`);
             return;
           }
         }
@@ -4362,10 +4368,10 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         });
 
         const finalMonthLabel = monthsList.find(m => m.value === activeM)?.label || `ماه ${activeM}`;
-        alert(`پردازش و ثبت فایل تردد با موفقیت انجام شد:\n\n✓ تعداد ${toPersianDigits(finalRecordsForThisMonth.length)} روز-کارکرد برای ماه «${finalMonthLabel} ${toPersianDigits(activeY)}» در سامانه ثبت و ذخیره گردید.\n✓ عملکرد ورود و خروج پرسنل با موفقیت به‌روزرسانی شد.\n✓ تعداد کدهای نامشخص این ماه: ${toPersianDigits(monthUnknownCodes.size)}\n✓ تعداد کل ردیف‌های خوانده‌شده: ${toPersianDigits(totalLinesParsed)}`);
+        feedback.success(`پردازش و ثبت فایل تردد با موفقیت انجام شد:\n\n✓ تعداد ${toPersianDigits(finalRecordsForThisMonth.length)} روز-کارکرد برای ماه «${finalMonthLabel} ${toPersianDigits(activeY)}» در سامانه ثبت و ذخیره گردید.\n✓ عملکرد ورود و خروج پرسنل با موفقیت به‌روزرسانی شد.\n✓ تعداد کدهای نامشخص این ماه: ${toPersianDigits(monthUnknownCodes.size)}\n✓ تعداد کل ردیف‌های خوانده‌شده: ${toPersianDigits(totalLinesParsed)}`);
       } catch (err) {
         console.error(err);
-        alert('خطایی در خواندن فایل رخ داد. لطفاً ساختار فایل را کنترل کنید.');
+        feedback.error('خطایی در خواندن فایل رخ داد. لطفاً ساختار فایل را کنترل کنید.');
       }
     };
 
@@ -4376,7 +4382,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   // Handler to apply records fetched online directly from XFace 60 N (ZMM510) device
   const handleApplyRecordsFromDevice = (newRecords: AttendanceRecord[]) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت تردد از دستگاه وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت تردد از دستگاه وجود ندارد.');
       return;
     }
     if (!newRecords || newRecords.length === 0) return;
@@ -4405,7 +4411,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
     if (monthMatchingRecords.length === 0) {
       const curMonthLabel = monthsList.find(m => m.value === targetMonth)?.label || `ماه ${targetMonth}`;
-      alert(`ترددهای واکشی‌شده از دستگاه حاوی اطلاعاتی برای ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» نمی‌باشند.`);
+      feedback.info(`ترددهای واکشی‌شده از دستگاه حاوی اطلاعاتی برای ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» نمی‌باشند.`);
       return;
     }
 
@@ -4429,7 +4435,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   // Auto register unknown device codes as "نامشخص" personnel
   const handleAutoRegisterUnknowns = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت پرسنل جدید یا تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت پرسنل جدید یا تغییر تردد وجود ندارد.');
       return;
     }
     if (unregisteredCodes.length === 0) return;
@@ -4516,16 +4522,16 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     onUpdateDb(updatedDb);
 
     if (registeredNow.length > 0) {
-      alert(`تعداد ${toPersianDigits(registeredNow.length)} پرسنل جدید با نام "نامشخص" و کد پرسنلی حضور و غیاب مربوطه با موفقیت در پرونده‌های پرسنلی ثبت شدند.`);
+      feedback.success(`تعداد ${toPersianDigits(registeredNow.length)} پرسنل جدید با نام "نامشخص" و کد پرسنلی حضور و غیاب مربوطه با موفقیت در پرونده‌های پرسنلی ثبت شدند.`);
     } else {
-      alert('تمامی کدهای نامشخص با موفقیت با پرونده‌های پرسنلی موجود تطبیق داده شدند.');
+      feedback.success('تمامی کدهای نامشخص با موفقیت با پرونده‌های پرسنلی موجود تطبیق داده شدند.');
     }
   };
 
   // Assign an unregistered attendance code to a registered personnel
   const handleAssignCodeToPersonnel = (code: string, pId: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان انتساب کد تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان انتساب کد تردد وجود ندارد.');
       return;
     }
     const cleanInput = normalizeAttCode(code);
@@ -4608,13 +4614,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
     const targetPersonnel = (db.personnel || []).find(p => p.id === pId);
     const pName = targetPersonnel ? (targetPersonnel.fullName || `${targetPersonnel.firstName || ''} ${targetPersonnel.lastName || ''}`.trim()) : 'پرسنل';
-    alert(`کد حضور و غیاب ${toPersianDigits(displayCode)} با موفقیت به «${pName}» انتصاب داده شد و در پرونده پرسنلی وی ذخیره گردید.`);
+    feedback.success(`کد حضور و غیاب ${toPersianDigits(displayCode)} با موفقیت به «${pName}» انتصاب داده شد و در پرونده پرسنلی وی ذخیره گردید.`);
   };
 
   // Clear all attendance records and payroll calculations for active period
   const handleClearPeriodData = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان پاک‌سازی ترددها وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان پاک‌سازی ترددها وجود ندارد.');
       setShowClearConfirm(false);
       return;
     }
@@ -4638,11 +4644,11 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   // Auto-correct records of personnel with only 1 clock entry/exit transaction based on shifts
   const handleAutoCorrectSingleTimes = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان اصلاح خودکار ترددها وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان اصلاح خودکار ترددها وجود ندارد.');
       return;
     }
     if (!records || records.length === 0) {
-      alert('هیچ رکورد ترددی برای پردازش بارگذاری نشده است.');
+      feedback.info('هیچ رکورد ترددی برای پردازش بارگذاری نشده است.');
       return;
     }
 
@@ -4794,7 +4800,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       setApprovedReportIds(reportsList.map(r => r.id)); // Default to all approved
       setShowReportsModal(true);
     } else {
-      alert(`هیچ تردد تک‌ساعته قابل اصلاحی بر اساس برنامه شیفت پرسنل یافت نشد.
+      feedback.error(`هیچ تردد تک‌ساعته قابل اصلاحی بر اساس برنامه شیفت پرسنل یافت نشد.
 ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد تک‌ساعته یافت شد، اما شیفتی برای این پرسنل در روزهای مربوطه تعریف نشده است.` : ''}`);
     }
   };
@@ -4934,7 +4940,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
   const handleApplyCorrections = () => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان اعمال اصلاحات هوشمند وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان اعمال اصلاحات هوشمند وجود ندارد.');
       return;
     }
     if (pendingCorrectedRecords) {
@@ -4951,14 +4957,14 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       setPendingCorrectedRecords(null);
       setApprovedReportIds([]);
       setShowReportsModal(false);
-      alert('اصلاحات هوشمند با موفقیت به جدول ترددها اعمال و در سیستم ثبت گردید.');
+      feedback.success('اصلاحات هوشمند با موفقیت به جدول ترددها اعمال و در سیستم ثبت گردید.');
     }
   };
 
   // Revert a system corrected record
   const handleRevertSystemCorrection = (recordId: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -4982,7 +4988,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   // Modify a record's specific time
   const handleTimeChange = (recordId: string, timeIdx: number, newVal: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -5016,7 +5022,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
   const handleSaveDailyAttendanceCorrection = (dateStr: string, entryTime: string, exitTime: string, emp: Personnel) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان اصلاح تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان اصلاح تردد وجود ندارد.');
       return;
     }
     const cleanEntry = toEnglishDigits(entryTime).trim();
@@ -5071,13 +5077,13 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       attendanceRecords: [...baseRecords, ...updatedRecords]
     });
 
-    alert(`تردد روز ${toPersianDigits(dateStr)} جهت پرسنل با موفقیت اصلاح و ثبت مجدد گردید.`);
+    feedback.success(`تردد روز ${toPersianDigits(dateStr)} جهت پرسنل با موفقیت اصلاح و ثبت مجدد گردید.`);
   };
 
   // Add a new time transaction to a record
   const handleAddTime = (recordId: string, timeVal: string, forcedStatus?: number) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     if (!timeVal.trim()) return;
@@ -5118,7 +5124,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   // Toggle status of a specific time between Entry (0) and Exit (1)
   const handleToggleStatus = (recordId: string, timeIdx: number) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -5140,7 +5146,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   // Delete a specific time from a record
   const handleDeleteTime = (recordId: string, timeVal: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -5169,7 +5175,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   // Convert/promote an extra entry/exit to main Entry or Exit
   const handlePromoteToMain = (recordId: string, additionalTimeIdx: number, targetSlot: 'entry' | 'exit') => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -5236,7 +5242,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   // Swap main entry and exit times by swapping their status values
   const handleSwapEntryExit = (recordId: string) => {
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
     const updated = records.map(r => {
@@ -5432,21 +5438,21 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   const handleAddRecordManually = (e: React.FormEvent) => {
     e.preventDefault();
     if (isMonthLocked) {
-      alert('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت تردد دستی وجود ندارد.');
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت تردد دستی وجود ندارد.');
       return;
     }
     if (!manualEmployeeId) {
-      alert('لطفاً پرسنل مورد نظر را انتخاب نمایید.');
+      feedback.warning('لطفاً پرسنل مورد نظر را انتخاب نمایید.');
       return;
     }
     if (!manualDate.trim()) {
-      alert('لطفاً تاریخ را وارد نمایید.');
+      feedback.warning('لطفاً تاریخ را وارد نمایید.');
       return;
     }
 
     const matchedEmployee = (db.personnel || []).find(p => p.id === manualEmployeeId);
     if (!matchedEmployee) {
-      alert('پرسنل یافت نشد.');
+      feedback.error('پرسنل یافت نشد.');
       return;
     }
 
@@ -5473,14 +5479,14 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       sortedStatuses = pairs.map(p => p.status);
     } else if (manualType === 'entry_only') {
       if (!manualTime1.trim()) {
-        alert('لطفاً ساعت ورود را وارد نمایید.');
+        feedback.warning('لطفاً ساعت ورود را وارد نمایید.');
         return;
       }
       sortedTimes = [toEnglishDigits(manualTime1).trim()];
       sortedStatuses = [0];
     } else if (manualType === 'exit_only') {
       if (!manualTime2.trim()) {
-        alert('لطفاً ساعت خروج را وارد نمایید.');
+        feedback.warning('لطفاً ساعت خروج را وارد نمایید.');
         return;
       }
       sortedTimes = [toEnglishDigits(manualTime2).trim()];
@@ -5563,13 +5569,13 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
     setManualEmployeeId('');
     setManualDate('');
     setShowAddManualForm(false);
-    alert('رکورد تردد دستی با موفقیت افزوده و ثبت گردید و جدول بر اساس تاریخ مرتب شد.');
+    feedback.success('رکورد تردد دستی با موفقیت افزوده و ثبت گردید و جدول بر اساس تاریخ مرتب شد.');
   };
 
   // Professional Single-Page A4 Performance Card Print Handler
   const handlePrintPersonnelPerformance = () => {
     if (!inspectionDetails || !inspectionDetails.employee) {
-      alert('لطفاً ابتدا پرسنل مورد نظر را جهت چاپ کارنامه عملکرد انتخاب نمایید.');
+      feedback.warning('لطفاً ابتدا پرسنل مورد نظر را جهت چاپ کارنامه عملکرد انتخاب نمایید.');
       return;
     }
 
@@ -5968,14 +5974,14 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-fadeIn">
         
         {/* Step 1: Configuration */}
-        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-850 space-y-4 shadow-lg lg:col-span-1">
-          <h4 className="text-xs font-black text-rose-400 flex items-center gap-2 border-b border-slate-850 pb-3">
+        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-4 shadow-lg lg:col-span-1">
+          <h4 className="text-xs font-black text-rose-400 flex items-center gap-2 border-b border-slate-800 pb-3">
             <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse"></span>
             تنظیم زمان و دریافت فایل ترددها
           </h4>
 
           {/* Month & Year Display (linked to top-of-page settings) */}
-          <div className="bg-slate-900 border border-slate-850 rounded-2xl p-3.5 text-right space-y-1.5">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 text-right space-y-1.5">
             <span className="text-[11px] text-slate-400 font-extrabold block">دوره محاسباتی فعال (تنظیم شده در بالای صفحه):</span>
             <div className="flex items-center gap-2 text-rose-400 font-black text-xs">
               <Calendar className="h-4 w-4 text-rose-500" />
@@ -6106,9 +6112,9 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
         </div>
 
         {/* Step 2: Unregistered Personnel alerts and auto registration */}
-        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-850 space-y-4 shadow-lg lg:col-span-2 flex flex-col justify-between">
+        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-4 shadow-lg lg:col-span-2 flex flex-col justify-between">
           <div className="space-y-4">
-            <h4 className="text-xs font-black text-amber-400 flex items-center gap-2 border-b border-slate-850 pb-3">
+            <h4 className="text-xs font-black text-amber-400 flex items-center gap-2 border-b border-slate-800 pb-3">
               <AlertTriangle className="h-4 w-4 text-amber-500" />
               تطبیق‌دهنده کد پرسنلی حضور و غیاب و ثبت «نامشخص»
             </h4>
@@ -6129,7 +6135,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   {unregisteredCodes.map(code => {
                     const selectedPId = selectedPersonnelMap[code] || '';
                     return (
-                      <div key={code} className="bg-slate-900 border border-slate-850 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <div key={code} className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-extrabold text-white bg-amber-500/20 text-amber-400 px-2.5 py-1 rounded-lg font-mono">
                             کد {toPersianDigits(code)}
@@ -6176,7 +6182,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                             className={`w-full py-1.5 px-3 rounded-xl text-xs font-bold transition-all text-center flex items-center justify-center gap-1.5 ${
                               selectedPId && !isMonthLocked
                                 ? 'bg-amber-500 text-slate-950 hover:bg-amber-400 font-extrabold shadow-md shadow-amber-500/10 cursor-pointer'
-                                : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-850'
+                                : 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-800'
                             }`}
                           >
                             <Save className="h-3.5 w-3.5" />
@@ -6220,8 +6226,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Tab: Shift & Attendance Mismatch Report */}
       {activeTab === 'mismatches' && isDataLoaded && (
-        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-850 space-y-6 shadow-xl animate-fadeIn" id="shift-attendance-mismatches">
-          <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4 border-b border-slate-850 pb-4">
+        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-6 shadow-xl animate-fadeIn" id="shift-attendance-mismatches">
+          <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4 border-b border-slate-800 pb-4">
             <div className="space-y-1 text-right w-full xl:w-auto">
               <div className="flex flex-wrap items-center gap-2.5 justify-start">
                 <AlertTriangle className="h-5 w-5 text-amber-500 animate-pulse" />
@@ -6313,7 +6319,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           </div>
 
           {/* Sub-Section Mode Switcher */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/60 p-2 rounded-2xl border border-slate-850" dir="rtl">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/60 p-2 rounded-2xl border border-slate-800" dir="rtl">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -6441,7 +6447,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
               <>
                 {/* Stats Row */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" dir="rtl">
-                  <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3">
+                  <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3">
                     <div className={`p-2.5 rounded-xl shrink-0 ${
                       mismatchViewMode === 'approved' ? 'bg-emerald-500/10 text-emerald-400' : mismatchViewMode === 'anomalies' ? 'bg-rose-500/10 text-rose-400' : 'bg-amber-500/10 text-amber-500'
                     }`}>
@@ -6463,7 +6469,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                     </div>
                   </div>
 
-                  <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3">
+                  <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3">
                     <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-xl shrink-0">
                       <Users className="h-5 w-5" />
                     </div>
@@ -6475,7 +6481,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                     </div>
                   </div>
 
-                  <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3">
+                  <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3">
                     <div className="p-2.5 bg-emerald-500/10 text-emerald-500 rounded-xl shrink-0">
                       <CheckCircle className="h-5 w-5" />
                     </div>
@@ -6500,9 +6506,9 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   </div>
                 ) : (
                   <div className="space-y-4" dir="rtl">
-                    <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-950/40">
+                    <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/40">
                       <div className="overflow-x-auto">
-                        <table className="min-w-full divide-y divide-slate-850 text-right text-xs">
+                        <table className="min-w-full divide-y divide-slate-800 text-right text-xs">
                           <thead className="bg-slate-900 text-slate-300 font-bold">
                             <tr>
                               <th className="px-4 py-3 text-right">پرسنل / کد حضور غیاب</th>
@@ -6513,7 +6519,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                               <th className="px-4 py-3 text-center w-[350px]">عملیات پایش و اصلاح هوشمند مغایرت‌ها</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-slate-850 bg-slate-950/20 text-slate-300">
+                          <tbody className="divide-y divide-slate-800 bg-slate-950/20 text-slate-300">
                             {currentRows.map((mismatch, idx) => {
                               const recordKey = `${mismatch.employee.id}-${mismatch.dateStr}`;
                               const approvalScopeKey = mismatchViewMode === 'approved'
@@ -6865,8 +6871,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Step 3: Personnel Monthly Performance Inspector */}
       {activeTab === 'performance' && isDataLoaded && inspectionDetails && (
-        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-850 space-y-6 shadow-xl animate-fadeIn" id="monthly-performance-inspector">
-          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-850 pb-5">
+        <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-6 shadow-xl animate-fadeIn" id="monthly-performance-inspector">
+          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-800 pb-5">
             <div className="space-y-1 text-right">
               <div className="flex items-center gap-2.5">
                 <Users className="h-5 w-5 text-rose-500 shrink-0" />
@@ -6933,7 +6939,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           {/* Performance Summary Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-4 gap-4">
             {/* Mismatch Status Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className={`p-2.5 ${(inspectionDetails.shiftMismatches || []).length > 0 ? 'bg-amber-500/10 text-amber-500 animate-pulse' : 'bg-emerald-500/10 text-emerald-500'} rounded-xl shrink-0`}>
                   <AlertTriangle className="h-5 w-5" />
@@ -6951,7 +6957,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Duration Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-xl shrink-0">
                   <Clock className="h-5 w-5" />
@@ -6966,7 +6972,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Normal Work Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-emerald-500/10 text-emerald-500 rounded-xl shrink-0">
                   <Briefcase className="h-5 w-5" />
@@ -6981,7 +6987,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Present Days Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-emerald-500/10 text-emerald-500 rounded-xl shrink-0">
                   <CheckCircle className="h-5 w-5" />
@@ -6996,7 +7002,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Absent Days Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-xl shrink-0">
                   <X className="h-5 w-5" />
@@ -7011,7 +7017,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Delay Card (Normal) */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-amber-500/10 text-amber-500 rounded-xl shrink-0">
                   <AlertCircle className="h-5 w-5" />
@@ -7026,7 +7032,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Delay Card (Friday) */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-xl shrink-0">
                   <AlertCircle className="h-5 w-5" />
@@ -7041,7 +7047,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Delay Card (Holiday) */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-red-500/10 text-red-500 rounded-xl shrink-0">
                   <AlertCircle className="h-5 w-5" />
@@ -7056,7 +7062,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Early Overtime Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-sky-500/10 text-sky-500 rounded-xl shrink-0">
                   <Plus className="h-5 w-5" />
@@ -7071,7 +7077,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Late Overtime Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2.5 bg-sky-500/10 text-sky-500 rounded-xl shrink-0">
                   <Plus className="h-5 w-5" />
@@ -7088,7 +7094,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
 
             {/* Total Friday Work Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-purple-500/10 text-purple-500 rounded-xl shrink-0">
                   <Calendar className="h-5 w-5" />
@@ -7103,7 +7109,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Holiday Work Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-purple-500/10 text-purple-500 rounded-xl shrink-0">
                   <Calendar className="h-5 w-5" />
@@ -7118,7 +7124,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Break Time Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-amber-500/10 text-amber-400 rounded-xl shrink-0">
                   <Clock className="h-5 w-5" />
@@ -7133,7 +7139,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Total Unauthorized Presence Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-rose-500/10 text-rose-400 rounded-xl shrink-0">
                   <AlertTriangle className="h-5 w-5" />
@@ -7148,7 +7154,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Net Presence Duration Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-sky-500/10 text-sky-400 rounded-xl shrink-0">
                   <Clock className="h-5 w-5" />
@@ -7163,7 +7169,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Mandatory Overtime Card */}
-            <div className="bg-slate-900/50 border border-slate-850 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 justify-between min-w-0">
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="p-2.5 bg-sky-500/10 text-sky-400 rounded-xl shrink-0">
                   <Plus className="h-5 w-5" />
@@ -7179,7 +7185,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           </div>
 
           {/* Final Performance Calculations Strip (کارنامه عملکرد نهایی) */}
-          <div className="bg-slate-900/80 border border-sky-850/60 rounded-2xl p-4 space-y-3">
+          <div className="bg-slate-900/80 border border-sky-900/60 rounded-2xl p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <div className="flex items-center gap-2">
                 <CheckCircle className="h-4 w-4 text-sky-400" />
@@ -7254,9 +7260,9 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           </div>
 
           {/* Daily grid container */}
-          <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-950/40">
+          <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/40">
             {/* Table Header Action Bar */}
-            <div className="bg-slate-900/90 border-b border-slate-850 px-4 py-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="bg-slate-900/90 border-b border-slate-800 px-4 py-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Calendar className="h-4 w-4 text-rose-500" />
                 <span className="text-xs font-black text-white">
@@ -7277,7 +7283,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
               </button>
             </div>
             <div className="max-h-[450px] overflow-y-auto">
-              <table className="min-w-full divide-y divide-slate-850 text-right text-xs">
+              <table className="min-w-full divide-y divide-slate-800 text-right text-xs">
                 <thead className="bg-slate-900 text-slate-300 font-bold sticky top-0 z-10">
                   <tr>
                     <th className="px-4 py-3 text-right w-[8%]">روز ماه</th>
@@ -7301,7 +7307,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                     <th className="px-4 py-3 text-center w-[8%]">عملیات</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-850">
+                <tbody className="divide-y divide-slate-800">
                   {inspectionDetails.daysDetails.map((day) => {
                     const currentAssignment = getEmployeeShiftAssignmentForWeekday(inspectionDetails.employee, day.weekday, day.dateStr);
                     const isNoShift = !currentAssignment || currentAssignment.deptId === 'none' || currentAssignment.shiftId === 'none' || currentAssignment.isOnLeave;
@@ -7371,7 +7377,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                           ) : day.isPresent ? (
                             <div className="flex items-center justify-center gap-1.5 flex-wrap">
                               {day.times.map((t, idx) => (
-                                <span key={idx} className="px-2 py-0.5 bg-slate-850 text-slate-200 rounded-lg border border-slate-750 text-[11px] font-bold">
+                                <span key={idx} className="px-2 py-0.5 bg-slate-800 text-slate-200 rounded-lg border border-slate-700 text-[11px] font-bold">
                                   {toPersianDigits(t)}
                                 </span>
                               ))}
@@ -7395,7 +7401,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                         </td>
                         <td className="px-4 py-3 text-center font-mono font-bold text-slate-300">
                           {day.isPresent && day.workedMin > 0 ? (
-                            <span className="text-[12px] bg-slate-850 text-slate-300 px-2 py-1 border border-slate-750 rounded-lg font-mono tracking-wider" title={formatMinutesToHoursAndMinutes(day.workedMin)}>
+                            <span className="text-[12px] bg-slate-800 text-slate-300 px-2 py-1 border border-slate-700 rounded-lg font-mono tracking-wider" title={formatMinutesToHoursAndMinutes(day.workedMin)}>
                               {toPersianDigits(formatMinutesToHM(day.workedMin))}
                             </span>
                           ) : (
@@ -7530,7 +7536,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                               <button
                                 type="button"
                                 onClick={() => setEditingDayNum(null)}
-                                className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold px-2 py-1 rounded-lg text-[10px] cursor-pointer transition-all border border-slate-750"
+                                className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold px-2 py-1 rounded-lg text-[10px] cursor-pointer transition-all border border-slate-700"
                               >
                                 انصراف
                               </button>
@@ -7781,7 +7787,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       {/* Manual Insert Form */}
       {showAddManualForm && (
         <form onSubmit={handleAddRecordManually} className="bg-slate-950 p-6 rounded-2xl border border-rose-500/30 shadow-2xl space-y-5 animate-fade-in max-w-xl">
-          <div className="flex items-center gap-2 border-b border-slate-850 pb-3">
+          <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
             <Plus className="h-5 w-5 text-rose-500" />
             <h4 className="text-sm font-black text-white">ثبت دستی یا مجزای تردد روزانه پرسنل</h4>
           </div>
@@ -7861,7 +7867,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-850">
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
             <button
               type="submit"
               className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold transition-all cursor-pointer shadow-lg shadow-rose-600/15"
@@ -7871,7 +7877,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             <button
               type="button"
               onClick={() => setShowAddManualForm(false)}
-              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-350 hover:text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
             >
               انصراف
             </button>
@@ -7894,7 +7900,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   <th className="px-1.5 py-3 font-extrabold text-center w-[14%] text-[11px] tracking-wide text-slate-400">وضعیت ترتیب / نوع خطا</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-850 bg-slate-950/20">
+              <tbody className="divide-y divide-slate-800 bg-slate-950/20">
                 {filteredRecords.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-4 py-12 text-center text-slate-500 text-xs font-bold">
@@ -7947,7 +7953,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Discrepancy Correction Report Modal */}
       {showReportsModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-6 text-right max-h-[90vh] overflow-y-auto shadow-2xl flex flex-col gap-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
@@ -7975,7 +7981,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             <div className="overflow-x-auto border border-slate-800 rounded-xl bg-slate-950/50">
-              <table className="min-w-full divide-y divide-slate-850 text-right text-xs">
+              <table className="min-w-full divide-y divide-slate-800 text-right text-xs">
                 <thead className="bg-slate-950 text-slate-400 font-bold">
                   <tr>
                     <th className="px-4 py-2.5 text-center w-12">
@@ -8003,7 +8009,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                     <th className="px-4 py-2.5 text-right text-rose-400">شرح مغایرت با شیفت</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-850">
+                <tbody className="divide-y divide-slate-800">
                   {correctionReports.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="px-4 py-8 text-center text-slate-500 font-bold">
@@ -8120,7 +8126,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   disabled={approvedReportIds.length === 0 || isMonthLocked}
                   className={`px-5 py-1.5 rounded-lg text-xs font-bold shadow-lg transition-all flex items-center gap-1.5 ${
                     approvedReportIds.length === 0 || isMonthLocked
-                      ? 'bg-slate-850 text-slate-500 border border-slate-800 cursor-not-allowed shadow-none'
+                      ? 'bg-slate-800 text-slate-500 border border-slate-800 cursor-not-allowed shadow-none'
                       : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/15 cursor-pointer'
                   }`}
                 >
@@ -8135,8 +8141,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Clear Period Data Confirmation Modal */}
       {showClearConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
-          <div className="bg-slate-900 border border-slate-850 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl flex flex-col gap-4">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl flex flex-col gap-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-2 text-rose-500 border-b border-slate-800 pb-3">
               <AlertTriangle className="h-5 w-5 animate-pulse" />
               <h3 className="text-sm font-black text-white">هشدار: پاک کردن تمامی اطلاعات این دوره</h3>
@@ -8150,7 +8156,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
               <button
                 type="button"
                 onClick={() => setShowClearConfirm(false)}
-                className="px-4 py-2 bg-slate-850 hover:bg-slate-800 text-slate-300 border border-slate-800 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-800 text-slate-300 border border-slate-800 rounded-xl text-xs font-bold transition-all cursor-pointer"
               >
                 انصراف
               </button>
@@ -8169,8 +8175,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Excel Attendance Import Mode Selection Modal (Group vs Individual) */}
       {showExcelImportModeModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-xl w-full shadow-2xl text-right overflow-hidden">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn" dir="rtl">
+          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-xl w-full shadow-2xl text-right overflow-hidden max-h-[90vh]">
             {/* Header */}
             <div className="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
               <div className="flex items-center gap-2.5">
@@ -8343,7 +8349,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Group / Individual Excel Attendance Import Result & Detailed Error Report Modal */}
       {groupExcelImportReport && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn" dir="rtl">
           <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl text-right overflow-hidden">
             {/* Header */}
             <div className="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
@@ -8541,7 +8547,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Online Hardware Connection Modal for XFace 60 N */}
       {isDeviceModalOpen && (
-        <div className="fixed inset-0 z-[200] bg-black/80 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto flex items-start sm:items-center justify-center animate-fadeIn" dir="rtl">
+        <div className="fixed inset-0 z-[200] bg-slate-950/70 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto flex items-start sm:items-center justify-center animate-fadeIn" dir="rtl">
           <div className="bg-slate-900 border border-slate-700 w-full max-w-5xl max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-3xl shadow-2xl p-6 space-y-4 my-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-3">
@@ -8607,7 +8613,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
         };
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
+          <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn" dir="rtl">
             <div className="bg-slate-900 border border-amber-500/40 rounded-2xl max-w-4xl w-full p-6 text-right shadow-2xl flex flex-col gap-4 max-h-[88vh] overflow-hidden">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div className="flex items-center gap-2 text-amber-400">
@@ -9044,7 +9050,7 @@ function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked
                 <RotateCcw className="h-2.5 w-2.5 text-amber-400 animate-spin-reverse" />
                 <span>بازگردانی اصلاح سیستم</span>
               </button>
-              <span className="text-[9.5px] text-slate-400 font-medium bg-slate-900/60 px-1.5 py-0.5 rounded border border-slate-850">
+              <span className="text-[9.5px] text-slate-400 font-medium bg-slate-900/60 px-1.5 py-0.5 rounded border border-slate-800">
                 تنظیم خودکار شیفت
               </span>
             </div>
@@ -9156,7 +9162,7 @@ function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked
               تردد مرتب
             </span>
           ) : rec.times.length === 0 ? (
-            <span className="text-slate-500 text-[10px] font-medium bg-slate-900/50 px-2 py-0.5 rounded border border-slate-850">بدون کارکرد</span>
+            <span className="text-slate-500 text-[10px] font-medium bg-slate-900/50 px-2 py-0.5 rounded border border-slate-800">بدون کارکرد</span>
           ) : rec.times.length > 2 && rec.times.length % 2 === 0 ? (
             <span className="px-2.5 py-0.5 bg-sky-500/10 text-sky-300 border border-sky-500/25 rounded-full text-[10px] font-extrabold flex items-center gap-1 shadow-sm w-fit select-none">
               <CheckCircle className="h-3 w-3 text-sky-400" />

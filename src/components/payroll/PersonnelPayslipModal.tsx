@@ -946,7 +946,7 @@ export const PersonnelPayslipModal: React.FC<PersonnelPayslipModalProps> = ({
 
   const modalContent = (
     <div
-      className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-hidden"
+      className="fixed inset-0 z-[90] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-hidden"
       dir="rtl"
       onClick={onClose}
     >

@@ -1021,7 +1021,7 @@ export default function DatabaseServerPanel({
               type="button"
               disabled={isBusy}
               onClick={handleManualPull}
-              className="bg-zinc-800 hover:bg-zinc-750 text-zinc-100 border border-zinc-700 text-xs font-bold px-3.5 py-2.5 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
+              className="bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 text-xs font-bold px-3.5 py-2.5 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
             >
               <RefreshCw className={`h-4 w-4 text-emerald-400 ${isBusy || pgSyncState === 'syncing' ? 'animate-spin' : ''}`} />
               {isPgConnected ? 'بروزرسانی از PostgreSQL' : 'بررسی مجدد اتصال سرور'}
@@ -1060,7 +1060,7 @@ export default function DatabaseServerPanel({
                 <button
                   type="button"
                   onClick={onOpenCopyFromBranch}
-                  className="bg-zinc-800 hover:bg-zinc-750 text-sky-300 border border-sky-700/40 text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
+                  className="bg-zinc-800 hover:bg-zinc-700 text-sky-300 border border-sky-700/40 text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
                 >
                   <Copy className="h-4 w-4" /> کپی اطلاعات از شعبه دیگر
                 </button>
@@ -1199,7 +1199,7 @@ export default function DatabaseServerPanel({
               <button
                 type="button"
                 onClick={openCreateRoleModal}
-                className="bg-zinc-800 hover:bg-zinc-750 text-amber-300 border border-amber-700/40 text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
+                className="bg-zinc-800 hover:bg-zinc-700 text-amber-300 border border-amber-700/40 text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-all"
               >
                 <KeyRound className="h-4 w-4" /> تعریف نقش کاربری جدید
               </button>
@@ -1313,7 +1313,7 @@ export default function DatabaseServerPanel({
                   const allowedBr = normalizeAllowedBranches(u.allowedBranches);
                   const allBranchesAllowed = u.role === 'مدیر ارشد' || allowedBr.includes('*');
                   return (
-                    <tr key={u.id || u.username} className="hover:bg-zinc-850/40">
+                    <tr key={u.id || u.username} className="hover:bg-zinc-800/40">
                       <td className="py-2.5 px-3 font-mono font-bold text-zinc-200">{u.username}</td>
                       <td className="py-2.5 px-3 text-zinc-300">{u.fullName || u.name}</td>
                       <td className="py-2.5 px-3">
@@ -1408,7 +1408,7 @@ export default function DatabaseServerPanel({
           {auditLogs.length === 0 ? (
             <p className="text-xs text-zinc-500">هنوز رویدادی در PostgreSQL ثبت نشده است.</p>
           ) : (
-            <div className="max-h-56 overflow-y-auto border border-zinc-850 rounded-xl">
+            <div className="max-h-56 overflow-y-auto border border-zinc-800 rounded-xl">
               <table className="w-full text-[11px] text-right">
                 <thead className="bg-zinc-950 text-zinc-400 sticky top-0">
                   <tr>
@@ -1421,7 +1421,7 @@ export default function DatabaseServerPanel({
                 </thead>
                 <tbody className="divide-y divide-zinc-800/50">
                   {auditLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-zinc-850/30">
+                    <tr key={log.id} className="hover:bg-zinc-800/30">
                       <td className="py-1.5 px-3 font-mono font-bold text-emerald-400">{log.username}</td>
                       <td className="py-1.5 px-3 font-mono text-zinc-200">{log.action}</td>
                       <td className="py-1.5 px-3 font-mono text-zinc-400">{log.collectionKey || '-'}</td>
@@ -1516,7 +1516,7 @@ export default function DatabaseServerPanel({
                 type="button"
                 onClick={onTestSqlServerConnection}
                 disabled={isSqlServerTesting}
-                className="w-full bg-zinc-800 hover:bg-zinc-750 text-blue-300 border border-zinc-700 py-2 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-2"
+                className="w-full bg-zinc-800 hover:bg-zinc-700 text-blue-300 border border-zinc-700 py-2 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-2"
               >
                 <Link className="h-4 w-4" /> تست اتصال SQL Server
               </button>
@@ -1536,7 +1536,7 @@ export default function DatabaseServerPanel({
                   type="button"
                   onClick={onRestoreFromSqlServer}
                   disabled={isSqlServerSyncing}
-                  className="bg-zinc-800 hover:bg-zinc-750 text-amber-300 border border-zinc-700 py-2.5 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+                  className="bg-zinc-800 hover:bg-zinc-700 text-amber-300 border border-zinc-700 py-2.5 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
                 >
                   <Download className="h-4 w-4" /> دریافت (Pull)
                 </button>
@@ -1544,7 +1544,7 @@ export default function DatabaseServerPanel({
               <button
                 type="button"
                 onClick={onDownloadSqlServerScript}
-                className="w-full bg-zinc-950 hover:bg-zinc-850 text-emerald-400 border border-zinc-800 py-2 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-2"
+                className="w-full bg-zinc-950 hover:bg-zinc-800 text-emerald-400 border border-zinc-800 py-2 rounded-xl text-xs font-bold cursor-pointer flex items-center justify-center gap-2"
               >
                 <Download className="h-4 w-4" /> دانلود اسکریپت T-SQL (SSMS)
               </button>
@@ -1568,7 +1568,7 @@ export default function DatabaseServerPanel({
 
       {/* Add/Edit User Modal */}
       {isUserModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
           <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <h3 className="text-sm font-black text-white flex items-center gap-2">
@@ -1785,7 +1785,7 @@ export default function DatabaseServerPanel({
 
       {/* Add/Edit Role Definition Modal */}
       {isRoleModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
           <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <h3 className="text-sm font-black text-white flex items-center gap-2">
@@ -1913,7 +1913,7 @@ export default function DatabaseServerPanel({
 
       {/* Add/Edit Branch Modal */}
       {isBranchModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
+        <div className="fixed inset-0 overflow-y-auto z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
           <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <h3 className="text-sm font-black text-white flex items-center gap-2">

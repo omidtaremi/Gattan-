@@ -201,6 +201,21 @@ export async function ensureCashbackWalletSchema(pool: Pool, branchId: string): 
         NULL;
       END $$;
 
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'customer_wallet_grants_balance_check'
+            AND conrelid = 'customer_wallet_grants'::regclass
+        ) THEN
+          ALTER TABLE customer_wallet_grants
+            ADD CONSTRAINT customer_wallet_grants_balance_check
+            CHECK (remaining_rial + reserved_rial <= initial_rial) NOT VALID;
+        END IF;
+      EXCEPTION WHEN duplicate_object THEN
+        NULL;
+      END $$;
+
       ALTER TABLE IF EXISTS online_orders ADD COLUMN IF NOT EXISTS wallet_credit_used_rial BIGINT NOT NULL DEFAULT 0;
       ALTER TABLE IF EXISTS online_orders ADD COLUMN IF NOT EXISTS gross_total_rial BIGINT NOT NULL DEFAULT 0;
       ALTER TABLE IF EXISTS online_orders ADD COLUMN IF NOT EXISTS cashback_campaign_id TEXT NULL;

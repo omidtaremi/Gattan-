@@ -155,7 +155,7 @@ function PaginationControl({
   };
 
   return (
-    <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-zinc-950/90 border-t border-zinc-850 rounded-b-2xl text-xs text-zinc-400">
+    <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-zinc-950/90 border-t border-zinc-800 rounded-b-2xl text-xs text-zinc-400">
       {/* Right side: item counts & page size selector */}
       <div className="flex items-center gap-3 flex-wrap">
         <div className="flex items-center gap-1.5 font-bold text-zinc-300">
@@ -171,7 +171,7 @@ function PaginationControl({
         <div className="flex items-center gap-1.5 text-zinc-400">
           <span className="text-[11px] font-bold">تعداد در صفحه:</span>
           <select
-            className="px-2.5 py-1 text-xs bg-zinc-900 border border-zinc-800 rounded-lg text-rose-350 focus:outline-none focus:border-rose-500 cursor-pointer font-bold font-mono"
+            className="px-2.5 py-1 text-xs bg-zinc-900 border border-zinc-800 rounded-lg text-rose-400 focus:outline-none focus:border-rose-500 cursor-pointer font-bold font-mono"
             value={isAll ? 'all' : pageSize}
             onChange={(e) => {
               const val = e.target.value === 'all' ? 'all' : parseInt(e.target.value, 10);
@@ -278,7 +278,8 @@ interface ItemManagementProps {
 }
 
 export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: ItemManagementProps) {
-  const { toast } = useErpFeedback();
+  const feedback = useErpFeedback();
+  const { toast } = feedback;
   // Navigation tabs under Item Management
   const [activeTab, setActiveTab] = useState<'items' | 'sub_items' | 'categories' | 'units' | 'purchases' | 'kardex_ops' | 'inventory' | 'warehouses'>('items');
   const [showLegacyPurchases, setShowLegacyPurchases] = useState(false);
@@ -881,7 +882,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const handleBatchDeleteItems = () => {
     if (selectedItemIds.length === 0) {
-      alert('لطفاً ابتدا حداقل یک کالا را برای حذف انتخاب کنید.');
+      feedback.warning('لطفاً ابتدا حداقل یک کالا را برای حذف انتخاب کنید.');
       return;
     }
     askConfirm(
@@ -893,7 +894,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           items: db.items.filter(i => !selectedItemIds.includes(i.id))
         });
         setSelectedItemIds([]);
-        alert('کالاهای انتخاب شده با موفقیت حذف شدند.');
+        feedback.success('کالاهای انتخاب شده با موفقیت حذف شدند.');
       }
     );
   };
@@ -1021,7 +1022,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     const rawCatId = isEdit ? editingItem!.categoryId : newItem.categoryId;
     const hasValidCat = Boolean(rawCatId) && categories.some(c => c.id === rawCatId);
     if (isEdit && categories.length > 0 && !hasValidCat) {
-      alert('لطفاً دسته‌بندی کالا را از فهرست انتخاب نمایید.');
+      feedback.warning('لطفاً دسته‌بندی کالا را از فهرست انتخاب نمایید.');
       return;
     }
     const resolvedCategoryId = hasValidCat ? String(rawCatId) : (categories[0]?.id || '');
@@ -1098,7 +1099,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     const currentCode = (targetItem.code || '').trim();
     // Validate required fields
     if (!targetItem.name || !currentCode) {
-      alert('لطفا فیلدهای کد کالا و نام کالا را به صورت کامل تکمیل کنید.');
+      feedback.warning('لطفا فیلدهای کد کالا و نام کالا را به صورت کامل تکمیل کنید.');
       return;
     }
 
@@ -1109,7 +1110,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     );
 
     if (isDuplicate) {
-      alert(`کد اختصاصی کالا "${currentCode}" تکراری است و قبلاً برای کالای دیگری ثبت شده است.\nلطفاً یک کد اختصاصی یکتا وارد کنید یا از دکمه «کد پیشنهادی سیستم» استفاده فرمایید.`);
+      feedback.error(`کد اختصاصی کالا "${currentCode}" تکراری است و قبلاً برای کالای دیگری ثبت شده است.\nلطفاً یک کد اختصاصی یکتا وارد کنید یا از دکمه «کد پیشنهادی سیستم» استفاده فرمایید.`);
       return;
     }
 
@@ -1119,7 +1120,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         toEnglishDigits(i.systemBarcode || '').trim().toLowerCase() === rawSystemBarcode.toLowerCase()
       );
       if (isSysBarcodeDuplicate) {
-        alert(`بارکد شناسه سیستمی "${rawSystemBarcode}" تکراری است و قبلاً به کالای دیگری اختصاص داده شده است.`);
+        feedback.error(`بارکد شناسه سیستمی "${rawSystemBarcode}" تکراری است و قبلاً به کالای دیگری اختصاص داده شده است.`);
         return;
       }
     }
@@ -1686,7 +1687,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         const rows = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1 });
 
         if (rows.length < 2) {
-          alert('فایل اکسل تهی است یا سطر داده ندارد.');
+          feedback.warning('فایل اکسل تهی است یا سطر داده ندارد.');
           return;
         }
 
@@ -1774,14 +1775,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         setUnmatchedCatalogPriceItems(unmatchedList);
 
         if (unmatchedList.length === 0) {
-          alert(`بروزرسانی قیمت‌ها پایان یافت:\nتعداد ${toPersianDigits(matchedCount)} کالا با کدهای حسابداری تعریف‌شده تطبیق داده شد و آخرین قیمت خرید مرجع آن‌ها اصلاح گردید.`);
+          feedback.success(`بروزرسانی قیمت‌ها پایان یافت:\nتعداد ${toPersianDigits(matchedCount)} کالا با کدهای حسابداری تعریف‌شده تطبیق داده شد و آخرین قیمت خرید مرجع آن‌ها اصلاح گردید.`);
         } else {
-          alert(`پردازش اکسل انجام شد:\nتعداد ${toPersianDigits(matchedCount)} کلا بروزرسانی شد.\nتعداد ${toPersianDigits(unmatchedList.length)} کالا در کاتالوگ یافت نشد. مقتضی است اطلاعات کسری آن‌ها را جهت تعریف و درج در کاتالوگ تکمیل کنید.`);
+          feedback.error(`پردازش اکسل انجام شد:\nتعداد ${toPersianDigits(matchedCount)} کلا بروزرسانی شد.\nتعداد ${toPersianDigits(unmatchedList.length)} کالا در کاتالوگ یافت نشد. مقتضی است اطلاعات کسری آن‌ها را جهت تعریف و درج در کاتالوگ تکمیل کنید.`);
         }
 
       } catch (err) {
         console.error(err);
-        alert('خطایی در پردازش رخ داد. لطفاً فرمت اکسل یا CSV را بازبینی فرمایید.');
+        feedback.error('خطایی در پردازش رخ داد. لطفاً فرمت اکسل یا CSV را بازبینی فرمایید.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -1800,7 +1801,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleCreateUnmatchedCatalogItems = () => {
     const hasEmpty = unmatchedCatalogPriceItems.some(item => !item.code.trim() || !item.name.trim());
     if (hasEmpty) {
-      alert('وارد کردن کد کالا و نام کالا برای تمامی ردیف‌ها الزامی است.');
+      feedback.error('وارد کردن کد کالا و نام کالا برای تمامی ردیف‌ها الزامی است.');
       return;
     }
 
@@ -1829,7 +1830,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     });
 
     setUnmatchedCatalogPriceItems([]);
-    alert('کالاهای جدید با موفقیت به بخش تعریف کالاها افزوده شدند.');
+    feedback.success('کالاهای جدید با موفقیت به بخش تعریف کالاها افزوده شدند.');
   };
 
 
@@ -1850,12 +1851,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     e.preventDefault();
     const trimmed = newCatName.trim();
     if (!trimmed) {
-      alert('لطفاً نام دسته‌بندی کالا را وارد نمایید.');
+      feedback.warning('لطفاً نام دسته‌بندی کالا را وارد نمایید.');
       return;
     }
     const normNew = normCat(trimmed);
     if (db.itemCategories.some(c => c.periodId === activePeriodId && normCat(c.name) === normNew)) {
-      alert(`دسته‌بندی «${trimmed}» قبلاً در این دوره ثبت شده است.`);
+      feedback.success(`دسته‌بندی «${trimmed}» قبلاً در این دوره ثبت شده است.`);
       return;
     }
 
@@ -1876,12 +1877,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const saveCategoryEdit = (id: string) => {
     const trimmed = catNameInput.trim();
     if (!trimmed) {
-      alert('نام دسته‌بندی نمی‌تواند خالی باشد.');
+      feedback.error('نام دسته‌بندی نمی‌تواند خالی باشد.');
       return;
     }
     const normEdited = normCat(trimmed);
     if (db.itemCategories.some(c => c.id !== id && c.periodId === activePeriodId && normCat(c.name) === normEdited)) {
-      alert(`دسته‌بندی دیگری با نام «${trimmed}» در این دوره وجود دارد.`);
+      feedback.info(`دسته‌بندی دیگری با نام «${trimmed}» در این دوره وجود دارد.`);
       return;
     }
     onUpdateDb({
@@ -1950,7 +1951,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       });
 
       onUpdateDb({ ...db, itemCategories: updatedCats });
-      alert(`${toPersianDigits(importCount)} دسته‌بندی جدید با موفقیت اضافه شد.`);
+      feedback.success(`${toPersianDigits(importCount)} دسته‌بندی جدید با موفقیت اضافه شد.`);
     };
     reader.readAsArrayBuffer(file);
     e.target.value = '';
@@ -2047,7 +2048,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         const rows = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1 });
 
         if (rows.length < 2) {
-          alert('فایل اکسل تهی است یا سطر داده ندارد.');
+          feedback.warning('فایل اکسل تهی است یا سطر داده ندارد.');
           return;
         }
 
@@ -2166,14 +2167,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         setUnmatchedPurchasedItems(unmatchedList);
 
         if (unmatchedList.length === 0) {
-          alert(`تعداد ${toPersianDigits(matchedCount)} کالا با کدهای حسابداری تعریف‌شده تطبیق داده شد و قیمت مرجع آن‌ها اصلاح و به فاکتور خرید افزوده شد.`);
+          feedback.success(`تعداد ${toPersianDigits(matchedCount)} کالا با کدهای حسابداری تعریف‌شده تطبیق داده شد و قیمت مرجع آن‌ها اصلاح و به فاکتور خرید افزوده شد.`);
         } else {
-          alert(`فایل پردازش شد:\nتعداد ${toPersianDigits(matchedCount)} کالا تطبیق داده شد و قیمت آن‌ها اصلاح شد.\nتعداد ${toPersianDigits(unmatchedList.length)} کالا با این کدهای حسابداری یافت نشدند که باید مشخصات آن‌ها را برای ثبت در سامانه تکمیل نمایید.`);
+          feedback.error(`فایل پردازش شد:\nتعداد ${toPersianDigits(matchedCount)} کالا تطبیق داده شد و قیمت آن‌ها اصلاح شد.\nتعداد ${toPersianDigits(unmatchedList.length)} کالا با این کدهای حسابداری یافت نشدند که باید مشخصات آن‌ها را برای ثبت در سامانه تکمیل نمایید.`);
         }
 
       } catch (err) {
         console.error(err);
-        alert('خطایی در پردازش رخ داد. لطفاً فرمت اکسل یا CSV را بازبینی فرمایید.');
+        feedback.error('خطایی در پردازش رخ داد. لطفاً فرمت اکسل یا CSV را بازبینی فرمایید.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -2184,7 +2185,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleAddUnmatchedItemsToCatalog = () => {
     const hasEmpty = unmatchedPurchasedItems.some(item => !item.code.trim() || !item.name.trim());
     if (hasEmpty) {
-      alert('وارد کردن کد کالا و نام کالا برای تمامی ردیف‌ها الزامی است.');
+      feedback.error('وارد کردن کد کالا و نام کالا برای تمامی ردیف‌ها الزامی است.');
       return;
     }
 
@@ -2247,7 +2248,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const addPurchaseItemToCurrentSession = () => {
     if (!selectedItemId) {
-      alert('لطفا کالا را انتخاب کنید.');
+      feedback.warning('لطفا کالا را انتخاب کنید.');
       return;
     }
     
@@ -2277,15 +2278,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const saveFullInvoice = async () => {
     if (!selectedSupplierId) {
-      alert('انتخاب تامین کننده اجباری است.');
+      feedback.error('انتخاب تامین کننده اجباری است.');
       return;
     }
     if (!invoiceDate.trim()) {
-      alert('لطفاً تاریخ ثبت فاکتور خرید را از تقویم شمسی انتخاب نمایید.');
+      feedback.warning('لطفاً تاریخ ثبت فاکتور خرید را از تقویم شمسی انتخاب نمایید.');
       return;
     }
     if (invoiceItems.length === 0) {
-      alert('باید حداقل یک ردیف کالا به صورت خرید در فاکتور ثبت شده باشد.');
+      feedback.success('باید حداقل یک ردیف کالا به صورت خرید در فاکتور ثبت شده باشد.');
       return;
     }
 
@@ -2326,7 +2327,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     setInvoiceItems([]);
     setInvoiceNo('');
     setIsPurchaseFormOpen(false);
-    alert('فاکتور خرید کالا با موفقیت ثبت گردید و آخرین قیمت خرید مرجع کالاها به‌روزرسانی شد.');
+    feedback.success('فاکتور خرید کالا با موفقیت ثبت گردید و آخرین قیمت خرید مرجع کالاها به‌روزرسانی شد.');
   };
 
   const removeInvoice = (id: string) => {
@@ -2401,7 +2402,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleAddOrUpdateWarehouse = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newWhName.trim()) {
-      alert('لطفاً نام انبار را وارد کنید.');
+      feedback.warning('لطفاً نام انبار را وارد کنید.');
       return;
     }
 
@@ -3241,7 +3242,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     e.preventDefault();
     if (!quickEditItem) return;
     if (!quickEditItem.name.trim() || !quickEditItem.code.trim()) {
-      alert('لطفاً نام کالا و کد سیستم کالا را به طور کامل وارد نمایید.');
+      feedback.warning('لطفاً نام کالا و کد سیستم کالا را به طور کامل وارد نمایید.');
       return;
     }
 
@@ -3298,7 +3299,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
   const clearAllCounts = () => {
     if (!selectedAuditId) {
-      alert('لطفاً ابتدا یک چرخه یا دوره انبارگردانی انتخاب کنید.');
+      feedback.warning('لطفاً ابتدا یک چرخه یا دوره انبارگردانی انتخاب کنید.');
       return;
     }
     askConfirm(
@@ -3355,7 +3356,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   // Export XLSX: native Excel workbook with aggregated values per item
   const exportAuditsXLSX = async () => {
     if (aggregatedCounts.length === 0) {
-      alert('هیچ اطلاعات شمارشی جهت خروجی اکسل در این دوره یافت نشد.');
+      feedback.error('هیچ اطلاعات شمارشی جهت خروجی اکسل در این دوره یافت نشد.');
       return;
     }
     const XLSX = await import('xlsx');
@@ -3432,7 +3433,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     if (!file) return;
 
     if (!selectedAuditId) {
-      alert('لطفاً ابتدا یک دوره انبارگردانی فعال را انتخاب یا ایجاد نمایید.');
+      feedback.warning('لطفاً ابتدا یک دوره انبارگردانی فعال را انتخاب یا ایجاد نمایید.');
       if (e.target) e.target.value = '';
       return;
     }
@@ -3447,13 +3448,13 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         const wb = XLSX.read(buffer, { type: 'array' });
         const sheetName = wb.SheetNames[0];
         if (!sheetName) {
-          alert('فایل اکسل فاقد شیت معتبر می‌باشد.');
+          feedback.error('فایل اکسل فاقد شیت معتبر می‌باشد.');
           return;
         }
         const sheet = wb.Sheets[sheetName];
         const rawRows: any[] = XLSX.utils.sheet_to_json(sheet);
         if (!rawRows || rawRows.length === 0) {
-          alert('هیچ سطری در فایل اکسل یافت نشد.');
+          feedback.error('هیچ سطری در فایل اکسل یافت نشد.');
           return;
         }
 
@@ -3561,11 +3562,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           stockCounts: existingCounts
         });
 
-        alert(`عملیات ورود از اکسل انبارگردانی با موفقیت انجام شد:\n- ${toPersianDigits(importCount)} رکورد شمارش جدید ثبت گردید.\n- ${toPersianDigits(updateCount)} رکورد شمارش موجود به‌روزرسانی شد.`);
+        feedback.success(`عملیات ورود از اکسل انبارگردانی با موفقیت انجام شد:\n- ${toPersianDigits(importCount)} رکورد شمارش جدید ثبت گردید.\n- ${toPersianDigits(updateCount)} رکورد شمارش موجود به‌روزرسانی شد.`);
         if (auditFileInputRef.current) auditFileInputRef.current.value = '';
       } catch (err) {
         console.error('Error importing stock counts Excel:', err);
-        alert('خطا در خواندن فایل اکسل. لطفاً از صحت فرمت فایل اطمینان حاصل فرمایید.');
+        feedback.error('خطا در خواندن فایل اکسل. لطفاً از صحت فرمت فایل اطمینان حاصل فرمایید.');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -3582,7 +3583,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     const itemsToPrint = countWarehouseFilter === 'all' ? aggregatedCounts : filteredAggregatedCounts;
 
     if (itemsToPrint.length === 0) {
-      alert('هیچ کالایی برای چاپ بر اساس فیلتر انتخابی در این دوره انبارگردانی ثبت نشده است.');
+      feedback.info('هیچ کالایی برای چاپ بر اساس فیلتر انتخابی در این دوره انبارگردانی ثبت نشده است.');
       return;
     }
 
@@ -3879,7 +3880,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     });
 
     if (candidateItems.length === 0) {
-      alert('هیچ کالای فعالی در انبار انتخاب‌شده برای چاپ فرم خام انبارگردانی یافت نشد.');
+      feedback.error('هیچ کالای فعالی در انبار انتخاب‌شده برای چاپ فرم خام انبارگردانی یافت نشد.');
       return;
     }
 
@@ -4534,7 +4535,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                           setNewItem(prev => ({ ...prev, code: nextCode }));
                         }
                       }}
-                      className="text-[10px] text-rose-350 hover:text-rose-200 bg-rose-950/40 hover:bg-rose-900/50 px-2 py-0.5 rounded-lg border border-rose-800/60 flex items-center gap-1 font-bold transition-all cursor-pointer shadow-xs"
+                      className="text-[10px] text-rose-400 hover:text-rose-200 bg-rose-950/40 hover:bg-rose-900/50 px-2 py-0.5 rounded-lg border border-rose-800/60 flex items-center gap-1 font-bold transition-all cursor-pointer shadow-xs"
                       title="تولید خودکار کد پیشنهادی بعدی سیستم (آخرین کد + ۱)"
                     >
                       <Sparkles className="h-3 w-3 text-rose-400" />
@@ -4546,7 +4547,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     type="text"
                     className={`w-full px-3.5 py-2 text-xs bg-zinc-950 border rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 font-mono transition-all ${
                       isCurrentCodeDuplicate 
-                        ? 'border-rose-500 focus:ring-rose-500/30 bg-rose-955/10' 
+                        ? 'border-rose-500 focus:ring-rose-500/30 bg-rose-950/10' 
                         : 'border-zinc-800 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700'
                     }`}
                     value={editingItem ? editingItem.code : (newItem.code || '')}
@@ -5268,7 +5269,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                   <div className="overflow-x-auto border border-amber-500/20 rounded-xl bg-zinc-950/40">
                     <table className="min-w-full text-right text-xs">
-                      <thead className="bg-amber-950/30 text-amber-300 border-b border-amber-905/30">
+                      <thead className="bg-amber-950/30 text-amber-300 border-b border-amber-900/30">
                         <tr>
                           <th className="px-3 py-2 font-bold text-right text-2xs">کد حسابداری</th>
                           <th className="px-3 py-2 font-bold text-right text-2xs text-[#fafafa]">کد کالا <span className="text-rose-500">*</span></th>
@@ -5285,7 +5286,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       </thead>
                       <tbody className="divide-y divide-amber-900/20 text-zinc-300">
                         {unmatchedCatalogPriceItems.map((item, idx) => (
-                          <tr key={item.id} className="hover:bg-amber-955/10">
+                          <tr key={item.id} className="hover:bg-amber-950/10">
                             <td className="px-3 py-3 font-mono text-amber-200 font-bold">{toPersianDigits(item.accountId)}</td>
                             <td className="px-1 py-2">
                               <input 
@@ -5412,7 +5413,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                           () => setUnmatchedCatalogPriceItems([])
                         );
                       }}
-                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white border border-zinc-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
                     >
                       انصراف و پاکسازی
                     </button>
@@ -6053,13 +6054,13 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                 setEditingCatId(c.id);
                                 setCatNameInput(c.name);
                               }}
-                              className="text-zinc-400 hover:text-white text-xs border border-zinc-850 bg-zinc-900/50 hover:bg-zinc-800 p-1 px-3 rounded-lg transition-all"
+                              className="text-zinc-400 hover:text-white text-xs border border-zinc-800 bg-zinc-900/50 hover:bg-zinc-800 p-1 px-3 rounded-lg transition-all"
                             >
                               ویرایش
                             </button>
                             <button
                               onClick={() => deleteCategory(c.id)}
-                              className="text-rose-450 hover:text-rose-400 text-xs border border-rose-955/20 bg-rose-955/10 p-1 px-3 rounded-lg transition-all"
+                              className="text-rose-400 hover:text-rose-400 text-xs border border-rose-950/20 bg-rose-950/10 p-1 px-3 rounded-lg transition-all"
                             >
                               حذف
                             </button>
@@ -6476,8 +6477,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
             {/* In-Factor Item Builder */}
             {selectedSupplierId && (
-              <div className="bg-zinc-950/40 p-5 rounded-2xl border border-zinc-850 space-y-4.5 mt-4">
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-zinc-850 pb-2.5 mb-1.5 gap-2">
+              <div className="bg-zinc-950/40 p-5 rounded-2xl border border-zinc-800 space-y-4.5 mt-4">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-zinc-800 pb-2.5 mb-1.5 gap-2">
                   <h4 className="text-xs font-extrabold text-[#fafafa] flex items-center gap-1.5">
                     <span className="h-1.5 w-1.5 rounded-full bg-rose-500"></span>
                     افزودن اقلام به این فاکتور:
@@ -6485,7 +6486,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   <div className="flex items-center gap-2">
                     <label 
                       htmlFor="purch-excel-import" 
-                      className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white border border-zinc-700 rounded-lg text-3xs sm:text-2xs font-extrabold transition-all cursor-pointer shadow-md"
+                      className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 rounded-lg text-3xs sm:text-2xs font-extrabold transition-all cursor-pointer shadow-md"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-500" />
                       بارگذاری اقلام فاکتور از اکسل / CSV
@@ -6542,7 +6543,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </div>
 
                 {selectedItemData && (
-                  <div className="text-2xs bg-zinc-950 border border-zinc-850 p-3 rounded-xl grid grid-cols-2 sm:grid-cols-5 gap-2 text-zinc-400">
+                  <div className="text-2xs bg-zinc-950 border border-zinc-800 p-3 rounded-xl grid grid-cols-2 sm:grid-cols-5 gap-2 text-zinc-400">
                     <div>واحد خرید کالا: <strong className="font-semibold text-zinc-200">{selectedItemData.packageType}</strong></div>
                     <div>ضریب تبدیل: <strong className="font-semibold text-zinc-200 font-mono">{toPersianDigits(selectedItemData.weightPerPackage || 1)}</strong></div>
                     <div>تعداد / وزن در بسته: <strong className="font-semibold text-zinc-200 font-mono">{toPersianDigits(selectedItemData.qtyPerPackage || 1)}</strong></div>
@@ -6598,7 +6599,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     </thead>
                     <tbody className="divide-y divide-amber-900/20 text-zinc-300">
                       {unmatchedPurchasedItems.map((item, idx) => (
-                        <tr key={item.id} className="hover:bg-amber-955/10">
+                        <tr key={item.id} className="hover:bg-amber-950/10">
                           <td className="px-3 py-3 font-mono text-amber-200 font-bold">{toPersianDigits(item.accountId)}</td>
                           <td className="px-1.5 py-2">
                             <input 
@@ -6680,7 +6681,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               onChange={(e) => handleUnmatchedItemChange(idx, 'reorderThreshold', parseNumber(e.target.value) || 10)} 
                             />
                           </td>
-                          <td className="px-3 py-3 font-mono text-zinc-350 text-left">{toPersianDigits(item.qty)}</td>
+                          <td className="px-3 py-3 font-mono text-zinc-300 text-left">{toPersianDigits(item.qty)}</td>
                           <td className="px-3 py-3 font-mono font-bold text-amber-400 text-left">{formatWithCommas(item.price)}</td>
                         </tr>
                       ))}
@@ -6705,7 +6706,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                         () => setUnmatchedPurchasedItems([])
                       );
                     }}
-                    className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white border border-zinc-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                    className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
                   >
                     لغو و پاکسازی نامشخص‌ها
                   </button>
@@ -6715,21 +6716,21 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
             {/* Current Invoice List of items added */}
             {invoiceItems.length > 0 && (
-              <div className="space-y-4 pt-4 border-t border-zinc-850">
+              <div className="space-y-4 pt-4 border-t border-zinc-800">
                 <h4 className="text-xs font-black text-zinc-100 flex items-center gap-1.5 mb-1">اقلام پیش‌نویس فاکتور جاری تدارکات</h4>
                 <div className="overflow-x-auto border border-zinc-800 rounded-2xl bg-zinc-950/20">
                   <table className="min-w-full text-right text-xs">
                     <thead className="bg-zinc-900/40 text-zinc-400 border-b border-zinc-800">
                       <tr>
-                        <th className="px-4 py-3 text-2xs font-bold border-none text-zinc-405">شرح کاندید کالا</th>
-                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-405">حجم خرید</th>
-                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-405">بسته‌بندی کانتینر</th>
-                        <th className="px-4 py-3 text-2xs font-bold text-left text-zinc-405">نرخ واحد (ریال)</th>
-                        <th className="px-4 py-3 text-2xs font-bold text-left text-zinc-405">مجموع ریالی ردیف</th>
-                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-405">حذف</th>
+                        <th className="px-4 py-3 text-2xs font-bold border-none text-zinc-400">شرح کاندید کالا</th>
+                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-400">حجم خرید</th>
+                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-400">بسته‌بندی کانتینر</th>
+                        <th className="px-4 py-3 text-2xs font-bold text-left text-zinc-400">نرخ واحد (ریال)</th>
+                        <th className="px-4 py-3 text-2xs font-bold text-left text-zinc-400">مجموع ریالی ردیف</th>
+                        <th className="px-4 py-3 text-2xs font-bold text-center text-zinc-400">حذف</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-zinc-900 text-zinc-350">
+                    <tbody className="divide-y divide-zinc-900 text-zinc-300">
                       {invoiceItems.map((it, idx) => {
                         const raw = itemMap[it.itemId];
                         return (
@@ -6743,7 +6744,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               <button
                                 type="button"
                                 onClick={() => setInvoiceItems(invoiceItems.filter((_, i) => i !== idx))}
-                                className="text-rose-450 hover:text-rose-400 text-xs font-bold bg-rose-950/10 border border-rose-950/20 px-2.5 py-1 rounded-lg"
+                                className="text-rose-400 hover:text-rose-400 text-xs font-bold bg-rose-950/10 border border-rose-950/20 px-2.5 py-1 rounded-lg"
                               >
                                 حذف
                               </button>
@@ -6816,7 +6817,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   {purchases.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-12 text-center text-zinc-500">
-                        <AlertTriangle className="h-8 w-8 mx-auto text-zinc-650 opacity-40 mb-2.5" />
+                        <AlertTriangle className="h-8 w-8 mx-auto text-zinc-500 opacity-40 mb-2.5" />
                         هیچ فاکتور خرید کالا ثبت شده در این دوره وجود ندارد.
                       </td>
                     </tr>
@@ -6844,7 +6845,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                           <td className="px-4 py-3 text-center">
                             <button
                               onClick={() => removeInvoice(p.id)}
-                              className="text-rose-450 hover:text-rose-405 text-2xs font-bold bg-rose-955/10 border border-rose-955/25 px-2.5 py-1 rounded-lg transition-all"
+                              className="text-rose-400 hover:text-rose-400 text-2xs font-bold bg-rose-950/10 border border-rose-950/25 px-2.5 py-1 rounded-lg transition-all"
                             >
                               لغو ثبتی خرید
                             </button>
@@ -6886,7 +6887,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 <span>تعریف یا گزینش انبارگردانی فیزیکی</span>
               </h3>
               {selectedAuditId && (
-                <div className="w-full sm:w-auto max-w-full text-xs bg-rose-955/20 text-rose-400 px-3 py-1.5 rounded-xl border border-rose-500/20 font-bold flex flex-wrap items-center gap-1.5">
+                <div className="w-full sm:w-auto max-w-full text-xs bg-rose-950/20 text-rose-400 px-3 py-1.5 rounded-xl border border-rose-500/20 font-bold flex flex-wrap items-center gap-1.5">
                   <span>انبارگردانی فعال:</span>
                   <strong className="text-rose-300 font-extrabold break-words">{activeAuditData?.title}</strong>
                   <span className="font-mono text-zinc-400">({toPersianDigits(activeAuditData?.date || '')})</span>
@@ -6896,7 +6897,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
               {/* Select Active Audit */}
-              <div className="lg:col-span-5 min-w-0 w-full max-w-full space-y-3 bg-zinc-950/40 p-3.5 sm:p-4 rounded-xl border border-zinc-850">
+              <div className="lg:col-span-5 min-w-0 w-full max-w-full space-y-3 bg-zinc-950/40 p-3.5 sm:p-4 rounded-xl border border-zinc-800">
                 <label htmlFor="audit-cycle-select" className="block text-[11px] font-bold text-zinc-400">
                   دوره انبارگردانی فعال در سیستم
                 </label>
@@ -6929,7 +6930,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     <button
                       type="button"
                       onClick={clearAllAudits}
-                      className="p-2.5 bg-rose-955/15 text-rose-400 hover:text-rose-300 border border-rose-955/30 hover:bg-rose-955/30 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0"
+                      className="p-2.5 bg-rose-950/15 text-rose-400 hover:text-rose-300 border border-rose-950/30 hover:bg-rose-950/30 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0"
                       title="حذف تمامی دوره‌های انبارگردانی"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -6956,7 +6957,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
 
               {/* Create New Audit Inline Form */}
-              <div className="lg:col-span-7 min-w-0 w-full max-w-full bg-zinc-950/40 p-3.5 sm:p-4 rounded-xl border border-zinc-850 space-y-3">
+              <div className="lg:col-span-7 min-w-0 w-full max-w-full bg-zinc-950/40 p-3.5 sm:p-4 rounded-xl border border-zinc-800 space-y-3">
                 <h4 className="text-[11px] font-extrabold text-zinc-300 flex items-center gap-1.5">
                   <Plus className="h-3.5 w-3.5 text-rose-500 shrink-0" />
                   <span>ایجاد انبارگردانی جدید (پایان ماه / میان‌دوره):</span>
@@ -6969,7 +6970,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     <input
                       id="audit-title-input"
                       type="text"
-                      className="w-full min-w-0 px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 placeholder-zinc-650"
+                      className="w-full min-w-0 px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 placeholder-zinc-500"
                       placeholder="مانند: پایان فروردین یا کنترل میان‌دوره"
                       value={newAuditTitle}
                       onChange={(e) => setNewAuditTitle(e.target.value)}
@@ -7088,7 +7089,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     </div>
                   </div>
 
-                  <form id="stock-count-form-card" onSubmit={handleAddOrUpdateCount} className={`p-5 rounded-2xl border transition-all ${editingCountId ? 'bg-amber-950/20 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-zinc-950/40 border-zinc-850'}`}>
+                  <form id="stock-count-form-card" onSubmit={handleAddOrUpdateCount} className={`p-5 rounded-2xl border transition-all ${editingCountId ? 'bg-amber-950/20 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-zinc-950/40 border-zinc-800'}`}>
                     {/* Auto-focused Barcode Scanner Search Bar (fully automatic without needing a button) */}
                     <div className="mb-4 bg-sky-950/25 border border-sky-500/35 p-3.5 rounded-xl space-y-2">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
@@ -7447,7 +7448,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               <input
                                 id="cnt-shelf-location"
                                 type="text"
-                                className="w-full px-3.5 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 placeholder-zinc-650"
+                                className="w-full px-3.5 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 placeholder-zinc-500"
                                 placeholder="مثلاً: پارت ۲، شمارش مجدد، یا توضیحات اختیاری..."
                                 value={countShelfLocation}
                                 onChange={(e) => setCountShelfLocation(e.target.value)}
@@ -7504,7 +7505,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       })()}
 
                       {/* Submit and Action Buttons */}
-                      <div className="sm:col-span-2 lg:col-span-4 flex justify-end items-center gap-2 pt-2 border-t border-zinc-850/60">
+                      <div className="sm:col-span-2 lg:col-span-4 flex justify-end items-center gap-2 pt-2 border-t border-zinc-800/60">
                         <button
                           type="button"
                           onClick={handleCancelEditCount}
@@ -7665,7 +7666,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                   {/* List of counts */}
                   <div className="space-y-3 pt-3">
-                    <div className="flex flex-col gap-3 border-b border-zinc-850 pb-3">
+                    <div className="flex flex-col gap-3 border-b border-zinc-800 pb-3">
                       {/* Top bar: title + warehouse filter + search + view mode switch */}
                       <div className="flex flex-col xl:flex-row items-start xl:items-center justify-between gap-3">
                         <div className="flex flex-wrap items-center gap-2">
@@ -7837,7 +7838,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                             <button
                               type="button"
                               onClick={clearAllCounts}
-                              className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-955/15 text-rose-450 border border-rose-900/40 hover:bg-rose-900/30 rounded-xl text-xs font-bold cursor-pointer transition-all"
+                              className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-950/15 text-rose-400 border border-rose-900/40 hover:bg-rose-900/30 rounded-xl text-xs font-bold cursor-pointer transition-all"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                               <span>حذف کل شمارش‌ها</span>
@@ -7870,7 +7871,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               {filteredActiveCounts.length === 0 ? (
                                 <tr>
                                   <td colSpan={9} className="px-4 py-12 text-center text-zinc-500">
-                                    <AlertTriangle className="h-8 w-8 mx-auto text-zinc-650 opacity-40 mb-2.5" />
+                                    <AlertTriangle className="h-8 w-8 mx-auto text-zinc-500 opacity-40 mb-2.5" />
                                     {countSearchQuery ? 'هیچ کالای شمارش شده‌ای با عبارت جستجو مطابقت ندارد.' : 'هیچ رکوردی در این دوره شمارش فیزیکی نشده است.'}
                                   </td>
                                 </tr>
@@ -7905,14 +7906,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                         </span>
                                       </td>
                                       <td className="px-4 py-3 text-center text-xs text-zinc-300">
-                                        <span className="inline-block px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 font-bold text-rose-350 font-mono">
+                                        <span className="inline-block px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 font-bold text-rose-400 font-mono">
                                           نوبت {toPersianDigits(overallIdx + 1)}
                                         </span>
                                         {c.shelfLocation && (
                                           <div className="text-[10px] text-zinc-400 mt-1 font-mono">{c.shelfLocation}</div>
                                         )}
                                       </td>
-                                      <td className="px-4 py-3 text-center text-2xs text-zinc-450">
+                                      <td className="px-4 py-3 text-center text-2xs text-zinc-500">
                                         {isProd ? (prod?.unit || 'عدد') : `${raw?.unit} | ${raw?.packageType}`}
                                       </td>
                                       <td className="px-4 py-3 text-center font-mono text-zinc-300">
@@ -7970,7 +7971,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                           <button
                                             type="button"
                                             onClick={() => deleteCount(c.id)}
-                                            className="text-rose-450 hover:text-rose-400 border border-rose-955/20 bg-rose-955/10 hover:bg-rose-900/20 p-1 px-2.5 rounded-lg text-2xs font-bold transition-all cursor-pointer"
+                                            className="text-rose-400 hover:text-rose-400 border border-rose-950/20 bg-rose-950/10 hover:bg-rose-900/20 p-1 px-2.5 rounded-lg text-2xs font-bold transition-all cursor-pointer"
                                             title="حذف ردیف شمارش"
                                           >
                                             حذف
@@ -8005,7 +8006,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               {filteredAggregatedCounts.length === 0 ? (
                                 <tr>
                                   <td colSpan={11} className="px-4 py-12 text-center text-zinc-500">
-                                    <AlertTriangle className="h-8 w-8 mx-auto text-zinc-650 opacity-40 mb-2.5" />
+                                    <AlertTriangle className="h-8 w-8 mx-auto text-zinc-500 opacity-40 mb-2.5" />
                                     {countSearchQuery ? 'هیچ کالای تجمیعی با عبارت جستجو مطابقت ندارد.' : 'هیچ کالایی در این دوره شمارش نشده است.'}
                                   </td>
                                 </tr>
@@ -8032,7 +8033,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                         </span>
                                       </td>
                                       <td className="px-4 py-3 text-center">
-                                        <span className="inline-block px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] font-bold text-rose-350 font-mono">
+                                        <span className="inline-block px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] font-bold text-rose-400 font-mono">
                                           {toPersianDigits(agg.recordsCount)} نوبت ثبت
                                         </span>
                                       </td>
@@ -8234,11 +8235,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       <th className="px-4 py-3.5 font-bold tracking-wider text-center no-print">عملیات</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-zinc-900/50 text-zinc-350">
+                  <tbody className="divide-y divide-zinc-900/50 text-zinc-300">
                     {searchedWarehouses.length === 0 ? (
                       <tr>
                         <td colSpan={4} className="px-4 py-12 text-center text-zinc-500">
-                          <AlertTriangle className="h-8 w-8 mx-auto text-zinc-650 mb-2.5 opacity-40" />
+                          <AlertTriangle className="h-8 w-8 mx-auto text-zinc-500 mb-2.5 opacity-40" />
                           هیچ انباری یافت نشد.
                         </td>
                       </tr>
@@ -8270,7 +8271,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                 {!isSystemGeneral && (
                                   <button
                                     onClick={() => handleDeleteWarehouse(wh.id, wh.name)}
-                                    className="text-2xs text-rose-450 hover:text-rose-450 border border-rose-955/25 bg-rose-955/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
+                                    className="text-2xs text-rose-400 hover:text-rose-400 border border-rose-950/25 bg-rose-950/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
                                   >
                                     حذف
                                   </button>
@@ -8301,18 +8302,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           <strong className="block text-sm sm:text-[15px] font-black text-zinc-100 font-mono tabular-nums tracking-tight mt-1">{toPersianDigits(totalItemStockQtyCount)} <span className="text-[10px] font-sans font-bold text-zinc-400">کالا</span></strong>
         </div>
 
-        <div className="p-4.5 bg-rose-955/15 rounded-2xl border border-rose-500/25 backdrop-blur-md shadow-lg min-w-0">
-          <span className="block text-[11px] text-rose-450 flex items-center gap-1.5 font-black">
+        <div className="p-4.5 bg-rose-950/15 rounded-2xl border border-rose-500/25 backdrop-blur-md shadow-lg min-w-0">
+          <span className="block text-[11px] text-rose-400 flex items-center gap-1.5 font-black">
             <AlertTriangle className="h-4 w-4 text-rose-500 animate-bounce" /> موجودی بحرانی (زیر آستانه هشدار)
           </span>
           <strong className="block text-sm sm:text-[15px] font-black text-rose-400 font-mono tabular-nums tracking-tight mt-1">{toPersianDigits(alertItems.length)} <span className="text-[10px] font-sans font-bold text-rose-300/80">کالا</span></strong>
           
           {alertItems.length > 0 && (
-            <div className="mt-2.5 text-2xs border-t border-rose-955/20 pt-2 space-y-1">
+            <div className="mt-2.5 text-2xs border-t border-rose-950/20 pt-2 space-y-1">
               {alertItems.slice(0, 3).map((al, idx) => (
                 <div key={idx} className="flex justify-between font-bold text-rose-300">
                   <span>{al.itemObj.name}</span>
-                  <span>موجودی: {toPersianDigits(roundTo2Decimals(al.countObj.totalCalculatedQty))} <span className="font-medium text-rose-450">(حد: {toPersianDigits(al.itemObj.reorderThreshold)})</span></span>
+                  <span>موجودی: {toPersianDigits(roundTo2Decimals(al.countObj.totalCalculatedQty))} <span className="font-medium text-rose-400">(حد: {toPersianDigits(al.itemObj.reorderThreshold)})</span></span>
                 </div>
               ))}
             </div>
@@ -8729,8 +8730,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       })()}
 
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn">
+        <div className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
                 <AlertTriangle className="h-6 w-6 text-rose-500 animate-pulse" />
@@ -8766,7 +8767,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       )}
       {specsModalItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+          className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           dir="rtl"
           onClick={() => setSpecsModalItem(null)}
         >
@@ -8825,7 +8826,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
       {priceHistoryModalItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          className="fixed inset-0 overflow-y-auto z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
           onClick={() => setPriceHistoryModalItem(null)}
         >
           <div

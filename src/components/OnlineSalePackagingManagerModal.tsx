@@ -1117,7 +1117,7 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
 
   const modalContent = (
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/65 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-2 sm:p-4 overflow-y-auto"
       dir="rtl"
       onClick={onClose}
       role="dialog"

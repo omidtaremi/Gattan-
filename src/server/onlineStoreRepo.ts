@@ -28,6 +28,7 @@ import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian
 import {
   getProductRatingSummaries,
   recordPromoRedemption,
+  releaseLocalPromoRedemptionsForOrder,
   validatePromoCodeForBranch,
 } from './storefrontEngagementRepo.ts';
 import {
@@ -1196,6 +1197,7 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
         order.orderStatus = 'cancelled';
         order.paymentStatus = 'failed';
         order.updatedAt = new Date().toISOString();
+        releaseLocalPromoRedemptionsForOrder(safeBranch, order.id);
         await releaseWalletReservationForOrder({
           branchId: safeBranch,
           orderId: order.id,

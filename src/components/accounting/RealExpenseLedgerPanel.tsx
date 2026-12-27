@@ -1466,30 +1466,32 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
                   </span>
                 </label>
                 {recordTreasuryOnApprove && approveTarget.paymentMode === 'bank' && (db.bankAccounts || []).length > 0 && (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={treasuryBankId}
-                    onChange={(e) => setTreasuryBankId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                  >
-                    {(db.bankAccounts || []).map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.bankName} — {b.accountTitle}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setTreasuryBankId}
+                    placeholder="انتخاب حساب بانکی..."
+                    searchPlaceholder="جستجوی بانک یا عنوان حساب..."
+                    options={(db.bankAccounts || []).map((b) => ({
+                      value: b.id,
+                      label: `${b.bankName} — ${b.accountTitle}`,
+                    }))}
+                    className="w-full"
+                  />
                 )}
                 {recordTreasuryOnApprove && approveTarget.paymentMode === 'cash' && (db.cashDrawers || []).length > 0 && (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={treasuryCashId}
-                    onChange={(e) => setTreasuryCashId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                  >
-                    {(db.cashDrawers || []).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setTreasuryCashId}
+                    placeholder="انتخاب صندوق..."
+                    searchPlaceholder="جستجوی صندوق..."
+                    options={(db.cashDrawers || []).map((c) => ({
+                      value: c.id,
+                      label: c.name,
+                    }))}
+                    className="w-full"
+                  />
                 )}
               </div>
             )}

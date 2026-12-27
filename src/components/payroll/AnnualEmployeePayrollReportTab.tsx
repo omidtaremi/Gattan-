@@ -1456,13 +1456,13 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
         createPortal(
           <div
             id="settlement-print-portal"
-            className="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-50 flex flex-col items-center justify-start p-2 sm:p-4 overflow-y-auto font-sans print:p-0 print:m-0 print:bg-white print:static print:inset-auto print:backdrop-blur-none print:overflow-visible print:block print:w-full"
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-50 flex flex-col items-center justify-start p-2 sm:p-4 overflow-y-auto font-sans print:p-0 print:m-0 print:bg-white print:static print:inset-auto print:backdrop-blur-none print:overflow-visible print:block print:w-full"
             dir="rtl"
           >
             <style>{`@media print { @page { size: A4 landscape; margin: 7mm; } }`}</style>
 
             {/* Floating Action Bar (hidden in print) */}
-            <div className="w-full max-w-[297mm] bg-slate-900/95 border border-slate-700 rounded-2xl p-3 mb-3 shadow-2xl print:hidden sticky top-2 z-30 flex flex-wrap items-center justify-between gap-2">
+            <div className="w-full max-w-[297mm] bg-slate-900/95 border border-slate-700 rounded-2xl p-3 mb-3 shadow-2xl print:hidden sticky top-2 z-30 flex flex-wrap items-center justify-between gap-2 max-h-[90vh] overflow-y-auto">
               <div className="text-xs font-black text-white flex items-center gap-2">
                 <Printer className="w-4 h-4 text-rose-400" />
                 <span>

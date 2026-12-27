@@ -1141,8 +1141,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
     <div className="space-y-6 animate-fadeIn pb-12">
       {/* Confirmation Modal */}
       {confirmModal && (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-slate-900 border border-slate-800 p-6 rounded-3xl max-w-md w-full shadow-2xl space-y-4 text-right">
+        <div className="fixed inset-0 overflow-y-auto z-[90] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn">
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-3xl max-w-md w-full shadow-2xl space-y-4 text-right max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 text-rose-400">
               <div className="p-3 bg-rose-500/10 rounded-2xl border border-rose-500/20">
                 <AlertTriangle className="h-6 w-6" />
@@ -2632,7 +2632,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
                           className={`px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
                             isSelected
                               ? 'bg-rose-600/30 text-rose-300 border-rose-500/60 shadow-sm'
-                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:bg-slate-850'
+                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:bg-slate-800'
                           }`}
                         >
                           {isSelected && <Check className="h-3 w-3 text-rose-400" />}
@@ -2894,7 +2894,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
       {/* 4. CUSTOMER PROFILE CARD VIEW (MODAL / PRINT TARGET) */}
       {/* ========================================================================= */}
       {viewingCustomer && (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
+        <div className="fixed inset-0 overflow-y-auto z-[90] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-5 text-right p-6 relative">
             <button
               type="button"
