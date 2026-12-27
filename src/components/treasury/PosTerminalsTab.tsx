@@ -16,6 +16,7 @@ import {
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import { getReceiptPosTerminalStats, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
+import SearchableSelect from '../SearchableSelect';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -453,15 +454,14 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
               {/* PSP Company */}
               <div className="space-y-1.5">
                 <label className="text-slate-300 font-bold">شرکت پرداخت الکترونیک (PSP)</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={pspName}
-                  onChange={(e) => setPspName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                >
-                  {PSP_COMPANIES.map(p => (
-                    <option key={p} value={p}>{p}</option>
-                  ))}
-                </select>
+                  onChange={(val) => { if (val) setPspName(val); }}
+                  placeholder="انتخاب شرکت PSP..."
+                  searchPlaceholder="جستجوی شرکت PSP..."
+                  options={PSP_COMPANIES.map(p => ({ value: p, label: p }))}
+                />
               </div>
 
               {/* Model */}
@@ -482,17 +482,18 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
                   <Landmark className="w-3.5 h-3.5 text-cyan-400" />
                   حساب بانکی متصل (واریز مبالغ) <span className="text-rose-400">*</span>
                 </label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={bankAccountId}
-                  onChange={(e) => setBankAccountId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                  required
-                >
-                  <option value="">-- انتخاب حساب بانکی --</option>
-                  {bankAccounts.map(b => (
-                    <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo} ({b.accountHolder})</option>
-                  ))}
-                </select>
+                  onChange={(val) => setBankAccountId(val)}
+                  placeholder="-- انتخاب حساب بانکی --"
+                  searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                  options={bankAccounts.map(b => ({
+                    value: b.id,
+                    label: `${b.bankName} - ${b.accountNo} (${b.accountHolder})`,
+                    searchText: `${b.bankName} ${b.accountNo} ${b.accountHolder}`,
+                  }))}
+                />
               </div>
 
               {/* Linked Cash Drawer */}
@@ -501,16 +502,18 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
                   <Vault className="w-3.5 h-3.5 text-amber-400" />
                   صندوق فیزیکی مستقر
                 </label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={cashDrawerId}
-                  onChange={(e) => setCashDrawerId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                >
-                  <option value="">بدون صندوق خاص (سیار)</option>
-                  {cashDrawers.map(d => (
-                    <option key={d.id} value={d.id}>{d.name} ({d.code})</option>
-                  ))}
-                </select>
+                  onChange={(val) => setCashDrawerId(val)}
+                  placeholder="بدون صندوق خاص (سیار)"
+                  searchPlaceholder="جستجوی صندوق..."
+                  options={cashDrawers.map(d => ({
+                    value: d.id,
+                    label: `${d.name} (${d.code})`,
+                    searchText: `${d.name} ${d.code}`,
+                  }))}
+                />
               </div>
 
               {/* Connection Type */}
@@ -682,16 +685,17 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
           <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-3">
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>شرکت پرداخت (PSP)</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={pspFilter}
-                onChange={(e) => setPspFilter(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه شرکت‌های PSP</option>
-                {PSP_COMPANIES.map(p => (
-                  <option key={p} value={p}>{p}</option>
-                ))}
-              </select>
+                onChange={(val) => setPspFilter(val || 'all')}
+                placeholder="همه شرکت‌های PSP"
+                searchPlaceholder="جستجوی شرکت PSP..."
+                options={[
+                  { value: 'all', label: 'همه شرکت‌های PSP' },
+                  ...PSP_COMPANIES.map(p => ({ value: p, label: p })),
+                ]}
+              />
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>بستر ارتباطی</label>

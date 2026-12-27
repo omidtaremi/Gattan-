@@ -9,6 +9,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from '../ui/RialInput';
+import SearchableSelect from '../SearchableSelect';
 import {
   ArrowRight,
   Boxes,
@@ -835,29 +836,31 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   <option value="item">ماده اولیه / کالا</option>
                   <option value="product">محصول فروش</option>
                 </select>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={movItemId}
-                  onChange={(e) => setMovItemId(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  <option value="">-- انتخاب کالا/محصول --</option>
-                  {(movItemKind === 'product' ? db.products || [] : db.items || []).map((x: any) => (
-                    <option key={x.id} value={x.id}>
-                      {x.code} — {x.name}
-                    </option>
-                  ))}
-                </select>
-                <select
+                  onChange={setMovItemId}
+                  placeholder="-- انتخاب کالا/محصول --"
+                  searchPlaceholder="جستجوی نام یا کد کالا..."
+                  options={[
+                    { value: '', label: '-- انتخاب کالا/محصول --' },
+                    ...(movItemKind === 'product' ? db.products || [] : db.items || []).map((x: any) => ({
+                      value: x.id,
+                      label: `${x.code} — ${x.name}`,
+                    })),
+                  ]}
+                />
+                <SearchableSelect
+                  variant="dark"
                   value={movWarehouseId}
-                  onChange={(e) => setMovWarehouseId(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  {warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setMovWarehouseId}
+                  placeholder="انتخاب انبار..."
+                  searchPlaceholder="جستجوی انبار..."
+                  options={warehouses.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                  }))}
+                />
                 <input
                   type="number"
                   step="any"
@@ -1086,19 +1089,18 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">نوع گردش</label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={movType}
-                      onChange={(e) => setMovType(e.target.value as InventoryMovementType)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                    >
-                      {Object.entries(INVENTORY_MOVEMENT_LABELS_FA)
+                      onChange={(v) => {
+                        if (v) setMovType(v as InventoryMovementType);
+                      }}
+                      placeholder="نوع گردش..."
+                      searchPlaceholder="جستجوی نوع گردش..."
+                      options={Object.entries(INVENTORY_MOVEMENT_LABELS_FA)
                         .filter(([k]) => k !== 'warehouse_transfer_in')
-                        .map(([k, lbl]) => (
-                          <option key={k} value={k}>
-                            {lbl}
-                          </option>
-                        ))}
-                    </select>
+                        .map(([k, lbl]) => ({ value: k, label: lbl }))}
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">گروه قلم</label>
@@ -1117,53 +1119,49 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block text-[11px] text-slate-400 mb-1">انتخاب کالا / محصول</label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={movItemId}
-                      onChange={(e) => {
-                        setMovItemId(e.target.value);
-                        const found = catalogOptions.find((x) => x.id === e.target.value);
+                      onChange={(val) => {
+                        setMovItemId(val);
+                        const found = catalogOptions.find((x) => x.id === val);
                         if (found) setMovUnitCost(String(found.cost || 0));
                       }}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                    >
-                      <option value="">-- انتخاب کنید --</option>
-                      {catalogOptions.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} ({c.unit})
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="-- انتخاب کنید --"
+                      searchPlaceholder="جستجوی نام کالا یا محصول..."
+                      options={[
+                        { value: '', label: '-- انتخاب کنید --' },
+                        ...catalogOptions.map((c) => ({
+                          value: c.id,
+                          label: `${c.name} (${c.unit})`,
+                        })),
+                      ]}
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">
                       {movType === 'warehouse_transfer_out' ? 'انبار مبدأ' : 'انبار'}
                     </label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={movWarehouseId}
-                      onChange={(e) => setMovWarehouseId(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                    >
-                      {warehouses.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setMovWarehouseId}
+                      placeholder="انتخاب انبار..."
+                      searchPlaceholder="جستجوی انبار..."
+                      options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                    />
                   </div>
                   {movType === 'warehouse_transfer_out' ? (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">انبار مقصد</label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={movToWarehouseId}
-                        onChange={(e) => setMovToWarehouseId(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                      >
-                        {warehouses.map((w) => (
-                          <option key={w.id} value={w.id}>
-                            {w.name}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setMovToWarehouseId}
+                        placeholder="انتخاب انبار مقصد..."
+                        searchPlaceholder="جستجوی انبار..."
+                        options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                      />
                     </div>
                   ) : (
                     <div>
@@ -1322,17 +1320,17 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     <label className="block text-[11px] text-slate-400 mb-1">
                       انتخاب دوره / برگه انبارگردانی شمارش‌شده
                     </label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={activeAudit?.id || ''}
-                      onChange={(e) => setSelectedAuditId(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
-                    >
-                      {periodAudits.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.title} — تاریخ {toPersianDigits(a.date)}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setSelectedAuditId}
+                      placeholder="انتخاب برگه انبارگردانی..."
+                      searchPlaceholder="جستجوی دوره یا تاریخ..."
+                      options={periodAudits.map((a) => ({
+                        value: a.id,
+                        label: `${a.title} — تاریخ ${toPersianDigits(a.date)}`,
+                      }))}
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">تاریخ سند تعدیل مغایرت</label>
@@ -1443,41 +1441,40 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] text-slate-400 mb-1">کالا / محصول</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={scItemId}
-                    onChange={(e) => {
-                      setScItemId(e.target.value);
-                      const b = balances.find((x) => x.itemId === e.target.value && x.warehouseId === movWarehouseId);
+                    onChange={(val) => {
+                      setScItemId(val);
+                      const b = balances.find((x) => x.itemId === val && x.warehouseId === movWarehouseId);
                       setScSystemQty(String(b?.endingQty || 0));
-                      const found = catalogOptions.find((x) => x.id === e.target.value);
+                      const found = catalogOptions.find((x) => x.id === val);
                       if (found) {
                         setScPurchaseUnitName(found.purchaseUnit);
                         setScConversionFactor(String(found.packFactor || 1));
                       }
                     }}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    <option value="">-- انتخاب کالا --</option>
-                    {catalogOptions.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.unit})
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="-- انتخاب کالا --"
+                    searchPlaceholder="جستجوی نام کالا یا محصول..."
+                    options={[
+                      { value: '', label: '-- انتخاب کالا --' },
+                      ...catalogOptions.map((c) => ({
+                        value: c.id,
+                        label: `${c.name} (${c.unit})`,
+                      })),
+                    ]}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">انبار</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={movWarehouseId}
-                    onChange={(e) => setMovWarehouseId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setMovWarehouseId}
+                    placeholder="انتخاب انبار..."
+                    searchPlaceholder="جستجوی انبار..."
+                    options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">واحد شمارش فیزیکی</label>
@@ -1563,30 +1560,31 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
           {/* Kardex Filter Bar & Bulk Reverse */}
           <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={kardexWhFilter}
-                onChange={(e) => setKardexWhFilter(e.target.value)}
-                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-              >
-                <option value="">همه انبارها</option>
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
-              <select
+                onChange={setKardexWhFilter}
+                placeholder="همه انبارها"
+                searchPlaceholder="جستجوی انبار..."
+                options={[
+                  { value: '', label: 'همه انبارها' },
+                  ...warehouses.map((w) => ({ value: w.id, label: w.name })),
+                ]}
+              />
+              <SearchableSelect
+                variant="dark"
                 value={kardexTypeFilter}
-                onChange={(e) => setKardexTypeFilter(e.target.value)}
-                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-              >
-                <option value="">همه انواع گردش</option>
-                {Object.entries(INVENTORY_MOVEMENT_LABELS_FA).map(([k, lbl]) => (
-                  <option key={k} value={k}>
-                    {lbl}
-                  </option>
-                ))}
-              </select>
+                onChange={setKardexTypeFilter}
+                placeholder="همه انواع گردش"
+                searchPlaceholder="جستجوی نوع گردش..."
+                options={[
+                  { value: '', label: 'همه انواع گردش' },
+                  ...Object.entries(INVENTORY_MOVEMENT_LABELS_FA).map(([k, lbl]) => ({
+                    value: k,
+                    label: lbl,
+                  })),
+                ]}
+              />
               <input
                 type="text"
                 value={kardexDocSearch}
@@ -1750,18 +1748,23 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
             </label>
             {canApprove && (
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <SearchableSelect
+                  variant="dark"
+                  className="min-w-[200px]"
                   value={fifoRecalcItemId}
-                  onChange={(e) => setFifoRecalcItemId(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white"
-                >
-                  <option value="">-- انتخاب کالا از لایه‌ها --</option>
-                  {Array.from(new Map<string, AccInventoryFifoLayer>(fifoLayers.map((l) => [l.itemId, l])).values()).map((l) => (
-                    <option key={l.itemId} value={l.itemId}>
-                      {l.itemName} ({l.warehouseId})
-                    </option>
-                  ))}
-                </select>
+                  onChange={setFifoRecalcItemId}
+                  placeholder="-- انتخاب کالا از لایه‌ها --"
+                  searchPlaceholder="جستجوی کالا..."
+                  options={[
+                    { value: '', label: '-- انتخاب کالا از لایه‌ها --' },
+                    ...Array.from(
+                      new Map<string, AccInventoryFifoLayer>(fifoLayers.map((l) => [l.itemId, l])).values()
+                    ).map((l) => ({
+                      value: l.itemId,
+                      label: `${l.itemName} (${l.warehouseId})`,
+                    })),
+                  ]}
+                />
                 <input
                   type="text"
                   value={fifoRecalcReason}
@@ -1867,18 +1870,17 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               <label className="block text-[11px] text-sky-300 font-bold mb-1">
                 انبار پیش‌فرض فروش صندوق سریع (POS) — الزامی
               </label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={invSettings.posWarehouseId || ''}
-                onChange={(e) => setInvSettings({ ...invSettings, posWarehouseId: e.target.value || null })}
-                className="w-full bg-slate-900 border border-sky-500/50 rounded-xl px-3 py-2 text-white"
-              >
-                <option value="">-- انتخاب انبار صریح برای صندوق فروش --</option>
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setInvSettings({ ...invSettings, posWarehouseId: val || null })}
+                placeholder="-- انتخاب انبار صریح برای صندوق فروش --"
+                searchPlaceholder="جستجوی انبار..."
+                options={[
+                  { value: '', label: '-- انتخاب انبار صریح برای صندوق فروش --' },
+                  ...warehouses.map((w) => ({ value: w.id, label: w.name })),
+                ]}
+              />
             </div>
             {[
               { key: 'cogsAccountId', label: 'حساب بهای تمام‌شده کالای فروش‌رفته (COGS)' },
@@ -1895,18 +1897,20 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
             ].map((field) => (
               <div key={field.key}>
                 <label className="block text-[11px] text-slate-400 mb-1">{field.label}</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={(invSettings as any)[field.key] || ''}
-                  onChange={(e) => setInvSettings({ ...invSettings, [field.key]: e.target.value || null })}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
-                >
-                  <option value="">پیش‌فرض کدینگ استاندارد</option>
-                  {postableAccounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} — {a.title}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setInvSettings({ ...invSettings, [field.key]: val || null })}
+                  placeholder="پیش‌فرض کدینگ استاندارد"
+                  searchPlaceholder="جستجوی کد یا عنوان حساب..."
+                  options={[
+                    { value: '', label: 'پیش‌فرض کدینگ استاندارد' },
+                    ...postableAccounts.map((a) => ({
+                      value: a.id,
+                      label: `${a.code} — ${a.title}`,
+                    })),
+                  ]}
+                />
               </div>
             ))}
           </div>

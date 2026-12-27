@@ -15,6 +15,7 @@ import {
   getTodayJalali, getRelativeJalaliDate, isJalaliDateInRange, normalizeJalaliDate
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
+import SearchableSelect from '../SearchableSelect';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
   allocateNextDocNumber,
@@ -462,23 +463,23 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
                   <option value="other">طرف متفرقه</option>
                 </select>
                 {partyAType === 'customer' ? (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyAId}
-                    onChange={(e) => handlePartyASelect(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2 text-white"
-                  >
-                    <option value="">-- انتخاب مشتری --</option>
-                    {customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
+                    onChange={(val) => handlePartyASelect(val)}
+                    placeholder="-- انتخاب مشتری --"
+                    searchPlaceholder="جستجوی مشتری..."
+                    options={customers.map(c => ({ value: c.id, label: c.name }))}
+                  />
                 ) : partyAType === 'supplier' ? (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyAId}
-                    onChange={(e) => handlePartyASelect(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2 text-white"
-                  >
-                    <option value="">-- انتخاب تامین‌کننده --</option>
-                    {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
+                    onChange={(val) => handlePartyASelect(val)}
+                    placeholder="-- انتخاب تامین‌کننده --"
+                    searchPlaceholder="جستجوی تامین‌کننده..."
+                    options={suppliers.map(s => ({ value: s.id, label: s.name }))}
+                  />
                 ) : (
                   <input
                     type="text"
@@ -506,23 +507,23 @@ export default function BarterTab({ db, onUpdateDb, activePeriodId, askConfirm }
                   <option value="other">طرف متفرقه</option>
                 </select>
                 {partyBType === 'supplier' ? (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyBId}
-                    onChange={(e) => handlePartyBSelect(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2 text-white"
-                  >
-                    <option value="">-- انتخاب تامین‌کننده --</option>
-                    {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
+                    onChange={(val) => handlePartyBSelect(val)}
+                    placeholder="-- انتخاب تامین‌کننده --"
+                    searchPlaceholder="جستجوی تامین‌کننده..."
+                    options={suppliers.map(s => ({ value: s.id, label: s.name }))}
+                  />
                 ) : partyBType === 'customer' ? (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyBId}
-                    onChange={(e) => handlePartyBSelect(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2 text-white"
-                  >
-                    <option value="">-- انتخاب مشتری --</option>
-                    {customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
+                    onChange={(val) => handlePartyBSelect(val)}
+                    placeholder="-- انتخاب مشتری --"
+                    searchPlaceholder="جستجوی مشتری..."
+                    options={customers.map(c => ({ value: c.id, label: c.name }))}
+                  />
                 ) : (
                   <input
                     type="text"

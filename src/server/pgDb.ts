@@ -281,6 +281,7 @@ async function applySchemaDdlIfChanged(client: PoolClient, dbLabel: string): Pro
     }
 
     try {
+      await client.query('BEGIN');
       await client.query(ddl);
       await client.query(
         `INSERT INTO app_metadata (meta_key, meta_value, updated_at)
@@ -288,7 +289,9 @@ async function applySchemaDdlIfChanged(client: PoolClient, dbLabel: string): Pro
          ON CONFLICT (meta_key) DO UPDATE SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
         [JSON.stringify({ hash: ddlHash, appliedAt: new Date().toISOString() })]
       );
+      await client.query('COMMIT');
     } catch (ddlErr: any) {
+      await client.query('ROLLBACK').catch(() => {});
       const code = String(ddlErr?.code || '');
       if (code === '55P03' || code === '57014') {
         // Lock or statement timeout during startup migration: if core tables already exist, don't block ERP startup

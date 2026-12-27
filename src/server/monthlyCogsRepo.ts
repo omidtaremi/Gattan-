@@ -758,7 +758,7 @@ export async function executeMonthlyCogsCloseout(
 
   if (!pg || !pool) {
     try {
-      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout' as any);
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout');
       if (alloc?.docNo) closeNo = alloc.docNo;
     } catch {
       // Keep fallback formatted number when sequence type is not configured locally
@@ -844,7 +844,7 @@ export async function executeMonthlyCogsCloseout(
 
     await client.query('SAVEPOINT sp_mcogs_seq');
     try {
-      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout' as any, client);
+      const alloc = await allocateFormattedDocumentNumber(branchId, periodId, 'monthly_cogs_closeout', client);
       if (alloc?.docNo) closeNo = alloc.docNo;
       await client.query('RELEASE SAVEPOINT sp_mcogs_seq');
     } catch {

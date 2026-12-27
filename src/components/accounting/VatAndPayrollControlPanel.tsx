@@ -8,6 +8,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from '../ui/RialInput';
+import SearchableSelect from '../SearchableSelect';
 import {
   Percent,
   Users,
@@ -50,7 +51,7 @@ import {
   reverseDetailedPayrollGlApi,
   saveVatItemRule,
 } from '../../services/erpOperationsService';
-import { formatWithCommas, getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import { formatWithCommas, getTodayJalali, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 import ShamsiDatePicker from '../ShamsiDatePicker';
 import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
@@ -160,9 +161,9 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
   }, [vatRules]);
 
   const filteredProducts = useMemo(() => {
-    const q = searchProduct.trim().toLowerCase();
+    const q = searchProduct.trim();
     return (db.products || []).filter(
-      (p) => !q || p.name.toLowerCase().includes(q) || String(p.code || '').toLowerCase().includes(q)
+      (p) => !q || matchPersianString(p.name, q) || matchPersianString(p.code, q)
     );
   }, [db.products, searchProduct]);
 
@@ -906,21 +907,21 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] text-slate-400 mb-1">انتخاب لیست حقوق تأییدشده</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={glPayrollPeriodId}
-                    onChange={(e) => {
-                      setGlPayrollPeriodId(e.target.value);
+                    onChange={(val) => {
+                      setGlPayrollPeriodId(val);
                       setGlPreview(null);
                     }}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    <option value="">-- انتخاب ماه حقوق --</option>
-                    {payrollSummaries.map(({ period, summary }) => (
-                      <option key={period.id} value={period.id}>
-                        {summary.title} ({summary.status} — {toPersianDigits(summary.employeeLines.length)} پرسنل)
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="-- انتخاب ماه حقوق --"
+                    searchPlaceholder="جستجوی ماه حقوق..."
+                    options={payrollSummaries.map(({ period, summary }) => ({
+                      value: period.id,
+                      label: `${summary.title} (${summary.status} — ${toPersianDigits(summary.employeeLines.length)} پرسنل)`,
+                      searchText: summary.title,
+                    }))}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">تاریخ سند حقوق (در دوره فعال)</label>
@@ -1088,18 +1089,17 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-7 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">ماه حقوق</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={selectedPayrollPeriodId}
-                    onChange={(e) => setSelectedPayrollPeriodId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    <option value="">-- انتخاب ماه --</option>
-                    {payrollSummaries.map(({ summary: p }) => (
-                      <option key={p.payrollPeriodId} value={p.payrollPeriodId}>
-                        {p.title}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setSelectedPayrollPeriodId(val)}
+                    placeholder="-- انتخاب ماه --"
+                    searchPlaceholder="جستجوی ماه حقوق..."
+                    options={payrollSummaries.map(({ summary: p }) => ({
+                      value: p.payrollPeriodId,
+                      label: p.title,
+                    }))}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">بابت</label>
@@ -1117,20 +1117,19 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">پرسنل (تفصیلی اختیاری)</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={settleEmployeeId}
-                    onChange={(e) => setSettleEmployeeId(e.target.value)}
+                    onChange={(val) => setSettleEmployeeId(val)}
                     disabled={settleCategory === 'insurance' || settleCategory === 'tax'}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    <option value="">جمعی / کل پرسنل</option>
-                    {(db.employees || []).map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.personnelCode ? `${emp.personnelCode} — ` : ''}
-                        {`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="جمعی / کل پرسنل"
+                    searchPlaceholder="جستجوی پرسنل..."
+                    options={(db.employees || []).map((emp) => ({
+                      value: emp.id,
+                      label: `${emp.personnelCode ? `${emp.personnelCode} — ` : ''}${`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}`,
+                      searchText: `${emp.personnelCode || ''} ${emp.firstName || ''} ${emp.lastName || ''}`,
+                    }))}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">مبلغ (ریال)</label>
@@ -1146,18 +1145,18 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">حساب بانک/صندوق</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={settlePaymentAccId}
-                    onChange={(e) => setSettlePaymentAccId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                  >
-                    <option value="">پیش‌فرض بانک (1120)</option>
-                    {postableAccounts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.code} — {a.title}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setSettlePaymentAccId(val)}
+                    placeholder="پیش‌فرض بانک (1120)"
+                    searchPlaceholder="جستجوی کد یا عنوان حساب..."
+                    options={postableAccounts.map((a) => ({
+                      value: a.id,
+                      label: `${a.code} — ${a.title}`,
+                      searchText: `${a.code} ${a.title}`,
+                    }))}
+                  />
                 </div>
                 <div className="flex items-end">
                   <ErpButton variant="primary" size="sm" onClick={handlePostPayrollSettlement} className="w-full">

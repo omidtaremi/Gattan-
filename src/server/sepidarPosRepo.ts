@@ -27,6 +27,7 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import { getSepidarAgentReleaseManifest } from './sepidarAgentRelease.ts';
 import { clawbackCashbackForReturn, evaluateAndAwardSepidarSaleInvoiceCashback } from './cashbackWalletRepo.ts';
 import {
@@ -4650,26 +4651,28 @@ export async function listSepidarStagingRecords(params: {
 
   if (params.search && params.search.trim()) {
     const rawSearch = params.search.trim();
-    const normSearch = normalizeSepidarSearchText(rawSearch);
-    const q = `%${normSearch || rawSearch}%`;
-    const searchClauses: string[] = [
-      `source_id ILIKE $${idx}`,
-      `COALESCE(doc_number, '') ILIKE $${idx}`,
-      `COALESCE(suggested_erp_label, '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'Title', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'Code', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'BarCode', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'Barcode', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'Name', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'LastName', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'PartyRealName', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'OtherPartyName', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'PartyPhone', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'PartyRef', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'DebitPartyRef', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'CreditPartyRef', '') ILIKE $${idx}`,
-      `COALESCE(payload_json->>'Description', '') ILIKE $${idx}`,
-      `EXISTS (
+    const normSearch = normalizePersianSearchParam(rawSearch);
+    const searchClauses: string[] = [];
+    if (normSearch) {
+      const q = `%${normSearch}%`;
+      searchClauses.push(
+        `${pgNormalizePersianSql('source_id')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('doc_number')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('suggested_erp_label')} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'Title'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'Code'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'BarCode'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'Barcode'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'Name'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'LastName'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'PartyRealName'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'OtherPartyName'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'PartyPhone'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'PartyRef'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'DebitPartyRef'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'CreditPartyRef'")} LIKE $${idx}`,
+        `${pgNormalizePersianSql("payload_json->>'Description'")} LIKE $${idx}`,
+        `EXISTS (
         SELECT 1
         FROM sepidar_staging_records pm
         WHERE pm.branch_id = sepidar_staging_records.branch_id
@@ -4680,19 +4683,18 @@ export async function listSepidarStagingRecords(params: {
             TRIM(COALESCE(sepidar_staging_records.payload_json->>'CreditPartyRef', ''))
           )
           AND (
-            COALESCE(pm.payload_json->>'Title', '') ILIKE $${idx}
-            OR COALESCE(pm.payload_json->>'Name', '') ILIKE $${idx}
-            OR COALESCE(pm.payload_json->>'FirstName', '') ILIKE $${idx}
-            OR COALESCE(pm.payload_json->>'LastName', '') ILIKE $${idx}
-            OR (
-              COALESCE(pm.payload_json->>'Name', pm.payload_json->>'FirstName', '') || ' ' || COALESCE(pm.payload_json->>'LastName', '')
-            ) ILIKE $${idx}
-            OR COALESCE(pm.payload_json->>'Code', '') ILIKE $${idx}
+            ${pgNormalizePersianSql("pm.payload_json->>'Title'")} LIKE $${idx}
+            OR ${pgNormalizePersianSql("pm.payload_json->>'Name'")} LIKE $${idx}
+            OR ${pgNormalizePersianSql("pm.payload_json->>'FirstName'")} LIKE $${idx}
+            OR ${pgNormalizePersianSql("pm.payload_json->>'LastName'")} LIKE $${idx}
+            OR ${pgNormalizePersianSql("COALESCE(pm.payload_json->>'Name', pm.payload_json->>'FirstName', '') || ' ' || COALESCE(pm.payload_json->>'LastName', '')")} LIKE $${idx}
+            OR ${pgNormalizePersianSql("pm.payload_json->>'Code'")} LIKE $${idx}
           )
-      )`,
-    ];
-    values.push(q);
-    idx++;
+      )`
+      );
+      values.push(q);
+      idx++;
+    }
 
     // Also match Rial amounts (supports Persian/English digits, comma separators, and optional "ریال")
     const amountDigits = extractSearchAmountDigits(rawSearch);
@@ -4716,7 +4718,9 @@ export async function listSepidarStagingRecords(params: {
       idx++;
     }
 
-    conditions.push(`(${searchClauses.join(' OR ')})`);
+    if (searchClauses.length > 0) {
+      conditions.push(`(${searchClauses.join(' OR ')})`);
+    }
   }
 
   const hasLinkedErpExpr = `(match_status <> 'rejected' AND (erp_record_id IS NOT NULL OR suggested_erp_id IS NOT NULL))`;
@@ -5126,24 +5130,29 @@ export async function listSepidarErrors(
   }
   if (options?.search && options.search.trim()) {
     const rawSearch = options.search.trim();
-    const normSearch = normalizeSepidarSearchText(rawSearch);
-    const q = `%${normSearch || rawSearch}%`;
-    const searchParts = [
-      `COALESCE(error_code, '') ILIKE $${idx}`,
-      `COALESCE(error_message, '') ILIKE $${idx}`,
-      `COALESCE(entity_type, '') ILIKE $${idx}`,
-      `COALESCE(source_id, '') ILIKE $${idx}`,
-      `COALESCE(severity, '') ILIKE $${idx}`,
-    ];
-    vals.push(q);
-    idx++;
+    const normSearch = normalizePersianSearchParam(rawSearch);
+    const searchParts: string[] = [];
+    if (normSearch) {
+      const q = `%${normSearch}%`;
+      searchParts.push(
+        `${pgNormalizePersianSql('error_code')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('error_message')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('entity_type')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('source_id')} LIKE $${idx}`,
+        `${pgNormalizePersianSql('severity')} LIKE $${idx}`
+      );
+      vals.push(q);
+      idx++;
+    }
     const amountDigits = extractSearchAmountDigits(rawSearch);
     if (amountDigits) {
       searchParts.push(`COALESCE(error_message, '') LIKE $${idx}`);
       vals.push(`%${amountDigits}%`);
       idx++;
     }
-    conds.push(`(${searchParts.join(' OR ')})`);
+    if (searchParts.length > 0) {
+      conds.push(`(${searchParts.join(' OR ')})`);
+    }
   }
   const whereSql = conds.join(' AND ');
   const limit = Math.max(1, Math.min(500, Number(options?.limit || 100)));
@@ -5221,7 +5230,7 @@ export async function listSepidarTransferHistory(
   const pool = await getBranchSepidarPool(branchId);
   const bounds = resolveDateFilterBounds(dateFilter);
   const rawSearch = pagination?.search?.trim() || '';
-  const normSearch = rawSearch ? normalizeSepidarSearchText(rawSearch) || rawSearch : '';
+  const normSearch = rawSearch ? normalizePersianSearchParam(rawSearch) : '';
   const amountDigits = rawSearch ? extractSearchAmountDigits(rawSearch) : '';
 
   const runPaginatedQuery = async (opts: {
@@ -5244,11 +5253,14 @@ export async function listSepidarTransferHistory(
       conds.push(`${opts.dateExpr} <= $${idx++}`);
       vals.push(bounds.toIso);
     }
-    if (normSearch) {
-      const q = `%${normSearch}%`;
-      const parts = opts.searchCols.map((col) => `COALESCE(${col}, '') ILIKE $${idx}`);
-      vals.push(q);
-      idx++;
+    if (normSearch || (amountDigits && opts.amountCols && opts.amountCols.length > 0)) {
+      const parts: string[] = [];
+      if (normSearch) {
+        const q = `%${normSearch}%`;
+        parts.push(...opts.searchCols.map((col) => `${pgNormalizePersianSql(col)} LIKE $${idx}`));
+        vals.push(q);
+        idx++;
+      }
       if (amountDigits && opts.amountCols && opts.amountCols.length > 0) {
         const dPattern = `%${amountDigits}%`;
         for (const acol of opts.amountCols) {
@@ -5389,12 +5401,15 @@ export async function listSepidarOperationHistory(
   }
   const rawSearch = options?.search?.trim() || '';
   if (rawSearch) {
-    const q = `%${normalizeSepidarSearchText(rawSearch) || rawSearch}%`;
-    conds.push(
-      `(COALESCE(action, '') ILIKE $${idx} OR COALESCE(actor_username, '') ILIKE $${idx} OR COALESCE(target_id, '') ILIKE $${idx} OR COALESCE(entity_type, '') ILIKE $${idx} OR COALESCE(agent_id, '') ILIKE $${idx} OR COALESCE(details_json::text, '') ILIKE $${idx})`
-    );
-    vals.push(q);
-    idx++;
+    const normSearch = normalizePersianSearchParam(rawSearch);
+    if (normSearch) {
+      const q = `%${normSearch}%`;
+      conds.push(
+        `(${pgNormalizePersianSql('action')} LIKE $${idx} OR ${pgNormalizePersianSql('actor_username')} LIKE $${idx} OR ${pgNormalizePersianSql('target_id')} LIKE $${idx} OR ${pgNormalizePersianSql('entity_type')} LIKE $${idx} OR ${pgNormalizePersianSql('agent_id')} LIKE $${idx} OR ${pgNormalizePersianSql('details_json::text')} LIKE $${idx})`
+      );
+      vals.push(q);
+      idx++;
+    }
   }
 
   const whereSql = conds.join(' AND ');

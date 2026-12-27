@@ -27,6 +27,7 @@ import {
   syncCollectionsDeltaToPg,
 } from './pgDb.ts';
 import { getSamanAgentReleaseManifest } from './samanAgentRelease.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   SAMAN_EMPTY_REF_PATTERN_KEY,
@@ -3805,11 +3806,14 @@ export async function listSamanStagingRecords(params: {
       );
     }
     if (search) {
-      conds.push(
-        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_code,'')) LIKE $${idx} OR LOWER(COALESCE(cash_bank_name,'')) LIKE $${idx} OR LOWER(COALESCE(cash_bank_code,'')) LIKE $${idx} OR LOWER(COALESCE(receivable_name,'')) LIKE $${idx} OR LOWER(COALESCE(receivable_code,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
-      );
-      vals.push(`%${search}%`);
-      idx++;
+      const normSearch = normalizePersianSearchParam(search);
+      if (normSearch) {
+        conds.push(
+          `(${pgNormalizePersianSql('tafsili_name')} LIKE $${idx} OR ${pgNormalizePersianSql('tafsili_code')} LIKE $${idx} OR ${pgNormalizePersianSql('supplier_name')} LIKE $${idx} OR ${pgNormalizePersianSql('supplier_code')} LIKE $${idx} OR ${pgNormalizePersianSql('cash_bank_name')} LIKE $${idx} OR ${pgNormalizePersianSql('cash_bank_code')} LIKE $${idx} OR ${pgNormalizePersianSql('receivable_name')} LIKE $${idx} OR ${pgNormalizePersianSql('receivable_code')} LIKE $${idx} OR ${pgNormalizePersianSql('sanad_ref')} LIKE $${idx} OR ${pgNormalizePersianSql('sanad_code')} LIKE $${idx} OR ${pgNormalizePersianSql('sharh')} LIKE $${idx})`
+        );
+        vals.push(`%${normSearch}%`);
+        idx++;
+      }
     }
 
     vals.push(limit, offset);

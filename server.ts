@@ -1590,7 +1590,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/server-backups/jobs/:jobId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/server-backups/jobs/:jobId', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     try {
       const job = getServerBackupJob(req.params.jobId || '');

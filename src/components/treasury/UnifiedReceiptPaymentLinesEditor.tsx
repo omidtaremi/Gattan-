@@ -8,6 +8,7 @@
  */
 
 import React from 'react';
+import SearchableSelect from '../SearchableSelect';
 import {
   Banknote,
   CreditCard,
@@ -267,10 +268,9 @@ export const UnifiedReceiptPaymentLinesEditor: React.FC<UnifiedReceiptPaymentLin
                   {line.method === 'pos' && (
                     <>
                       <label className="text-[10.5px] font-bold text-slate-600 dark:text-slate-400 block">دستگاه کارت‌خوان (POS)</label>
-                      <select
+                      <SearchableSelect
                         value={line.posTerminalId || ''}
-                        onChange={(e) => {
-                          const tid = e.target.value;
+                        onChange={(tid) => {
                           const matchedPos = posTerminals.find((t) => t.id === tid);
                           updateLine(idx, (cur) => ({
                             ...cur,
@@ -278,55 +278,52 @@ export const UnifiedReceiptPaymentLinesEditor: React.FC<UnifiedReceiptPaymentLin
                             bankAccountId: matchedPos?.bankAccountId || cur.bankAccountId,
                           }));
                         }}
-                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-cyan-500 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white outline-none"
-                      >
-                        <option value="">-- انتخاب کارت‌خوان --</option>
-                        {posTerminals.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.pspName} ({toPersianDigits(t.terminalId)})
-                          </option>
-                        ))}
-                      </select>
+                        placeholder="-- انتخاب کارت‌خوان --"
+                        searchPlaceholder="جستجوی کارت‌خوان..."
+                        options={posTerminals.map((t) => ({
+                          value: t.id,
+                          label: `${t.pspName} (${toPersianDigits(t.terminalId)})`,
+                          searchText: `${t.pspName} ${t.terminalId}`,
+                        }))}
+                      />
                     </>
                   )}
 
                   {line.method === 'cash' && (
                     <>
                       <label className="text-[10.5px] font-bold text-slate-600 dark:text-slate-400 block">صندوق نقدی مقصد</label>
-                      <select
+                      <SearchableSelect
                         value={line.cashDrawerId || ''}
-                        onChange={(e) =>
-                          updateLine(idx, (cur) => ({ ...cur, cashDrawerId: e.target.value || undefined }))
+                        onChange={(val) =>
+                          updateLine(idx, (cur) => ({ ...cur, cashDrawerId: val || undefined }))
                         }
-                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white outline-none"
-                      >
-                        <option value="">-- انتخاب صندوق --</option>
-                        {cashDrawers.map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.name} ({d.code})
-                          </option>
-                        ))}
-                      </select>
+                        placeholder="-- انتخاب صندوق --"
+                        searchPlaceholder="جستجوی صندوق..."
+                        options={cashDrawers.map((d) => ({
+                          value: d.id,
+                          label: `${d.name} (${d.code})`,
+                          searchText: `${d.name} ${d.code}`,
+                        }))}
+                      />
                     </>
                   )}
 
                   {line.method === 'bank_transfer' && (
                     <>
                       <label className="text-[10.5px] font-bold text-slate-600 dark:text-slate-400 block">حساب بانکی مقصد</label>
-                      <select
+                      <SearchableSelect
                         value={line.bankAccountId || ''}
-                        onChange={(e) =>
-                          updateLine(idx, (cur) => ({ ...cur, bankAccountId: e.target.value || undefined }))
+                        onChange={(val) =>
+                          updateLine(idx, (cur) => ({ ...cur, bankAccountId: val || undefined }))
                         }
-                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white outline-none"
-                      >
-                        <option value="">-- انتخاب حساب بانکی --</option>
-                        {bankAccounts.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.bankName} - {b.accountNo}
-                          </option>
-                        ))}
-                      </select>
+                        placeholder="-- انتخاب حساب بانکی --"
+                        searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                        options={bankAccounts.map((b) => ({
+                          value: b.id,
+                          label: `${b.bankName} - ${b.accountNo}`,
+                          searchText: `${b.bankName} ${b.accountNo}`,
+                        }))}
+                      />
                     </>
                   )}
 
@@ -386,20 +383,19 @@ export const UnifiedReceiptPaymentLinesEditor: React.FC<UnifiedReceiptPaymentLin
                   </div>
                   <div className="space-y-1">
                     <label className="text-[10px] text-slate-600 dark:text-slate-400 block">حساب بانکی واریز پوز</label>
-                    <select
+                    <SearchableSelect
                       value={line.bankAccountId || ''}
-                      onChange={(e) =>
-                        updateLine(idx, (cur) => ({ ...cur, bankAccountId: e.target.value || undefined }))
+                      onChange={(val) =>
+                        updateLine(idx, (cur) => ({ ...cur, bankAccountId: val || undefined }))
                       }
-                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-900 dark:text-white outline-none focus:border-cyan-500"
-                    >
-                      <option value="">(خودکار از تنظیمات دستگاه پوز)</option>
-                      {bankAccounts.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.bankName} - {b.accountNo}
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="(خودکار از تنظیمات دستگاه پوز)"
+                      searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                      options={bankAccounts.map((b) => ({
+                        value: b.id,
+                        label: `${b.bankName} - ${b.accountNo}`,
+                        searchText: `${b.bankName} ${b.accountNo}`,
+                      }))}
+                    />
                   </div>
                 </div>
               )}

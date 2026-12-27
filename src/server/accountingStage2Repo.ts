@@ -46,6 +46,7 @@ import {
   listJournalVouchers,
   listSourceOwnershipRules,
   logAccountingAudit,
+  registerLocalDepreciationRollbackHook,
   reversePostedVoucher,
 } from './accountingRepo.ts';
 import { listSamanStagingRecords } from './samanRepo.ts';
@@ -96,6 +97,29 @@ const localStage2Store: LocalStage2Store = {
   depreciationRuns: [],
   taxSettings: [],
 };
+
+registerLocalDepreciationRollbackHook((branchId, periodId, voucherId) => {
+  const removed = localStage2Store.depreciationRuns.filter(
+    (r) => r.branchId === branchId && r.periodId === periodId && r.journalVoucherId === voucherId
+  );
+  if (removed.length === 0) return;
+  const removedIds = new Set(removed.map((r) => r.id));
+  localStage2Store.depreciationRuns = localStage2Store.depreciationRuns.filter((r) => !removedIds.has(r.id));
+  const nowIso = new Date().toISOString();
+  for (const r of removed) {
+    const asset = localStage2Store.fixedAssets.find((a) => a.id === r.assetId && a.branchId === branchId);
+    if (asset) {
+      asset.accumulatedDepreciation = Math.max(0, asset.accumulatedDepreciation - r.depreciationAmount);
+      if (
+        asset.status === 'fully_depreciated' &&
+        asset.accumulatedDepreciation < asset.acquisitionCost - asset.salvageValue
+      ) {
+        asset.status = 'active';
+      }
+      asset.updatedAt = nowIso;
+    }
+  }
+});
 
 async function getStage2Pool(branchId: string): Promise<Pool | null> {
   if (!isPostgresModeActive()) return null;
@@ -2232,7 +2256,14 @@ export async function previewMonthlyDepreciation(
       const depreciableBase = Math.max(0, a.acquisitionCost - a.salvageValue);
       const remaining = Math.max(0, depreciableBase - a.accumulatedDepreciation);
       const life = Math.max(1, Number(a.usefulLifeMonths || 60));
-      const monthly = Math.min(remaining, Math.max(0, Math.round(depreciableBase / life)));
+      let rawMonthly = 0;
+      if (a.depreciationMethod === 'declining_balance') {
+        const bookValue = Math.max(0, a.acquisitionCost - a.accumulatedDepreciation);
+        rawMonthly = Math.round(bookValue * (2 / life));
+      } else {
+        rawMonthly = Math.round(depreciableBase / life);
+      }
+      const monthly = Math.min(remaining, Math.max(0, rawMonthly));
       return {
         assetId: a.id,
         assetCode: a.assetCode,

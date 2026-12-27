@@ -8,6 +8,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from './ui/RialInput';
+import SearchableSelect from './SearchableSelect';
 import {
   AlertTriangle,
   Bike,
@@ -766,18 +767,22 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={ledgerCourierFilter}
-                onChange={(e) => setLedgerCourierFilter(e.target.value)}
-                className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200"
-              >
-                <option value="all">همه پیک‌ها</option>
-                {couriers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.fullName} ({c.mobile})
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setLedgerCourierFilter(val || 'all')}
+                placeholder="همه پیک‌ها"
+                searchPlaceholder="جستجوی نام یا موبایل پیک..."
+                className="min-w-[200px]"
+                options={[
+                  { value: 'all', label: 'همه پیک‌ها' },
+                  ...couriers.map((c) => ({
+                    value: c.id,
+                    label: `${c.fullName} (${c.mobile})`,
+                    searchText: `${c.fullName} ${c.mobile}`,
+                  })),
+                ]}
+              />
               <label className="inline-flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1290,31 +1295,29 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
             <div className="space-y-3">
               <div>
                 <label className="block text-slate-400 mb-1">انتخاب پیک *</label>
-                <select
-                  required
+                <SearchableSelect
+                  variant="dark"
                   value={settlementForm.courierId}
-                  onChange={(e) => {
-                    const c = couriers.find((x) => x.id === e.target.value);
+                  onChange={(val) => {
+                    const c = couriers.find((x) => x.id === val);
                     const amt =
                       settlementForm.type === 'cod_handover'
                         ? c?.metrics?.unsettledCodRial || 0
                         : c?.metrics?.unsettledWageRial || 0;
                     setSettlementForm((p) => ({
                       ...p,
-                      courierId: e.target.value,
+                      courierId: val,
                       amountRial: amt || p.amountRial,
                     }));
                   }}
-                  className="w-full"
-                >
-                  <option value="">انتخاب کنید...</option>
-                  {couriers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.fullName} (دستمزد باز: {formatMoney(c.metrics?.unsettledWageRial || 0, currencyMode)} | COD:{' '}
-                      {formatMoney(c.metrics?.unsettledCodRial || 0, currencyMode)})
-                    </option>
-                  ))}
-                </select>
+                  placeholder="انتخاب کنید..."
+                  searchPlaceholder="جستجوی نام یا موبایل پیک..."
+                  options={couriers.map((c) => ({
+                    value: c.id,
+                    label: `${c.fullName} (دستمزد باز: ${formatMoney(c.metrics?.unsettledWageRial || 0, currencyMode)} | COD: ${formatMoney(c.metrics?.unsettledCodRial || 0, currencyMode)})`,
+                    searchText: `${c.fullName} ${c.mobile || ''}`,
+                  }))}
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">

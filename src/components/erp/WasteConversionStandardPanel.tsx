@@ -24,7 +24,7 @@ import {
 import type { AppDatabase, WasteConversionStandardRule } from '../../types';
 import { GENERAL_WAREHOUSE_ID, GENERAL_WAREHOUSE_NAME } from '../../shared/erpSuite';
 import { nextSimpleId } from '../../utils/simpleId';
-import { formatWithCommas, toEnglishDigits, toPersianDigits } from '../../utils/persianUtils';
+import { formatWithCommas, matchPersianString, toEnglishDigits, toPersianDigits } from '../../utils/persianUtils';
 import { ErpButton } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 
@@ -105,13 +105,13 @@ export const WasteConversionStandardPanel: React.FC<Props> = ({
   );
 
   const filteredRules = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     if (!q) return rules;
     return rules.filter(
       (r) =>
-        String(r.sourceProductName || '').toLowerCase().includes(q) ||
-        String(r.sourceProductCode || '').toLowerCase().includes(q) ||
-        String(r.defaultTargetName || '').toLowerCase().includes(q)
+        matchPersianString(r.sourceProductName, q) ||
+        matchPersianString(r.sourceProductCode, q) ||
+        matchPersianString(r.defaultTargetName, q)
     );
   }, [rules, search]);
 

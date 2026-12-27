@@ -476,8 +476,19 @@ async function buildSepidarPeriodPurgePlan(
       const r = await pool.query<{ cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
          FROM sepidar_transfer_history
-         WHERE branch_id = $1 AND transfer_scope = 'document'`,
-        [branchId]
+         WHERE branch_id = $1
+           AND transfer_scope = 'document'
+           AND (
+             COALESCE(summary_json->>'periodId', '') = $2
+             OR (
+               $3::text IS NOT NULL
+               AND (
+                 COALESCE(summary_json->>'jalaliYearMonth', '') LIKE ($3::text || '-%')
+                 OR COALESCE(summary_json->>'jalaliYearMonth', '') LIKE ($3::text || '/%')
+               )
+             )
+           )`,
+        [branchId, options.periodId, periodYearHint]
       );
       counts.transferHistory = Number(r.rows[0]?.cnt || 0);
     }
@@ -1242,44 +1253,23 @@ export async function executeSepidarPeriodPurge(params: {
         plan.counts.importedDocuments = delImp.rowCount || 0;
       }
       if (plan.sqlTablesPresent.transferHistory) {
-        await client.query('SAVEPOINT sp_del_trf_hist');
-        let delHistCount = 0;
-        try {
-          const delHist = await client.query(
-            `DELETE FROM sepidar_transfer_history
-             WHERE branch_id = $1
-               AND transfer_scope = 'document'
-               AND (
-                 COALESCE(payload->>'periodId', '') = $2
-                 OR (
-                   $3::text IS NOT NULL
-                   AND (
-                     COALESCE(payload->>'jalaliYearMonth', '') LIKE ($3::text || '-%')
-                     OR COALESCE(payload->>'jalaliYearMonth', '') LIKE ($3::text || '/%')
-                   )
+        const delHist = await client.query(
+          `DELETE FROM sepidar_transfer_history
+           WHERE branch_id = $1
+             AND transfer_scope = 'document'
+             AND (
+               COALESCE(summary_json->>'periodId', '') = $2
+               OR (
+                 $3::text IS NOT NULL
+                 AND (
+                   COALESCE(summary_json->>'jalaliYearMonth', '') LIKE ($3::text || '-%')
+                   OR COALESCE(summary_json->>'jalaliYearMonth', '') LIKE ($3::text || '/%')
                  )
-               )`,
-            [branchId, plan.periodId, plan.periodYearHint]
-          );
-          delHistCount = delHist.rowCount || 0;
-          await client.query('RELEASE SAVEPOINT sp_del_trf_hist');
-        } catch (err: any) {
-          await client.query('ROLLBACK TO SAVEPOINT sp_del_trf_hist');
-          await client.query('RELEASE SAVEPOINT sp_del_trf_hist');
-          if (err?.code !== '42703') throw err;
-          // Schema fallback when transfer_history lacks payload JSONB: filter by details/created_at year hint only
-          const delHistFallback = await client.query(
-            `DELETE FROM sepidar_transfer_history
-             WHERE branch_id = $1
-               AND transfer_scope = 'document'
-               AND (
-                 source_id = ANY($2::text[])
-               )`,
-            [branchId, plan.accountingDraftVoucherIds]
-          );
-          delHistCount = delHistFallback.rowCount || 0;
-        }
-        plan.counts.transferHistory = delHistCount;
+               )
+             )`,
+          [branchId, plan.periodId, plan.periodYearHint]
+        );
+        plan.counts.transferHistory = delHist.rowCount || 0;
       }
       if (plan.sqlTablesPresent.stagingRecords && !plan.options.purgeStagingAndCheckpoints) {
         const resetDocs = await client.query(

@@ -43,7 +43,7 @@ import {
   submitJournalVoucherApi,
   voidJournalVoucherApi,
 } from '../../services/accountingService';
-import { formatWithCommas, getTodayJalali, parseNumber, toPersianDigits } from '../../utils/persianUtils';
+import { formatWithCommas, getTodayJalali, matchPersianString, parseNumber, toPersianDigits } from '../../utils/persianUtils';
 import ShamsiDatePicker from '../ShamsiDatePicker';
 import SearchableSelect from '../SearchableSelect';
 import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
@@ -143,15 +143,15 @@ export const AccountingVouchersPanel: React.FC<Props> = ({
   );
 
   const filteredVouchers = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return vouchers.filter((v) => {
       if (statusFilter !== 'all' && v.status !== statusFilter) return false;
       if (!q) return true;
       return (
-        String(v.voucherNo).includes(q) ||
-        v.description.toLowerCase().includes(q) ||
-        (v.referenceNo || '').toLowerCase().includes(q) ||
-        v.lines.some((l) => (l.accountTitle || '').toLowerCase().includes(q) || (l.accountCode || '').includes(q))
+        matchPersianString(v.voucherNo, q) ||
+        matchPersianString(v.description, q) ||
+        matchPersianString(v.referenceNo, q) ||
+        v.lines.some((l) => matchPersianString(l.accountTitle, q) || matchPersianString(l.accountCode, q))
       );
     });
   }, [vouchers, statusFilter, search]);

@@ -30,7 +30,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { toPersianDigits } from '../../utils/persianUtils';
+import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 
 export type PayrollActiveTab =
   | 'employees'
@@ -361,13 +361,13 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
   }, [activeGroup, activeMonthlyStepIndex, activeTab, constantsSubTab, employeesSubTab]);
 
   const filteredJumpItems = useMemo(() => {
-    const q = jumpQuery.trim().toLowerCase();
+    const q = jumpQuery.trim();
     if (!q) return QUICK_JUMP_ITEMS.slice(0, 8);
     return QUICK_JUMP_ITEMS.filter(
       (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.groupLabel.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q)
+        matchPersianString(item.label, q) ||
+        matchPersianString(item.groupLabel, q) ||
+        matchPersianString(item.keywords, q)
     );
   }, [jumpQuery]);
 

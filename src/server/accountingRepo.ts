@@ -2767,13 +2767,21 @@ export async function bulkProcessJournalVouchers(
   };
 }
 
+let localDepreciationRollbackHook: ((branchId: string, periodId: string, voucherId: string) => void) | null = null;
+export function registerLocalDepreciationRollbackHook(
+  fn: (branchId: string, periodId: string, voucherId: string) => void
+) {
+  localDepreciationRollbackHook = fn;
+}
+
 export async function reversePostedVoucher(
   branchId: string,
   periodId: string,
   voucherId: string,
   reason: string,
   reversalDate: string | undefined,
-  actor: AuthUserLike
+  actor: AuthUserLike,
+  options?: { allowSystemLinkedReversal?: boolean }
 ): Promise<{ original: AccJournalVoucher; reversal: AccJournalVoucher }> {
   const cleanReason = clampStr(reason, 400);
   if (!cleanReason) throw new Error('ثبت علت صدور سند برگشتی الزامی است.');
@@ -2787,11 +2795,11 @@ export async function reversePostedVoucher(
     throw new Error('برای این سند قبلاً سند برگشتی صادر شده است.');
   }
 
-  // Prevent direct manual reversal of vouchers owned by sub-modules unless invoked by that module
+  // Prevent direct manual reversal of vouchers owned by sub-modules unless explicitly invoked by that module
   const isSystemLinked =
     ['expense_voucher', 'expense_settlement', 'depreciation_run', 'monthly_cogs_closeout'].includes(
       String(orig.sourceType || '')
-    ) && !String(cleanReason).startsWith('ابطال سند هزینه');
+    ) && !options?.allowSystemLinkedReversal;
   if (isSystemLinked && !isAdminUser(actor)) {
     throw new Error(
       `این سند (${orig.sourceType}) توسط زیرسیستم مرجع صادر شده است و باید از همان بخش برگشت یا ابطال شود.`
@@ -2864,6 +2872,9 @@ export async function reversePostedVoucher(
     target.reversedByVoucherId = postedRev.id;
     target.version += 1;
     target.changeHistory = origHist;
+    if (orig.sourceType === 'depreciation_run' && localDepreciationRollbackHook) {
+      localDepreciationRollbackHook(branchId, periodId, orig.id);
+    }
   } else {
     const client = await pool.connect();
     try {
@@ -2938,6 +2949,31 @@ export async function reversePostedVoucher(
       );
       if ((origUpd.rowCount || 0) === 0) {
         throw new Error('وضعیت سند اصلی هم‌زمان تغییر کرده است و عملیات برگشت لغو شد.');
+      }
+
+      // Roll back depreciation run rows & accumulated depreciation atomically with the reversal
+      if (orig.sourceType === 'depreciation_run') {
+        const depRuns = await client.query<{ asset_id: string; depreciation_amount: number }>(
+          `DELETE FROM acc_depreciation_runs
+           WHERE branch_id = $1 AND period_id = $2 AND journal_voucher_id = $3
+           RETURNING asset_id, depreciation_amount`,
+          [branchId, periodId, orig.id]
+        );
+        for (const dr of depRuns.rows) {
+          const amt = roundRial(dr.depreciation_amount);
+          await client.query(
+            `UPDATE acc_fixed_assets
+             SET accumulated_depreciation = GREATEST(0, accumulated_depreciation - $1),
+                 status = CASE
+                   WHEN status = 'fully_depreciated' AND GREATEST(0, accumulated_depreciation - $1) < (acquisition_cost - salvage_value)
+                     THEN 'active'
+                   ELSE status
+                 END,
+                 updated_at = NOW()
+             WHERE id = $2 AND branch_id = $3`,
+            [amt, dr.asset_id, branchId]
+          );
+        }
       }
 
       await client.query('COMMIT');
@@ -3099,7 +3135,13 @@ export async function getTrialBalance(
     listAccounts(branchId),
     listJournalVouchers(branchId, periodId),
   ]);
-  const posted = getEffectivePostedVouchers(allVouchers, filters);
+  // Include all posted/reversed vouchers up to dateTo so prior balances strictly before dateFrom
+  // carry forward into openingDebit/openingCredit (matching getGeneralLedger).
+  const normFrom = filters?.dateFrom ? normalizeAccountingJalaliDate(filters.dateFrom) : '';
+  const posted = getEffectivePostedVouchers(allVouchers, {
+    dateTo: filters?.dateTo,
+    sourceSystem: filters?.sourceSystem,
+  });
 
   const map = new Map<
     string,
@@ -3142,12 +3184,12 @@ export async function getTrialBalance(
   }
 
   for (const v of posted) {
-    const isOpening = v.voucherType === 'opening';
+    const isPriorOrOpening = v.voucherType === 'opening' || Boolean(normFrom && v.effectiveDate < normFrom);
     for (const ln of v.lines) {
       if (filters?.costCenter && (ln.costCenter || '') !== filters.costCenter) continue;
       const row = map.get(ln.accountId);
       if (!row) continue;
-      if (isOpening) {
+      if (isPriorOrOpening) {
         row.openingDebit += ln.debit;
         row.openingCredit += ln.credit;
       } else {
@@ -4636,7 +4678,8 @@ export async function rejectOrVoidExpenseVoucher(
             sjv.id,
             `ابطال سند هزینه ${exp.expenseNo} (برگشت تسویه): ${cleanReason}`,
             undefined,
-            actor
+            actor,
+            { allowSystemLinkedReversal: true }
           );
         }
       }
@@ -4650,7 +4693,8 @@ export async function rejectOrVoidExpenseVoucher(
           jv.id,
           `ابطال سند هزینه ${exp.expenseNo}: ${cleanReason}`,
           undefined,
-          actor
+          actor,
+          { allowSystemLinkedReversal: true }
         );
       }
     }

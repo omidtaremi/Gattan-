@@ -7,7 +7,7 @@ import React, { useState, useMemo } from 'react';
 import { RialInput } from './ui/RialInput';
 import { AppDatabase, Product, ProductSale } from '../types';
 import { 
-  toPersianDigits, formatWithCommas, parseNumber, printElement, getTodayJalali, normalizePersianString, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod 
+  toPersianDigits, formatWithCommas, parseNumber, printElement, getTodayJalali, normalizePersianString, matchPersianString, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod 
 } from '../utils/persianUtils';
 import { createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
 import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
@@ -478,6 +478,8 @@ export default function SalesAnalysisDashboard({
   const [livePosTxs, setLivePosTxs] = useState<SalesTransaction[] | null>(null);
   const [livePosInvoiceCount, setLivePosInvoiceCount] = useState<number>(0);
   const [livePosFetched, setLivePosFetched] = useState<boolean>(false);
+  const [livePosError, setLivePosError] = useState<string | null>(null);
+  const [livePosRetryNonce, setLivePosRetryNonce] = useState<number>(0);
   const [liveMonthlySales, setLiveMonthlySales] = useState<ProductSale[]>([]);
 
   React.useEffect(() => {
@@ -512,19 +514,21 @@ export default function SalesAnalysisDashboard({
       cancelled = true;
       controller.abort();
     };
-  }, [activePeriodId, activeBranchId]);
+  }, [activePeriodId, activeBranchId, livePosRetryNonce]);
 
   // Fetch live line-level transactions for active year/month directly from `pos_invoices`
   React.useEffect(() => {
     if (!activePeriodId || activePeriodId === 'p-default') {
       setLivePosTxs(null);
       setLivePosInvoiceCount(0);
+      setLivePosError(null);
       setLivePosFetched(true);
       return;
     }
     let cancelled = false;
     const controller = new AbortController();
     setLivePosFetched(false);
+    setLivePosError(null);
     fetchPosSalesTransactionsProjection(
       activePeriodId,
       activeBranchId,
@@ -539,19 +543,21 @@ export default function SalesAnalysisDashboard({
         const rows = Array.isArray(res?.salesTransactions) ? (res.salesTransactions as unknown as SalesTransaction[]) : [];
         setLivePosTxs(rows);
         setLivePosInvoiceCount(Number(res?.invoiceCount || 0));
+        setLivePosError(null);
         setLivePosFetched(true);
       })
       .catch((err: any) => {
         if (cancelled || err?.name === 'AbortError' || controller.signal.aborted) return;
         setLivePosTxs(null);
         setLivePosInvoiceCount(0);
+        setLivePosError(err?.message || 'خطا در دریافت اطلاعات فروش زنده از سرور');
         setLivePosFetched(true);
       });
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [activePeriodId, activeBranchId, activeYear, activeMonth]);
+  }, [activePeriodId, activeBranchId, activeYear, activeMonth, livePosRetryNonce]);
 
   const periodTransactions = useMemo(() => {
     let list = transactions.filter(tx => (tx as any).periodId === activePeriodId || !(tx as any).periodId);
@@ -829,14 +835,6 @@ export default function SalesAnalysisDashboard({
     }
   };
 
-  // Interactive methods for Transactions office
-  const handleDeleteTransaction = (id: string) => {
-    const updated = transactions.filter(t => t.id !== id);
-    updateTransactions(updated);
-    // Reset page if bounds exceeded
-    setCurrentPage(p => Math.min(p, Math.ceil((updated.length) / itemsPerPage) || 1));
-  };
-
   const handleStartEditRow = (tx: SalesTransaction) => {
     setEditingTxId(tx.id);
     setEditInvoiceNum(tx.invoiceNumber || '');
@@ -845,73 +843,6 @@ export default function SalesAnalysisDashboard({
     setEditHour(tx.hour);
     setEditQty(tx.qtySold);
     setEditAmount(tx.salesAmount);
-  };
-
-  const handleSaveEditRow = (id: string) => {
-    if (!editInvoiceNum.trim()) {
-      alert('لطفاً شماره فاکتور معتبر وارد کنید.');
-      return;
-    }
-    const updated = transactions.map(t => {
-      if (t.id === id) {
-        const parts = editDateStr.split('/');
-        const dayOfMonth = parts.length === 3 ? (parseInt(parts[2], 10) || t.dayOfMonth) : t.dayOfMonth;
-        const weekday = getPersianWeekdayOfDate(editDateStr);
-
-        return {
-          ...t,
-          invoiceNumber: editInvoiceNum,
-          customerName: editCustomerName,
-          dateStr: editDateStr,
-          hour: editHour,
-          dayOfMonth,
-          weekday,
-          qtySold: editQty,
-          salesAmount: editAmount
-        };
-      }
-      return t;
-    });
-    updateTransactions(updated);
-    setEditingTxId(null);
-  };
-
-  const handleAddNewTransaction = () => {
-    if (!newInvoiceNumber.trim()) {
-      alert('لطفاً شماره فاکتور را مشخص نمایید.');
-      return;
-    }
-
-    const prod = prodByIdMap[newProductId];
-    if (!prod) {
-      alert('کالا یافت نشد.');
-      return;
-    }
-
-    const parts = newDateStr.split('/');
-    const dayOfMonth = parts.length === 3 ? (parseInt(parts[2], 10) || 15) : 15;
-    const weekday = getPersianWeekdayOfDate(newDateStr);
-
-    const newTx: SalesTransaction = {
-      id: Math.random().toString(36).substring(2, 9),
-      invoiceNumber: newInvoiceNumber,
-      customerName: newCustomerName,
-      productId: prod.id,
-      productName: prod.name,
-      categoryId: prod.categoryId,
-      categoryName: categories.find(c => c.id === prod.categoryId)?.name || 'دسته عمومی',
-      dateStr: newDateStr,
-      dayOfMonth,
-      weekday,
-      hour: newHour,
-      qtySold: newQty,
-      salesAmount: newAmount
-    };
-
-    updateTransactions([newTx, ...transactions]);
-    setNewInvoiceNumber('');
-    setNewCustomerName('مشتری عمومی');
-    setShowAddForm(false);
   };
 
   // Peak Hour interactive sub-selectors
@@ -1137,14 +1068,6 @@ export default function SalesAnalysisDashboard({
     }
   };
 
-  const handleFileDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      parseExcelOrCsvFile(e.dataTransfer.files[0]);
-    }
-  };
-
   // Submit to actual system Monthly Period ProductSale array
   const handleApplyToSystemMonthlyRecords = () => {
     try {
@@ -1241,30 +1164,6 @@ export default function SalesAnalysisDashboard({
     }
     return clean;
   };
-
-  // TODAY SALES statistics (فروش امروز)
-  const todayStats = useMemo(() => {
-    let revenue = 0;
-    let qty = 0;
-    const todayInvoiceKeys = new Set<string>();
-
-    periodTransactions.forEach(tx => {
-      if (tx.dateStr === activeTodayDateUsed) {
-        revenue += tx.salesAmount;
-        qty += tx.qtySold;
-        const cleanInv = getCleanInvoiceNumber(tx.invoiceNumber);
-        const invKey = cleanInv ? cleanInv.toLowerCase() : `fallback-${tx.dateStr}-${tx.hour}-${(tx.customerName || '').trim()}`;
-        todayInvoiceKeys.add(invKey);
-      }
-    });
-
-    return { 
-      revenue, 
-      qty, 
-      count: todayInvoiceKeys.size, 
-      isMockToday: activeTodayDateUsed !== todayJalaliStr 
-    };
-  }, [periodTransactions, activeTodayDateUsed, todayJalaliStr]);
 
   // GENERAL STATS (Month Sales, Invoices counts, averages)
   const stats = useMemo(() => {
@@ -1808,33 +1707,6 @@ export default function SalesAnalysisDashboard({
     return { totals, grandTotalAmount, grandTotalQty };
   }, [productWeeklyMatrix]);
 
-  // Combined filters and debounced searching for transaction ledger (uses O(1) prodByIdMap)
-  const filteredTransactions = useMemo(() => {
-    const searchLower = debouncedSearchTerm.toLowerCase().trim();
-    return periodTransactions.filter(tx => {
-      const matchesCategory = selectedCategoryFilter === 'ALL' || resolveTxDepartment(tx).id === selectedCategoryFilter;
-      if (!matchesCategory) return false;
-      const matchesProduct = selectedProductIdFilter === 'ALL' || tx.productId === selectedProductIdFilter;
-      if (!matchesProduct) return false;
-      if (!searchLower) return true;
-
-      const pCode = prodByIdMap[tx.productId]?.code || tx.productCode || '';
-      return (
-        tx.invoiceNumber?.toLowerCase().includes(searchLower) ||
-        tx.productName.toLowerCase().includes(searchLower) ||
-        pCode.toLowerCase().includes(searchLower) ||
-        tx.dateStr.includes(searchLower)
-      );
-    });
-  }, [periodTransactions, selectedCategoryFilter, selectedProductIdFilter, debouncedSearchTerm, prodByIdMap, resolveTxDepartment]);
-
-  // Paginated chunk selection
-  const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage) || 1;
-  const paginatedTransactions = useMemo(() => {
-    const startIndex = (currentPage - 1) * itemsPerPage;
-    return filteredTransactions.slice(startIndex, startIndex + itemsPerPage);
-  }, [filteredTransactions, currentPage, itemsPerPage]);
-
   // HTML Executive Report PDF Renderer
   const handlePrintDashboard = () => {
     // Weekday sales aggregator for print
@@ -2326,7 +2198,9 @@ export default function SalesAnalysisDashboard({
                 <span className="text-amber-400 font-bold">نمایش تجمیعی کلیه ماه‌های سال ({toPersianDigits(periodTransactions.length)} تراکنش)</span>
               ) : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? (
                 <span className="text-emerald-400 font-bold font-mono tabular-nums">
-                  {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش · {toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور · {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
+                  {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش
+                  {monthlyDashboardStats[activeMonth].invoiceCount > 0 ? ` · ${toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور` : ''}
+                  {' '}· {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
                 </span>
               ) : (
                 <span className="text-slate-400 font-normal">هیچ تراکنشی برای این ماه ثبت نشده است.</span>
@@ -2450,7 +2324,9 @@ export default function SalesAnalysisDashboard({
                   <span className="text-amber-400 font-black">نمایش تجمیعی کلیه ماه‌های سال {toPersianDigits(activeYear)} ({toPersianDigits(periodTransactions.length)} تراکنش)</span>
                 ) : (monthlyDashboardStats[activeMonth]?.count || 0) > 0 ? (
                   <span className="text-emerald-400 font-black">
-                    {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش ثبت‌شده ({toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور) به ارزش {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
+                    {toPersianDigits(monthlyDashboardStats[activeMonth].count)} ردیف تراکنش ثبت‌شده
+                    {monthlyDashboardStats[activeMonth].invoiceCount > 0 ? ` (${toPersianDigits(monthlyDashboardStats[activeMonth].invoiceCount)} فاکتور)` : ''}
+                    {' '}به ارزش {formatMax2(monthlyDashboardStats[activeMonth].totalAmount)} ریال
                   </span>
                 ) : (
                   <span className="text-slate-400 font-normal">هیچ تراکنشی برای این ماه ثبت نشده است.</span>
@@ -2503,8 +2379,41 @@ export default function SalesAnalysisDashboard({
         </div>
       )}
 
+      {/* Error Banner when live sales fetch fails */}
+      {livePosError && (
+        <div
+          role="alert"
+          className="bg-rose-500/10 border border-rose-500/30 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs"
+          dir="rtl"
+        >
+          <div className="flex items-center gap-2.5 text-rose-200 font-bold">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{livePosError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLivePosRetryNonce((n) => n + 1)}
+            className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold shrink-0 cursor-pointer transition-colors"
+          >
+            تلاش مجدد
+          </button>
+        </div>
+      )}
+
+      {/* Loading Skeleton while live sales projection is fetching */}
+      {!livePosFetched && periodTransactions.length === 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-4 animate-pulse" aria-label="در حال بارگذاری داده‌های فروش">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <div key={i} className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 h-[112px] flex flex-col justify-between">
+              <div className="h-3 w-24 bg-slate-800 rounded" />
+              <div className="h-5 w-32 bg-slate-800 rounded self-end" />
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Empty State when no real transactions exist in selected period/month */}
-      {livePosFetched && periodTransactions.length === 0 && (
+      {livePosFetched && !livePosError && periodTransactions.length === 0 && (
         <EmptySalesState
           periodLabel={activeMonth === 'ALL' ? `سال ${toPersianDigits(activeYear)}` : `${PERSIAN_MONTHS[activeMonth - 1]} ${toPersianDigits(activeYear)}`}
           canSwitchToAllYear={activeMonth !== 'ALL'}

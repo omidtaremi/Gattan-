@@ -4601,19 +4601,22 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 {/* 4. Warehouse */}
                 <div>
                   <label htmlFor="item-warehouse-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">انبار (محل دپوی کالا)</label>
-                  <select
+                  <SearchableSelect
                     id="item-warehouse-select"
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
+                    variant="dark"
                     value={editingItem ? (editingItem.warehouse || '') : (newItem.warehouse || '')}
-                    onChange={(e) => editingItem ? setEditingItem({...editingItem, warehouse: e.target.value}) : setNewItem({...newItem, warehouse: e.target.value})}
-                  >
-                    <option value="" className="bg-zinc-950 text-zinc-400">--- فاقد انبار (تعیین نشده) ---</option>
-                    {warehouses.map(wh => (
-                      <option key={wh.id} value={wh.name} className="bg-zinc-950 text-zinc-100">
-                        {wh.name} {wh.code ? `(${wh.code})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => editingItem ? setEditingItem({...editingItem, warehouse: val}) : setNewItem({...newItem, warehouse: val})}
+                    placeholder="--- فاقد انبار (تعیین نشده) ---"
+                    searchPlaceholder="جستجوی نام یا کد انبار..."
+                    options={[
+                      { value: '', label: '--- فاقد انبار (تعیین نشده) ---' },
+                      ...warehouses.map(wh => ({
+                        value: wh.name,
+                        label: `${wh.name} ${wh.code ? `(${wh.code})` : ''}`.trim(),
+                        searchText: `${wh.name} ${wh.code || ''}`,
+                      })),
+                    ]}
+                  />
                   {warehouses.length === 0 && (
                     <div className="text-[10px] text-amber-500 flex items-center gap-1 mt-1 font-bold">
                       ⚠️ هیچ انباری تعریف نشده است. جهت تعریف به تب «تنظیم و مدیریت انبارها» رجوع کنید.
@@ -4624,17 +4627,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 {/* 5. Packaging Category */}
                 <div>
                   <label htmlFor="item-cat-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">دسته‌بندی انبار</label>
-                  <select
+                  <SearchableSelect
                     id="item-cat-select"
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
+                    variant="dark"
                     value={categories.some(c => c.id === (editingItem ? editingItem.categoryId : (newItem.categoryId || ''))) ? (editingItem ? editingItem.categoryId : (newItem.categoryId || '')) : ''}
-                    onChange={(e) => editingItem ? setEditingItem({...editingItem, categoryId: e.target.value}) : setNewItem({...newItem, categoryId: e.target.value})}
-                  >
-                    <option value="" className="bg-zinc-950 text-zinc-400">-- انتخاب دسته‌بندی --</option>
-                    {categories.map(c => (
-                      <option key={c.id} value={c.id} className="bg-zinc-950 text-zinc-100">{c.name}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => editingItem ? setEditingItem({...editingItem, categoryId: val}) : setNewItem({...newItem, categoryId: val})}
+                    placeholder="-- انتخاب دسته‌بندی --"
+                    searchPlaceholder="جستجوی دسته‌بندی..."
+                    options={[
+                      { value: '', label: '-- انتخاب دسته‌بندی --' },
+                      ...categories.map(c => ({ value: c.id, label: c.name })),
+                    ]}
+                  />
                 </div>
 
                 {/* 6. Reorder Threshold */}
@@ -4671,12 +4675,13 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 {/* 8. Primary Unit */}
                 <div>
                   <label htmlFor="item-unit-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">واحد سنجش اصلی</label>
-                  <select
+                  <SearchableSelect
                     id="item-unit-select"
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer font-bold"
+                    variant="dark"
                     value={editingItem ? editingItem.unit : newItem.unit}
-                    onChange={(e) => {
-                      const nextUnit = e.target.value as any;
+                    onChange={(val) => {
+                      if (!val) return;
+                      const nextUnit = val as any;
                       if (editingItem) {
                         const autoFactor = editingItem.recipeConsumptionUnit
                           ? calculateAutoRecipeConsumptionFactor(nextUnit, editingItem.recipeConsumptionUnit)
@@ -4689,41 +4694,42 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                         setNewItem({ ...newItem, unit: nextUnit, recipeConsumptionFactor: autoFactor });
                       }
                     }}
-                  >
-                    {primaryUnitsList.map(u => (
-                      <option key={u.id} value={u.name} className="bg-zinc-950 text-zinc-100">
-                        {u.name} {u.symbol ? `(${u.symbol})` : ''}
-                      </option>
-                    ))}
-                    {!primaryUnitsList.some(u => u.name === 'کیلوگرم') && <option value="کیلوگرم" className="bg-zinc-950 text-zinc-100">کیلوگرم</option>}
-                    {!primaryUnitsList.some(u => u.name === 'کیلویی') && (editingItem?.unit === 'کیلویی' || newItem.unit === 'کیلویی') && <option value="کیلویی" className="bg-zinc-950 text-zinc-100">کیلویی</option>}
-                    {!primaryUnitsList.some(u => u.name === 'عدد') && <option value="عدد" className="bg-zinc-950 text-zinc-100">عدد</option>}
-                    {!primaryUnitsList.some(u => u.name === 'عددی') && (editingItem?.unit === 'عددی' || newItem.unit === 'عددی') && <option value="عددی" className="bg-zinc-950 text-zinc-100">عددی</option>}
-                  </select>
+                    placeholder="انتخاب واحد..."
+                    searchPlaceholder="جستجوی واحد سنجش..."
+                    options={[
+                      ...primaryUnitsList.map(u => ({
+                        value: u.name,
+                        label: `${u.name} ${u.symbol ? `(${u.symbol})` : ''}`.trim(),
+                      })),
+                      ...(!primaryUnitsList.some(u => u.name === 'کیلوگرم') ? [{ value: 'کیلوگرم', label: 'کیلوگرم' }] : []),
+                      ...(!primaryUnitsList.some(u => u.name === 'کیلویی') && (editingItem?.unit === 'کیلویی' || newItem.unit === 'کیلویی') ? [{ value: 'کیلویی', label: 'کیلویی' }] : []),
+                      ...(!primaryUnitsList.some(u => u.name === 'عدد') ? [{ value: 'عدد', label: 'عدد' }] : []),
+                      ...(!primaryUnitsList.some(u => u.name === 'عددی') && (editingItem?.unit === 'عددی' || newItem.unit === 'عددی') ? [{ value: 'عددی', label: 'عددی' }] : []),
+                    ]}
+                  />
                 </div>
 
                 {/* 9. Unified Purchase Unit (packageType) */}
                 <div>
                   <label htmlFor="item-pkg-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">واحد خرید کالا</label>
-                  <select
+                  <SearchableSelect
                     id="item-pkg-select"
-                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
+                    variant="dark"
                     value={editingItem ? editingItem.packageType : newItem.packageType}
-                    onChange={(e) => editingItem ? setEditingItem({...editingItem, packageType: e.target.value}) : setNewItem({...newItem, packageType: e.target.value})}
-                  >
-                    {effectivePackageTypeOptions.map(pkgName => (
-                      <option key={pkgName} value={pkgName} className="bg-zinc-950 text-zinc-100">{pkgName}</option>
-                    ))}
-                    {(editingItem ? editingItem.packageType : newItem.packageType) &&
-                      !effectivePackageTypeOptions.includes(editingItem ? editingItem.packageType : newItem.packageType) && (
-                        <option
-                          value={editingItem ? editingItem.packageType : newItem.packageType}
-                          className="bg-zinc-950 text-zinc-100"
-                        >
-                          {editingItem ? editingItem.packageType : newItem.packageType}
-                        </option>
-                      )}
-                  </select>
+                    onChange={(val) => editingItem ? setEditingItem({...editingItem, packageType: val}) : setNewItem({...newItem, packageType: val})}
+                    placeholder="انتخاب واحد خرید..."
+                    searchPlaceholder="جستجوی واحد خرید..."
+                    options={[
+                      ...effectivePackageTypeOptions.map(pkgName => ({ value: pkgName, label: pkgName })),
+                      ...((editingItem ? editingItem.packageType : newItem.packageType) &&
+                        !effectivePackageTypeOptions.includes(editingItem ? editingItem.packageType : newItem.packageType)
+                        ? [{
+                            value: editingItem ? editingItem.packageType : newItem.packageType,
+                            label: editingItem ? editingItem.packageType : newItem.packageType,
+                          }]
+                        : []),
+                    ]}
+                  />
                 </div>
 
                 {/* 10. Unified Purchase Conversion Factor (weightPerPackage) - right next to Purchase Unit */}
@@ -5094,33 +5100,35 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-3">
               <div>
                 <label className={UNIFIED_FILTER_LABEL_CLASS}>دسته‌بندی مواد اولیه</label>
-                <select
+                <SearchableSelect
                   id="item-category-filter-select"
+                  variant="dark"
                   value={itemCategoryFilter}
-                  onChange={(e) => setItemCategoryFilter(e.target.value)}
-                  className={UNIFIED_FILTER_SELECT_CLASS}
-                >
-                  <option value="all">همه دسته‌بندی‌های مواد اولیه</option>
-                  {categories.map(cat => (
-                    <option key={cat.id} value={cat.id}>{cat.name}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setItemCategoryFilter(val || 'all')}
+                  placeholder="همه دسته‌بندی‌های مواد اولیه"
+                  searchPlaceholder="جستجوی دسته‌بندی..."
+                  options={[
+                    { value: 'all', label: 'همه دسته‌بندی‌های مواد اولیه' },
+                    ...categories.map(cat => ({ value: cat.id, label: cat.name })),
+                  ]}
+                />
               </div>
 
               <div>
                 <label className={UNIFIED_FILTER_LABEL_CLASS}>انبار نگهداری</label>
-                <select
+                <SearchableSelect
                   id="item-warehouse-filter-select"
+                  variant="dark"
                   value={itemWarehouseFilter}
-                  onChange={(e) => setItemWarehouseFilter(e.target.value)}
-                  className={UNIFIED_FILTER_SELECT_CLASS}
-                >
-                  <option value="all">همه انبارها</option>
-                  {itemWarehouseOptions.map(wh => (
-                    <option key={wh} value={wh}>{wh}</option>
-                  ))}
-                  <option value="none">فاقد انبار مشخص</option>
-                </select>
+                  onChange={(val) => setItemWarehouseFilter(val || 'all')}
+                  placeholder="همه انبارها"
+                  searchPlaceholder="جستجوی انبار..."
+                  options={[
+                    { value: 'all', label: 'همه انبارها' },
+                    ...itemWarehouseOptions.map(wh => ({ value: wh, label: wh })),
+                    { value: 'none', label: 'فاقد انبار مشخص' },
+                  ]}
+                />
               </div>
 
               <div>
@@ -5185,47 +5193,53 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
                     <div>
                       <label className="block text-[11px] font-bold text-zinc-300 mb-1">تغییر انبار کالاهای انتخابی</label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={bulkEditWarehouse}
-                        onChange={(e) => setBulkEditWarehouse(e.target.value)}
-                        className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
-                      >
-                        <option value="__keep__">-- بدون تغییر انبار --</option>
-                        <option value="__clear__">حذف انبار (فاقد انبار)</option>
-                        {itemWarehouseOptions.map(wh => (
-                          <option key={wh} value={wh}>{wh}</option>
-                        ))}
-                      </select>
+                        onChange={(val) => setBulkEditWarehouse(val || '__keep__')}
+                        placeholder="-- بدون تغییر انبار --"
+                        searchPlaceholder="جستجوی انبار..."
+                        options={[
+                          { value: '__keep__', label: '-- بدون تغییر انبار --' },
+                          { value: '__clear__', label: 'حذف انبار (فاقد انبار)' },
+                          ...itemWarehouseOptions.map(wh => ({ value: wh, label: wh })),
+                        ]}
+                      />
                     </div>
 
                     <div>
                       <label className="block text-[11px] font-bold text-zinc-300 mb-1">تغییر دسته‌بندی کالاهای انتخابی</label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={bulkEditCategoryId}
-                        onChange={(e) => setBulkEditCategoryId(e.target.value)}
-                        className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
-                      >
-                        <option value="__keep__">-- بدون تغییر دسته‌بندی --</option>
-                        {categories.map(cat => (
-                          <option key={cat.id} value={cat.id}>{cat.name}</option>
-                        ))}
-                      </select>
+                        onChange={(val) => setBulkEditCategoryId(val || '__keep__')}
+                        placeholder="-- بدون تغییر دسته‌بندی --"
+                        searchPlaceholder="جستجوی دسته‌بندی..."
+                        options={[
+                          { value: '__keep__', label: '-- بدون تغییر دسته‌بندی --' },
+                          ...categories.map(cat => ({ value: cat.id, label: cat.name })),
+                        ]}
+                      />
                     </div>
 
                     <div>
                       <label className="block text-[11px] font-bold text-zinc-300 mb-1">تغییر واحد سنجش کالاهای انتخابی</label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={bulkEditUnit}
-                        onChange={(e) => setBulkEditUnit(e.target.value)}
-                        className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
-                      >
-                        <option value="__keep__">-- بدون تغییر واحد سنجش --</option>
-                        {primaryUnitsList.map(u => (
-                          <option key={u.id} value={u.name}>{u.name} {u.symbol ? `(${u.symbol})` : ''}</option>
-                        ))}
-                        {!primaryUnitsList.some(u => u.name === 'کیلویی') && <option value="کیلویی">کیلویی</option>}
-                        {!primaryUnitsList.some(u => u.name === 'عددی') && <option value="عددی">عددی</option>}
-                      </select>
+                        onChange={(val) => setBulkEditUnit(val || '__keep__')}
+                        placeholder="-- بدون تغییر واحد سنجش --"
+                        searchPlaceholder="جستجوی واحد سنجش..."
+                        options={[
+                          { value: '__keep__', label: '-- بدون تغییر واحد سنجش --' },
+                          ...primaryUnitsList.map(u => ({
+                            value: u.name,
+                            label: `${u.name} ${u.symbol ? `(${u.symbol})` : ''}`.trim(),
+                          })),
+                          ...(!primaryUnitsList.some(u => u.name === 'کیلویی') ? [{ value: 'کیلویی', label: 'کیلویی' }] : []),
+                          ...(!primaryUnitsList.some(u => u.name === 'عددی') ? [{ value: 'عددی', label: 'عددی' }] : []),
+                        ]}
+                      />
                     </div>
 
                     <div>
@@ -5290,16 +5304,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               />
                             </td>
                             <td className="px-1 py-2 text-right">
-                              <select 
-                                className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-100 focus:outline-none focus:border-amber-500 text-[10px]"
+                              <SearchableSelect
+                                variant="dark"
+                                className="min-w-[140px]"
                                 value={item.categoryId}
-                                onChange={(e) => handleUnmatchedCatalogItemChange(idx, 'categoryId', e.target.value)}
-                              >
-                                <option value="">-- انتخاب گروه --</option>
-                                {categories.map(c => (
-                                  <option key={c.id} value={c.id}>{c.name}</option>
-                                ))}
-                              </select>
+                                onChange={(val) => handleUnmatchedCatalogItemChange(idx, 'categoryId', val)}
+                                placeholder="-- انتخاب گروه --"
+                                searchPlaceholder="جستجوی گروه..."
+                                options={[
+                                  { value: '', label: '-- انتخاب گروه --' },
+                                  ...categories.map(c => ({ value: c.id, label: c.name })),
+                                ]}
+                              />
                             </td>
                             <td className="px-1 py-2 text-center">
                               <select 
@@ -5312,18 +5328,20 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               </select>
                             </td>
                             <td className="px-1 py-2 text-center">
-                              <select 
-                                className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-200 focus:outline-none focus:border-amber-500 text-[10px]"
+                              <SearchableSelect
+                                variant="dark"
+                                className="min-w-[115px]"
                                 value={item.packageType}
-                                onChange={(e) => handleUnmatchedCatalogItemChange(idx, 'packageType', e.target.value)}
-                              >
-                                {effectivePackageTypeOptions.map(pkgName => (
-                                  <option key={pkgName} value={pkgName}>{pkgName}</option>
-                                ))}
-                                {item.packageType && !effectivePackageTypeOptions.includes(item.packageType) && (
-                                  <option value={item.packageType}>{item.packageType}</option>
-                                )}
-                              </select>
+                                onChange={(val) => handleUnmatchedCatalogItemChange(idx, 'packageType', val)}
+                                placeholder="بسته‌بندی..."
+                                searchPlaceholder="جستجوی واحد خرید..."
+                                options={[
+                                  ...effectivePackageTypeOptions.map(pkgName => ({ value: pkgName, label: pkgName })),
+                                  ...(item.packageType && !effectivePackageTypeOptions.includes(item.packageType)
+                                    ? [{ value: item.packageType, label: item.packageType }]
+                                    : []),
+                                ]}
+                              />
                             </td>
                             <td className="px-1 py-2 text-center">
                               <input 
@@ -5350,16 +5368,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               />
                             </td>
                             <td className="px-2 py-2 text-right">
-                              <select 
-                                className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-200 focus:outline-none focus:border-amber-500 text-[10px]"
+                              <SearchableSelect
+                                variant="dark"
+                                className="min-w-[140px]"
                                 value={item.warehouse}
-                                onChange={(e) => handleUnmatchedCatalogItemChange(idx, 'warehouse', e.target.value)}
-                              >
-                                <option value="">-- انتخاب انبار دپو --</option>
-                                {warehouses.map(wh => (
-                                  <option key={wh.id} value={wh.name}>{wh.name}</option>
-                                ))}
-                              </select>
+                                onChange={(val) => handleUnmatchedCatalogItemChange(idx, 'warehouse', val)}
+                                placeholder="-- انتخاب انبار دپو --"
+                                searchPlaceholder="جستجوی انبار..."
+                                options={[
+                                  { value: '', label: '-- انتخاب انبار دپو --' },
+                                  ...warehouses.map(wh => ({ value: wh.name, label: wh.name })),
+                                ]}
+                              />
                             </td>
                             <td className="px-3 py-3 font-mono font-bold text-amber-400 text-left">
                               <input 
@@ -6412,17 +6432,22 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
                 <label htmlFor="purch-supplier-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">انتخاب تامین کننده فعال</label>
-                <select
+                <SearchableSelect
                   id="purch-supplier-select"
-                  className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer"
+                  variant="dark"
                   value={selectedSupplierId}
-                  onChange={handleSupplierChange}
-                >
-                  <option value="" className="bg-zinc-950 text-zinc-400">-- انتخاب شرکت تامین‌کننده کالا --</option>
-                  {suppliers.map(s => (
-                    <option key={s.id} value={s.id} className="bg-zinc-950 text-zinc-100">{s.name} ({toPersianDigits(s.phone)})</option>
-                  ))}
-                </select>
+                  onChange={(val) => handleSupplierChange({ target: { value: val } })}
+                  placeholder="-- انتخاب شرکت تامین‌کننده کالا --"
+                  searchPlaceholder="جستجوی نام یا تلفن تامین‌کننده..."
+                  options={[
+                    { value: '', label: '-- انتخاب شرکت تامین‌کننده کالا --' },
+                    ...suppliers.map(s => ({
+                      value: s.id,
+                      label: `${s.name} (${toPersianDigits(s.phone)})`,
+                      searchText: `${s.name} ${s.phone || ''}`,
+                    })),
+                  ]}
+                />
               </div>
 
               <div>
@@ -6592,16 +6617,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                             />
                           </td>
                           <td className="px-1.5 py-2 text-right">
-                            <select 
-                              className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-100 focus:outline-none focus:border-amber-500 text-[10px]"
+                            <SearchableSelect
+                              variant="dark"
+                              className="min-w-[140px]"
                               value={item.categoryId}
-                              onChange={(e) => handleUnmatchedItemChange(idx, 'categoryId', e.target.value)}
-                            >
-                              <option value="">-- انتخاب گروه --</option>
-                              {categories.map(c => (
-                                <option key={c.id} value={c.id}>{c.name}</option>
-                              ))}
-                            </select>
+                              onChange={(val) => handleUnmatchedItemChange(idx, 'categoryId', val)}
+                              placeholder="-- انتخاب گروه --"
+                              searchPlaceholder="جستجوی گروه..."
+                              options={[
+                                { value: '', label: '-- انتخاب گروه --' },
+                                ...categories.map(c => ({ value: c.id, label: c.name })),
+                              ]}
+                            />
                           </td>
                           <td className="px-1.5 py-2 text-center">
                             <select 
@@ -6614,18 +6641,20 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                             </select>
                           </td>
                           <td className="px-1.5 py-2 text-center">
-                            <select 
-                              className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-200 focus:outline-none focus:border-amber-500 text-[10px]"
+                            <SearchableSelect
+                              variant="dark"
+                              className="min-w-[115px]"
                               value={item.packageType}
-                              onChange={(e) => handleUnmatchedItemChange(idx, 'packageType', e.target.value)}
-                            >
-                              {effectivePackageTypeOptions.map(pkgName => (
-                                <option key={pkgName} value={pkgName}>{pkgName}</option>
-                              ))}
-                              {item.packageType && !effectivePackageTypeOptions.includes(item.packageType) && (
-                                <option value={item.packageType}>{item.packageType}</option>
-                              )}
-                            </select>
+                              onChange={(val) => handleUnmatchedItemChange(idx, 'packageType', val)}
+                              placeholder="بسته‌بندی..."
+                              searchPlaceholder="جستجوی واحد خرید..."
+                              options={[
+                                ...effectivePackageTypeOptions.map(pkgName => ({ value: pkgName, label: pkgName })),
+                                ...(item.packageType && !effectivePackageTypeOptions.includes(item.packageType)
+                                  ? [{ value: item.packageType, label: item.packageType }]
+                                  : []),
+                              ]}
+                            />
                           </td>
                           <td className="px-1.5 py-2 text-center">
                             <input 
@@ -6872,27 +6901,30 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   دوره انبارگردانی فعال در سیستم
                 </label>
                 <div className="flex items-center gap-2 w-full min-w-0 max-w-full">
-                  <select
+                  <SearchableSelect
                     id="audit-cycle-select"
-                    className="flex-1 min-w-0 w-full max-w-full truncate px-3 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 cursor-pointer font-bold"
+                    variant="dark"
+                    className="flex-1 min-w-0"
                     value={selectedAuditId}
-                    onChange={(e) => setSelectedAuditId(e.target.value)}
-                  >
-                    <option value="" className="bg-zinc-950 text-zinc-400">-- گزینش انبارگردانی فعال --</option>
-                    {audits.map(a => {
-                      const typeBadge =
-                        a.auditType === 'closing'
-                          ? ` [پایان ماه${a.jalaliMonth ? ` ${toPersianDigits(a.jalaliMonth)}` : ''}]`
-                          : a.auditType === 'mid_period'
-                          ? ' [میان‌دوره]'
-                          : '';
-                      return (
-                        <option key={a.id} value={a.id} className="bg-zinc-950 text-zinc-100">
-                          {a.title}{typeBadge} ({toPersianDigits(a.date)})
-                        </option>
-                      );
-                    })}
-                  </select>
+                    onChange={setSelectedAuditId}
+                    placeholder="-- گزینش انبارگردانی فعال --"
+                    searchPlaceholder="جستجوی عنوان یا تاریخ انبارگردانی..."
+                    options={[
+                      { value: '', label: '-- گزینش انبارگردانی فعال --' },
+                      ...audits.map(a => {
+                        const typeBadge =
+                          a.auditType === 'closing'
+                            ? ` [پایان ماه${a.jalaliMonth ? ` ${toPersianDigits(a.jalaliMonth)}` : ''}]`
+                            : a.auditType === 'mid_period'
+                            ? ' [میان‌دوره]'
+                            : '';
+                        return {
+                          value: a.id,
+                          label: `${a.title}${typeBadge} (${toPersianDigits(a.date)})`,
+                        };
+                      }),
+                    ]}
+                  />
                   {audits.length > 0 && (
                     <button
                       type="button"
@@ -7017,17 +7049,19 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </div>
               </div>
               <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full md:w-auto min-w-0">
-                <select
+                <SearchableSelect
+                  variant="dark"
+                  className="w-full sm:flex-1 md:flex-initial min-w-[200px]"
                   value={blankPrintWarehouse}
-                  onChange={(e) => setBlankPrintWarehouse(e.target.value)}
-                  className="w-full sm:flex-1 md:flex-initial min-w-0 max-w-full truncate px-3 py-2 bg-zinc-950 border border-sky-500/30 rounded-xl text-xs text-sky-100 font-bold focus:outline-none focus:border-sky-400 cursor-pointer"
-                >
-                  <option value="all">همه انبارها (هر انبار صفحه مجزا)</option>
-                  {itemWarehouseOptions.map(wh => (
-                    <option key={wh} value={wh}>انبار: {wh}</option>
-                  ))}
-                  <option value="none">کالاهای فاقد انبار مشخص</option>
-                </select>
+                  onChange={(val) => setBlankPrintWarehouse(val || 'all')}
+                  placeholder="همه انبارها (هر انبار صفحه مجزا)"
+                  searchPlaceholder="جستجوی انبار..."
+                  options={[
+                    { value: 'all', label: 'همه انبارها (هر انبار صفحه مجزا)' },
+                    ...itemWarehouseOptions.map(wh => ({ value: wh, label: `انبار: ${wh}` })),
+                    { value: 'none', label: 'کالاهای فاقد انبار مشخص' },
+                  ]}
+                />
                 <button
                   type="button"
                   onClick={() => printBlankStockCountSheet()}
@@ -7560,18 +7594,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                             )}
                             {auditStatus === 'approved' && (
                               <>
-                                <select
+                                <SearchableSelect
+                                  variant="dark"
+                                  className="min-w-[160px]"
                                   value={officialCountWarehouseId}
-                                  onChange={(e) => setOfficialCountWarehouseId(e.target.value)}
-                                  className="px-2.5 py-2 text-xs bg-zinc-950 border border-indigo-500/40 rounded-xl text-zinc-100 font-bold focus:outline-none"
-                                  title="انبار رسمی مقصد برای ثبت سند سرک/کسری"
-                                >
-                                  {erpWarehouses.map((w) => (
-                                    <option key={w.id} value={w.id}>
-                                      {w.name}
-                                    </option>
-                                  ))}
-                                </select>
+                                  onChange={setOfficialCountWarehouseId}
+                                  placeholder="انتخاب انبار رسمی..."
+                                  searchPlaceholder="جستجوی انبار..."
+                                  options={erpWarehouses.map((w) => ({
+                                    value: w.id,
+                                    label: w.name,
+                                  }))}
+                                />
                                 <label className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-300 bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 rounded-xl cursor-pointer">
                                   <input
                                     type="checkbox"
@@ -7648,26 +7682,30 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                           {/* Warehouse Filter Dropdown */}
                           <div className="flex items-center gap-1.5 w-full sm:w-auto">
                             <span className="text-2xs font-bold text-zinc-400 whitespace-nowrap">تفکیک انبار:</span>
-                            <select
+                            <SearchableSelect
                               id="count-warehouse-filter-select"
+                              variant="dark"
+                              className="w-full sm:w-[210px]"
                               value={countWarehouseFilter}
-                              onChange={(e) => {
-                                setCountWarehouseFilter(e.target.value);
+                              onChange={(val) => {
+                                setCountWarehouseFilter(val || 'all');
                                 setCountPage(1);
                               }}
-                              className="w-full sm:w-auto px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-rose-350 font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
-                            >
-                              <option value="all">همه انبارها (نمایش تجمیعی)</option>
-                              {warehouses.map(w => (
-                                <option key={w.id} value={w.name}>
-                                  {w.name} {w.code ? `(${w.code})` : ''}
-                                </option>
-                              ))}
-                              {countedWarehouses.filter(w => w !== 'فاقد انبار مشخص' && !warehouses.some(wh => wh.name === w)).map(w => (
-                                <option key={w} value={w}>{w}</option>
-                              ))}
-                              <option value="فاقد انبار مشخص">فاقد انبار مشخص</option>
-                            </select>
+                              placeholder="همه انبارها (نمایش تجمیعی)"
+                              searchPlaceholder="جستجوی انبار..."
+                              options={[
+                                { value: 'all', label: 'همه انبارها (نمایش تجمیعی)' },
+                                ...warehouses.map(w => ({
+                                  value: w.name,
+                                  label: `${w.name} ${w.code ? `(${w.code})` : ''}`.trim(),
+                                  searchText: `${w.name} ${w.code || ''}`,
+                                })),
+                                ...countedWarehouses
+                                  .filter(w => w !== 'فاقد انبار مشخص' && !warehouses.some(wh => wh.name === w))
+                                  .map(w => ({ value: w, label: w })),
+                                { value: 'فاقد انبار مشخص', label: 'فاقد انبار مشخص' },
+                              ]}
+                            />
                           </div>
 
                           {/* Search in counted items */}
@@ -8407,29 +8445,33 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                   <div>
                     <label className="block text-[11px] font-bold text-zinc-300 mb-1">گروه کالا</label>
-                    <select
-                      className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-white focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer"
+                    <SearchableSelect
+                      variant="dark"
                       value={quickEditItem.categoryId}
-                      onChange={(e) => setQuickEditItem({ ...quickEditItem, categoryId: e.target.value })}
-                    >
-                      {categories.map(cat => (
-                        <option key={cat.id} value={cat.id}>{cat.name}</option>
-                      ))}
-                    </select>
+                      onChange={(val) => setQuickEditItem({ ...quickEditItem, categoryId: val })}
+                      placeholder="انتخاب گروه کالا..."
+                      searchPlaceholder="جستجوی گروه..."
+                      options={categories.map(cat => ({ value: cat.id, label: cat.name }))}
+                    />
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-bold text-zinc-300 mb-1">انبار پیش‌فرض کالا</label>
-                    <select
-                      className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-white focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer"
+                    <SearchableSelect
+                      variant="dark"
                       value={quickEditItem.warehouse || ''}
-                      onChange={(e) => setQuickEditItem({ ...quickEditItem, warehouse: e.target.value })}
-                    >
-                      <option value="">بدون انبار پیش‌فرض</option>
-                      {warehouses.map(w => (
-                        <option key={w.id} value={w.name}>{w.name} {w.code ? `(${w.code})` : ''}</option>
-                      ))}
-                    </select>
+                      onChange={(val) => setQuickEditItem({ ...quickEditItem, warehouse: val })}
+                      placeholder="بدون انبار پیش‌فرض"
+                      searchPlaceholder="جستجوی انبار..."
+                      options={[
+                        { value: '', label: 'بدون انبار پیش‌فرض' },
+                        ...warehouses.map(w => ({
+                          value: w.name,
+                          label: `${w.name} ${w.code ? `(${w.code})` : ''}`.trim(),
+                          searchText: `${w.name} ${w.code || ''}`,
+                        })),
+                      ]}
+                    />
                   </div>
 
                   <div>
@@ -8467,47 +8509,48 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                   <div>
                     <label className="block text-[11px] font-bold text-zinc-300 mb-1">واحد سنجش اصلی</label>
-                    <select
-                      className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-white focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer"
+                    <SearchableSelect
+                      variant="dark"
                       value={quickEditItem.unit}
-                      onChange={(e) => setQuickEditItem({ ...quickEditItem, unit: e.target.value })}
-                    >
-                      {primaryUnitsList.map(u => (
-                        <option key={u.id} value={u.name} className="bg-zinc-950 text-zinc-100">
-                          {u.name} {u.symbol ? `(${u.symbol})` : ''}
-                        </option>
-                      ))}
-                      {!primaryUnitsList.some(u => u.name === 'کیلوگرم') && (
-                        <option value="کیلوگرم" className="bg-zinc-950 text-zinc-100">کیلوگرم</option>
-                      )}
-                      {!primaryUnitsList.some(u => u.name === 'عدد') && (
-                        <option value="عدد" className="bg-zinc-950 text-zinc-100">عدد</option>
-                      )}
-                      {quickEditItem.unit &&
-                        !primaryUnitsList.some(u => u.name === quickEditItem.unit) &&
-                        quickEditItem.unit !== 'کیلوگرم' &&
-                        quickEditItem.unit !== 'عدد' && (
-                          <option value={quickEditItem.unit} className="bg-zinc-950 text-zinc-100">
-                            {quickEditItem.unit}
-                          </option>
-                        )}
-                    </select>
+                      onChange={(val) => {
+                        if (val) setQuickEditItem({ ...quickEditItem, unit: val });
+                      }}
+                      placeholder="انتخاب واحد..."
+                      searchPlaceholder="جستجوی واحد..."
+                      options={[
+                        ...primaryUnitsList.map(u => ({
+                          value: u.name,
+                          label: `${u.name} ${u.symbol ? `(${u.symbol})` : ''}`.trim(),
+                        })),
+                        ...(!primaryUnitsList.some(u => u.name === 'کیلوگرم') ? [{ value: 'کیلوگرم', label: 'کیلوگرم' }] : []),
+                        ...(!primaryUnitsList.some(u => u.name === 'عدد') ? [{ value: 'عدد', label: 'عدد' }] : []),
+                        ...(quickEditItem.unit &&
+                          !primaryUnitsList.some(u => u.name === quickEditItem.unit) &&
+                          quickEditItem.unit !== 'کیلوگرم' &&
+                          quickEditItem.unit !== 'عدد'
+                          ? [{ value: quickEditItem.unit, label: quickEditItem.unit }]
+                          : []),
+                      ]}
+                    />
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-bold text-zinc-300 mb-1">واحد خرید کالا</label>
-                    <select
-                      className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-white focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer"
+                    <SearchableSelect
+                      variant="dark"
                       value={quickEditItem.packageType}
-                      onChange={(e) => setQuickEditItem({ ...quickEditItem, packageType: e.target.value })}
-                    >
-                      {effectivePackageTypeOptions.map(pkgName => (
-                        <option key={pkgName} value={pkgName}>{pkgName}</option>
-                      ))}
-                      {quickEditItem.packageType && !effectivePackageTypeOptions.includes(quickEditItem.packageType) && (
-                        <option value={quickEditItem.packageType}>{quickEditItem.packageType}</option>
-                      )}
-                    </select>
+                      onChange={(val) => {
+                        if (val) setQuickEditItem({ ...quickEditItem, packageType: val });
+                      }}
+                      placeholder="انتخاب واحد خرید..."
+                      searchPlaceholder="جستجوی واحد خرید..."
+                      options={[
+                        ...effectivePackageTypeOptions.map(pkgName => ({ value: pkgName, label: pkgName })),
+                        ...(quickEditItem.packageType && !effectivePackageTypeOptions.includes(quickEditItem.packageType)
+                          ? [{ value: quickEditItem.packageType, label: quickEditItem.packageType }]
+                          : []),
+                      ]}
+                    />
                   </div>
 
                   <div>

@@ -776,7 +776,12 @@ export function mountOnlineStoreRoutes(
         res.status(400).send('Invalid payment gateway provider');
         return;
       }
-      const branchId = String(req.query.branch || DEFAULT_BRANCH_ID);
+      const rawBranch = req.query.branch !== undefined ? String(req.query.branch).trim() : DEFAULT_BRANCH_ID;
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(rawBranch)) {
+        res.status(400).send('Invalid branch identifier');
+        return;
+      }
+      const branchId = rawBranch;
       const txId = String(req.query.tx || '');
       const token = String(req.query.token || '');
 

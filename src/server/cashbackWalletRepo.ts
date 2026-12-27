@@ -20,6 +20,7 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
 function normalizeBranchId(branchId?: string): string {
@@ -127,7 +128,8 @@ export async function ensureCashbackWalletSchema(pool: Pool, branchId: string): 
         granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         expires_at TIMESTAMPTZ NOT NULL,
         expired_processed_at TIMESTAMPTZ NULL,
-        UNIQUE (branch_id, source_order_id)
+        UNIQUE (branch_id, source_order_id),
+        CHECK (remaining_rial + reserved_rial <= initial_rial)
       );
 
       CREATE INDEX IF NOT EXISTS idx_wallet_grants_fefo
@@ -178,6 +180,10 @@ export async function ensureCashbackWalletSchema(pool: Pool, branchId: string): 
 
       CREATE INDEX IF NOT EXISTS idx_wallet_ledger_customer_time
         ON customer_wallet_ledger (branch_id, customer_mobile, created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_wallet_ledger_order
+        ON customer_wallet_ledger (branch_id, order_id)
+        WHERE order_id IS NOT NULL;
 
       DO $$
       BEGIN
@@ -519,8 +525,13 @@ export async function listCashbackCampaigns(
     conditions.push(`c.status = $${values.length}`);
   }
   if (search) {
-    values.push(`%${search}%`);
-    conditions.push(`(LOWER(c.name) LIKE $${values.length} OR LOWER(c.description) LIKE $${values.length})`);
+    const normSearch = normalizePersianSearchParam(search);
+    if (normSearch) {
+      values.push(`%${normSearch}%`);
+      conditions.push(
+        `(${pgNormalizePersianSql('c.name')} LIKE $${values.length} OR ${pgNormalizePersianSql('c.description')} LIKE $${values.length})`
+      );
+    }
   }
 
   const res = await pool.query(
@@ -3053,8 +3064,11 @@ export async function listAdminWalletDirectory(
   const values: any[] = [safeBranch];
   let searchClause = '';
   if (search) {
-    values.push(`%${search}%`);
-    searchClause = `AND (w.customer_mobile ILIKE $${values.length})`;
+    const normSearch = normalizePersianSearchParam(search);
+    if (normSearch) {
+      values.push(`%${normSearch}%`);
+      searchClause = `AND (${pgNormalizePersianSql('w.customer_mobile')} LIKE $${values.length})`;
+    }
   }
 
   const res = await pool.query(
@@ -3447,10 +3461,13 @@ export async function listAdminCashbackGrantsDirectory(
     conditions.push(`g.source_channel = $${values.length}`);
   }
   if (search) {
-    values.push(`%${search}%`);
-    conditions.push(
-      `(g.customer_mobile ILIKE $${values.length} OR g.source_order_code ILIKE $${values.length} OR g.campaign_name ILIKE $${values.length})`
-    );
+    const normSearch = normalizePersianSearchParam(search);
+    if (normSearch) {
+      values.push(`%${normSearch}%`);
+      conditions.push(
+        `(${pgNormalizePersianSql('g.customer_mobile')} LIKE $${values.length} OR ${pgNormalizePersianSql('g.source_order_code')} LIKE $${values.length} OR ${pgNormalizePersianSql('g.campaign_name')} LIKE $${values.length})`
+      );
+    }
   }
 
   const res = await pool.query(

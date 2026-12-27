@@ -23,6 +23,7 @@ import SmsManagementPanel from './SmsManagementPanel';
 import CashbackCampaignAdminPanel from './CashbackCampaignAdminPanel';
 import CustomerPhoneDirectoryPanel from './CustomerPhoneDirectoryPanel';
 import { nextSimpleId } from '../utils/simpleId';
+import SearchableSelect from './SearchableSelect';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton, ERP_BUTTON_LABELS } from './ui/UnifiedErpUi';
 import {
   allocateNextDocNumber,
@@ -1375,10 +1376,10 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
                           )}
                         </td>
                         <td className="p-2">
-                          <select
+                          <SearchableSelect
+                            variant="dark"
                             value={c.accountingCode || ''}
-                            onChange={(e) => {
-                              const code = e.target.value;
+                            onChange={(code) => {
                               onUpdateDb({
                                 ...db,
                                 customers: (db.customers || []).map((x) =>
@@ -1387,15 +1388,15 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
                               });
                               toast(`کد تفصیلی مشتری «${c.name}» بروزرسانی شد.`, 'success');
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px]"
-                          >
-                            <option value="">-- انتخاب تفصیلی موجود --</option>
-                            {accCustomerSubledgers.map((s) => (
-                              <option key={s.id} value={s.code}>
-                                {s.code} — {s.title}
-                              </option>
-                            ))}
-                          </select>
+                            placeholder="-- انتخاب تفصیلی موجود --"
+                            searchPlaceholder="جستجوی کد یا عنوان تفصیلی..."
+                            options={accCustomerSubledgers.map((s) => ({
+                              value: s.code,
+                              label: `${s.code} — ${s.title}`,
+                              searchText: `${s.code} ${s.title}`,
+                            }))}
+                            className="min-w-[200px] max-w-[240px]"
+                          />
                         </td>
                       </tr>
                     ))}
@@ -1464,18 +1465,21 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
               {/* Category Filter */}
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">گروه مشتری</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={categoryFilter}
-                  onChange={(e) => setCategoryFilter(e.target.value)}
-                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-200 text-xs font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
-                >
-                  <option value="all">همه گروه‌ها ({toPersianDigits(customers.length)})</option>
-                  {categories.map(cat => (
-                    <option key={cat.id} value={cat.id}>
-                      {cat.name} ({toPersianDigits(customers.filter(c => c.categoryId === cat.id).length)})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setCategoryFilter(val || 'all')}
+                  placeholder={`همه گروه‌ها (${toPersianDigits(customers.length)})`}
+                  searchPlaceholder="جستجوی گروه مشتری..."
+                  options={[
+                    { value: 'all', label: `همه گروه‌ها (${toPersianDigits(customers.length)})` },
+                    ...categories.map(cat => ({
+                      value: cat.id,
+                      label: `${cat.name} (${toPersianDigits(customers.filter(c => c.categoryId === cat.id).length)})`,
+                      searchText: cat.name,
+                    })),
+                  ]}
+                />
               </div>
 
               {/* Type Filter */}
@@ -1897,27 +1901,25 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
                 {/* Category Group */}
                 <div>
                   <label className="block text-[11px] font-bold text-slate-300 mb-1.5">گروه مشتری</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={categories.some(c => c.id === (formData.categoryId || '')) ? (formData.categoryId || '') : ''}
-                    onChange={(e) => {
-                      const selCat = categories.find(c => c.id === e.target.value);
+                    onChange={(val) => {
+                      const selCat = categories.find(c => c.id === val);
                       const isOnlineOnly = (formData.customerSource || 'in_store') === 'online_store';
                       setFormData({
                         ...formData,
-                        categoryId: e.target.value,
+                        categoryId: val,
                         discountPercent: selCat?.defaultDiscountPercent || formData.discountPercent,
                         paymentTerms: isOnlineOnly
                           ? 'نقدی'
                           : ((selCat?.defaultPaymentTerm as any) || formData.paymentTerms || 'نقدی'),
                       });
                     }}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
-                  >
-                    <option value="">-- انتخاب گروه مشتری --</option>
-                    {categories.map(cat => (
-                      <option key={cat.id} value={cat.id}>{cat.name}</option>
-                    ))}
-                  </select>
+                    placeholder="-- انتخاب گروه مشتری --"
+                    searchPlaceholder="جستجوی گروه مشتری..."
+                    options={categories.map(cat => ({ value: cat.id, label: cat.name }))}
+                  />
                 </div>
 
                 {/* Contact Person */}
@@ -2501,24 +2503,27 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 p-3 bg-slate-900/90 rounded-xl border border-slate-800">
                   <div>
                     <label className="block text-[10px] font-bold text-slate-400 mb-1">نام بانک</label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={draftBank.bankName}
-                      onChange={(e) => setDraftBank({ ...draftBank, bankName: e.target.value })}
-                      className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-bold text-slate-200 cursor-pointer"
-                    >
-                      <option value="بانک ملی">بانک ملی</option>
-                      <option value="بانک ملت">بانک ملت</option>
-                      <option value="بانک صادرات">بانک صادرات</option>
-                      <option value="بانک تجارت">بانک تجارت</option>
-                      <option value="بانک سپه">بانک سپه</option>
-                      <option value="بانک پاسارگاد">بانک پاسارگاد</option>
-                      <option value="بانک سامان">بانک سامان</option>
-                      <option value="بانک پارسیان">بانک پارسیان</option>
-                      <option value="بانک کشاورزی">بانک کشاورزی</option>
-                      <option value="بانک آینده">بانک آینده</option>
-                      <option value="بانک رسالت">بانک قرض‌الحسنه رسالت</option>
-                      <option value="سایر بانک‌ها">سایر بانک‌ها</option>
-                    </select>
+                      onChange={(val) => { if (val) setDraftBank({ ...draftBank, bankName: val }); }}
+                      placeholder="انتخاب بانک..."
+                      searchPlaceholder="جستجوی بانک..."
+                      options={[
+                        { value: 'بانک ملی', label: 'بانک ملی' },
+                        { value: 'بانک ملت', label: 'بانک ملت' },
+                        { value: 'بانک صادرات', label: 'بانک صادرات' },
+                        { value: 'بانک تجارت', label: 'بانک تجارت' },
+                        { value: 'بانک سپه', label: 'بانک سپه' },
+                        { value: 'بانک پاسارگاد', label: 'بانک پاسارگاد' },
+                        { value: 'بانک سامان', label: 'بانک سامان' },
+                        { value: 'بانک پارسیان', label: 'بانک پارسیان' },
+                        { value: 'بانک کشاورزی', label: 'بانک کشاورزی' },
+                        { value: 'بانک آینده', label: 'بانک آینده' },
+                        { value: 'بانک رسالت', label: 'بانک قرض‌الحسنه رسالت' },
+                        { value: 'سایر بانک‌ها', label: 'سایر بانک‌ها' },
+                      ]}
+                    />
                   </div>
 
                   <div>

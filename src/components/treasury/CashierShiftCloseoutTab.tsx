@@ -17,6 +17,7 @@ import {
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar from './TreasuryDateFilterBar';
 import ShamsiDatePicker from '../ShamsiDatePicker';
+import SearchableSelect from '../SearchableSelect';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
 import {
   allocateNextDocNumber,
@@ -1041,19 +1042,18 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
                   <User className="w-3.5 h-3.5 text-amber-400" />
                   صندوق‌دار تحویل‌دهنده <span className="text-rose-400">*</span>
                 </label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={cashierId}
-                  onChange={(e) => handleCashierSelect(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-amber-500 outline-none transition-colors"
-                  required
-                >
-                  <option value="">-- انتخاب صندوق‌دار --</option>
-                  {cashiers.map(c => (
-                    <option key={c.id} value={c.id}>
-                      {c.fullName} ({c.code}){c.employeeCode ? ` — پرسنلی ${c.employeeCode}` : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => handleCashierSelect(val)}
+                  placeholder="-- انتخاب صندوق‌دار --"
+                  searchPlaceholder="جستجوی نام یا کد صندوق‌دار..."
+                  options={cashiers.map(c => ({
+                    value: c.id,
+                    label: `${c.fullName} (${c.code})${c.employeeCode ? ` — پرسنلی ${c.employeeCode}` : ''}`,
+                    searchText: `${c.fullName} ${c.code} ${c.employeeCode || ''}`,
+                  }))}
+                />
               </div>
 
               {/* Cash Drawer */}
@@ -1062,17 +1062,18 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
                   <Vault className="w-3.5 h-3.5 text-amber-400" />
                   صندوق تحویلی <span className="text-rose-400">*</span>
                 </label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={cashDrawerId}
-                  onChange={(e) => setCashDrawerId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-amber-500 outline-none transition-colors"
-                  required
-                >
-                  <option value="">-- انتخاب صندوق --</option>
-                  {cashDrawers.map(d => (
-                    <option key={d.id} value={d.id}>{d.name} ({d.code})</option>
-                  ))}
-                </select>
+                  onChange={(val) => setCashDrawerId(val)}
+                  placeholder="-- انتخاب صندوق --"
+                  searchPlaceholder="جستجوی صندوق..."
+                  options={cashDrawers.map(d => ({
+                    value: d.id,
+                    label: `${d.name} (${d.code})`,
+                    searchText: `${d.name} ${d.code}`,
+                  }))}
+                />
               </div>
 
               {/* Opening Balance */}
@@ -1266,18 +1267,18 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
                   <label className="text-slate-300 font-bold">
                     حساب بانکی مقصد {Number(transferredToBank) > 0 && <span className="text-rose-400">*</span>}
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={bankAccountId}
-                    onChange={(e) => setBankAccountId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2.5 text-white focus:border-cyan-500 outline-none"
-                  >
-                    <option value="">-- انتخاب حساب بانکی --</option>
-                    {bankAccounts.map(b => (
-                      <option key={b.id} value={b.id}>
-                        {b.bankName} — {b.accountNumber || b.title || b.id}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setBankAccountId(val)}
+                    placeholder="-- انتخاب حساب بانکی --"
+                    searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                    options={bankAccounts.map(b => ({
+                      value: b.id,
+                      label: `${b.bankName} — ${b.accountNumber || b.title || b.id}`,
+                      searchText: `${b.bankName} ${b.accountNumber || ''} ${b.title || ''}`,
+                    }))}
+                  />
                 </div>
 
                 <div className="space-y-1.5">

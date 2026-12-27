@@ -12,6 +12,7 @@ import {
   toPersianDigits, downloadCSV, printElement, matchPersianString 
 } from '../utils/persianUtils';
 import { createSimpleIdGenerator, nextSimpleId } from '../utils/simpleId';
+import SearchableSelect from './SearchableSelect';
 import {
   downloadTemplateExcel,
   exportRowsToExcel,
@@ -561,10 +562,10 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                             )}
                           </td>
                           <td className="p-2">
-                            <select
+                            <SearchableSelect
+                              variant="dark"
                               value={sup.accountingCode || ''}
-                              onChange={(e) => {
-                                const code = e.target.value;
+                              onChange={(code) => {
                                 onUpdateDb({
                                   ...db,
                                   suppliers: db.suppliers.map((x) =>
@@ -573,15 +574,15 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                                 });
                                 feedback.success(`کد تفصیلی تأمین‌کننده «${sup.name}» بروزرسانی شد.`);
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px]"
-                            >
-                              <option value="">-- انتخاب تفصیلی موجود --</option>
-                              {accSupplierSubledgers.map((s) => (
-                                <option key={s.id} value={s.code}>
-                                  {s.code} — {s.title}
-                                </option>
-                              ))}
-                            </select>
+                              placeholder="-- انتخاب تفصیلی موجود --"
+                              searchPlaceholder="جستجوی کد یا عنوان تفصیلی..."
+                              options={accSupplierSubledgers.map((s) => ({
+                                value: s.code,
+                                label: `${s.code} — ${s.title}`,
+                                searchText: `${s.code} ${s.title}`,
+                              }))}
+                              className="min-w-[200px] max-w-[240px]"
+                            />
                           </td>
                         </tr>
                       ))}
@@ -911,20 +912,23 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label htmlFor="bank-name-select" className="text-[9px] font-semibold text-slate-400 block mb-1">نام بانک</label>
-                  <select
+                  <SearchableSelect
                     id="bank-name-select"
-                    className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer"
+                    variant="dark"
                     value={bankName}
-                    onChange={(e) => setBankName(e.target.value)}
-                  >
-                    <option value="بانک ملی">بانک ملی</option>
-                    <option value="بانک رفاه">بانک رفاه</option>
-                    <option value="بانک صادرات">بانک صادرات</option>
-                    <option value="بانک تجارت">بانک تجارت</option>
-                    <option value="بانک سامان">بانک سامان</option>
-                    <option value="بانک ملت">بانک ملت</option>
-                    <option value="بانک پاسارگاد">بانک پاسارگاد</option>
-                  </select>
+                    onChange={(val) => { if (val) setBankName(val); }}
+                    placeholder="انتخاب بانک..."
+                    searchPlaceholder="جستجوی بانک..."
+                    options={[
+                      { value: 'بانک ملی', label: 'بانک ملی' },
+                      { value: 'بانک رفاه', label: 'بانک رفاه' },
+                      { value: 'بانک صادرات', label: 'بانک صادرات' },
+                      { value: 'بانک تجارت', label: 'بانک تجارت' },
+                      { value: 'بانک سامان', label: 'بانک سامان' },
+                      { value: 'بانک ملت', label: 'بانک ملت' },
+                      { value: 'بانک پاسارگاد', label: 'بانک پاسارگاد' },
+                    ]}
+                  />
                 </div>
 
                 <div>

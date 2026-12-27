@@ -19,6 +19,7 @@ import {
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import { allocateNextDocNumber } from '../../services/documentNumberingClient';
+import SearchableSelect from '../SearchableSelect';
 import {
   KpiStrip,
   ModuleSubTabs,
@@ -892,16 +893,21 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
           <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2">
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>حساب بانکی مبدا</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={selectedBankId}
-                onChange={(e) => setSelectedBankId(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه حساب‌های بانکی</option>
-                {bankAccounts.map(b => (
-                  <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo}</option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedBankId(val || 'all')}
+                placeholder="همه حساب‌های بانکی"
+                searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                options={[
+                  { value: 'all', label: 'همه حساب‌های بانکی' },
+                  ...bankAccounts.map(b => ({
+                    value: b.id,
+                    label: `${b.bankName} - ${b.accountNo}`,
+                    searchText: `${b.bankName} ${b.accountNo}`,
+                  })),
+                ]}
+              />
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>بازه سررسید</label>
@@ -1092,16 +1098,17 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>حساب بانکی</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={selectedBankId}
-                onChange={(e) => setSelectedBankId(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه بانک‌ها</option>
-                {bankAccounts.map(b => (
-                  <option key={b.id} value={b.id}>{b.bankName}</option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedBankId(val || 'all')}
+                placeholder="همه بانک‌ها"
+                searchPlaceholder="جستجوی بانک..."
+                options={[
+                  { value: 'all', label: 'همه بانک‌ها' },
+                  ...bankAccounts.map(b => ({ value: b.id, label: b.bankName })),
+                ]}
+              />
             </div>
           </UnifiedFilterBar>
 
@@ -1452,16 +1459,21 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
           <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2">
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>انتخاب دسته‌چک</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={selectedBookId}
-                onChange={(e) => setSelectedBookId(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه دسته‌چک‌ها</option>
-                {chequeBooks.map(b => (
-                  <option key={b.id} value={b.id}>سری {b.series} ({b.totalLeaves} برگ)</option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedBookId(val || 'all')}
+                placeholder="همه دسته‌چک‌ها"
+                searchPlaceholder="جستجوی سری دسته‌چک..."
+                options={[
+                  { value: 'all', label: 'همه دسته‌چک‌ها' },
+                  ...chequeBooks.map(b => ({
+                    value: b.id,
+                    label: `سری ${b.series} (${b.totalLeaves} برگ)`,
+                    searchText: `${b.series} ${b.totalLeaves}`,
+                  })),
+                ]}
+              />
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت برگه</label>
@@ -1661,17 +1673,18 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
             <form onSubmit={handleSaveBook} className="mt-4 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">حساب بانکی متصل *</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={bookBankAccountId}
-                  onChange={(e) => setBookBankAccountId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white focus:border-teal-500 outline-none"
-                  required
-                >
-                  <option value="">انتخاب حساب بانکی...</option>
-                  {bankAccounts.map(b => (
-                    <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo} ({b.accountHolder})</option>
-                  ))}
-                </select>
+                  onChange={(val) => setBookBankAccountId(val)}
+                  placeholder="انتخاب حساب بانکی..."
+                  searchPlaceholder="جستجوی بانک، شماره حساب یا صاحب حساب..."
+                  options={bankAccounts.map(b => ({
+                    value: b.id,
+                    label: `${b.bankName} - ${b.accountNo} (${b.accountHolder})`,
+                    searchText: `${b.bankName} ${b.accountNo} ${b.accountHolder}`,
+                  }))}
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1804,39 +1817,46 @@ export default function ChequeBooksTab({ db, onUpdateDb, activePeriodId, askConf
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">انتخاب دسته‌چک</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={issueBookId}
-                    onChange={(e) => {
-                      setIssueBookId(e.target.value);
-                      const leaves = chequeLeaves.filter(l => l.chequeBookId === e.target.value && l.status === 'blank');
+                    onChange={(val) => {
+                      if (!val) return;
+                      setIssueBookId(val);
+                      const leaves = chequeLeaves.filter(l => l.chequeBookId === val && l.status === 'blank');
                       if (leaves[0]) {
                         setIssueLeafId(leaves[0].id);
                         setIssueSayadNo(leaves[0].sayadNo);
                       }
                     }}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white focus:border-teal-500 outline-none"
-                  >
-                    {chequeBooks.filter(b => b.status === 'active').map(b => (
-                      <option key={b.id} value={b.id}>سری {b.series}</option>
-                    ))}
-                  </select>
+                    placeholder="انتخاب دسته‌چک..."
+                    searchPlaceholder="جستجوی سری دسته‌چک..."
+                    options={chequeBooks.filter(b => b.status === 'active').map(b => ({
+                      value: b.id,
+                      label: `سری ${b.series}`,
+                      searchText: b.series,
+                    }))}
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">انتخاب شماره برگه سفید *</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={issueLeafId}
-                    onChange={(e) => {
-                      setIssueLeafId(e.target.value);
-                      const target = availableBlankLeaves.find(l => l.id === e.target.value);
+                    onChange={(val) => {
+                      if (!val) return;
+                      setIssueLeafId(val);
+                      const target = availableBlankLeaves.find(l => l.id === val);
                       if (target) setIssueSayadNo(target.sayadNo);
                     }}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:border-teal-500 outline-none"
-                    required
-                  >
-                    {availableBlankLeaves.map(l => (
-                      <option key={l.id} value={l.id}>برگه {l.leafNumber} (صیاد: {l.sayadNo})</option>
-                    ))}
-                  </select>
+                    placeholder="انتخاب برگه چک..."
+                    searchPlaceholder="جستجوی شماره برگه یا صیاد..."
+                    options={availableBlankLeaves.map(l => ({
+                      value: l.id,
+                      label: `برگه ${l.leafNumber} (صیاد: ${l.sayadNo})`,
+                      searchText: `${l.leafNumber} ${l.sayadNo}`,
+                    }))}
+                  />
                 </div>
               </div>
 

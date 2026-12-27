@@ -715,15 +715,20 @@ export async function streamSplitBackupFile(options: {
     bytesRead += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
   });
 
+  const MAX_UNCOMPRESSED_BACKUP_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB safety limit
   const isGz = filePath.toLowerCase().endsWith('.gz');
-  const sourceStream: NodeJS.ReadableStream = isGz
-    ? fileStream.pipe(zlib.createGunzip({ chunkSize: 64 * 1024 }))
-    : fileStream;
+  const gunzip = isGz ? zlib.createGunzip({ chunkSize: 64 * 1024 }) : null;
+  const sourceStream: NodeJS.ReadableStream = gunzip ? fileStream.pipe(gunzip) : fileStream;
 
   try {
     for await (const rawChunk of sourceStream) {
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       uncompressedBytes += buf.length;
+      if (uncompressedBytes > MAX_UNCOMPRESSED_BACKUP_BYTES) {
+        if (gunzip) gunzip.destroy();
+        fileStream.destroy();
+        throw new Error('حجم داده پس از خارج‌سازی از حالت فشرده از حد مجاز (۲ گیگابایت) بیشتر است.');
+      }
       hash.update(buf);
 
       const text = decoder.write(buf);

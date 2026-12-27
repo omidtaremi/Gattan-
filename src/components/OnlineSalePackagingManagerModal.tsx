@@ -44,6 +44,7 @@ import {
   type ProductSaleUnit,
 } from '../shared/digitalMenu';
 import { formatMoneyFa, type CurrencyDisplayMode } from '../shared/currency';
+import { matchPersianString } from '../utils/persianUtils';
 
 export interface CatalogProductEntry {
   product: ErpProductLike;
@@ -461,13 +462,13 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
   ]);
 
   const filteredPickerEntries = useMemo(() => {
-    const q = targetSearch.trim().toLowerCase();
+    const q = targetSearch.trim();
     return allEntries.filter((e) => {
       if (bulkTab === 'copy' && e.product.id === copySourceProductId) return false;
       if (!q) return true;
       return (
-        (e.setting.nameFaOverride || e.product.name).toLowerCase().includes(q) ||
-        String(e.product.code || '').toLowerCase().includes(q)
+        matchPersianString(e.setting.nameFaOverride || e.product.name, q) ||
+        matchPersianString(e.product.code, q)
       );
     });
   }, [allEntries, targetSearch, bulkTab, copySourceProductId]);

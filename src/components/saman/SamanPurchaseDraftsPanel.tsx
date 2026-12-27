@@ -12,6 +12,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import SearchableSelect from '../SearchableSelect';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -395,18 +396,17 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
             <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
               نصب / عامل ویندوزی سامان
             </label>
-            <select
+            <SearchableSelect
               value={selectedInstallationId}
-              onChange={(e) => setSelectedInstallationId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
-            >
-              <option value="">همه عامل‌های این شعبه</option>
-              {agents.map((ag) => (
-                <option key={ag.installationId} value={ag.installationId}>
-                  {ag.label} ({ag.installationId.slice(0, 8)})
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSelectedInstallationId(val)}
+              placeholder="همه عامل‌های این شعبه"
+              searchPlaceholder="جستجوی نام یا شناسه عامل..."
+              options={agents.map((ag) => ({
+                value: ag.installationId,
+                label: `${ag.label} (${ag.installationId.slice(0, 8)})`,
+                searchText: `${ag.label} ${ag.installationId}`,
+              }))}
+            />
           </div>
 
           <div>
@@ -439,17 +439,13 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
             <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
               انبار مقصد رسید خرید ERP
             </label>
-            <select
+            <SearchableSelect
               value={warehouseId}
-              onChange={(e) => setWarehouseId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
-            >
-              {warehouses.map((wh) => (
-                <option key={wh.id} value={wh.id}>
-                  {wh.name}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => { if (val) setWarehouseId(val); }}
+              placeholder="انتخاب انبار مقصد..."
+              searchPlaceholder="جستجوی انبار..."
+              options={warehouses.map((wh) => ({ value: wh.id, label: wh.name }))}
+            />
           </div>
 
           <div>
@@ -607,10 +603,9 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
                           </div>
                         ) : (
                           <div className="space-y-1">
-                            <select
+                            <SearchableSelect
                               value={eff.erpItemId}
-                              onChange={(e) => {
-                                const nextId = e.target.value;
+                              onChange={(nextId) => {
                                 const picked = nextId ? itemById.get(nextId) : null;
                                 const autoFactor =
                                   Number(picked?.purchaseConversionFactor || picked?.weightPerPackage || 1) || 1;
@@ -624,27 +619,20 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
                                   },
                                 }));
                               }}
-                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${
-                                eff.erpItemId
-                                  ? 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-950'
-                                  : 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
-                              } text-slate-900 dark:text-slate-100`}
-                            >
-                              <option value="">-- انتخاب زیرکالا / کالای قابل خرید --</option>
-                              {purchasableItems.map((it) => {
+                              placeholder="-- انتخاب زیرکالا / کالای قابل خرید --"
+                              searchPlaceholder="جستجوی کالا یا کد سامان..."
+                              options={purchasableItems.map((it) => {
                                 const parent = isSubItem(it) ? getParentItemOf(periodItems, it) : null;
                                 const codeBadge = it.samanAccountingCode
                                   ? ` [سامان: ${it.samanAccountingCode}]`
                                   : '';
-                                return (
-                                  <option key={it.id} value={it.id}>
-                                    {parent ? `${parent.name} ⟵ ` : ''}
-                                    {it.name} ({it.unit || 'عدد'})
-                                    {codeBadge}
-                                  </option>
-                                );
+                                return {
+                                  value: it.id,
+                                  label: `${parent ? `${parent.name} ⟵ ` : ''}${it.name} (${it.unit || 'عدد'})${codeBadge}`,
+                                  searchText: `${parent ? parent.name : ''} ${it.name} ${it.samanAccountingCode || ''}`,
+                                };
                               })}
-                            </select>
+                            />
                             {eff.parentItem && (
                               <div className="text-[10px] text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
                                 <Package className="w-3 h-3" />

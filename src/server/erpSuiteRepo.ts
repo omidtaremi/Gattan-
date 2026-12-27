@@ -135,6 +135,7 @@ const ALL_DOC_TYPES: ErpDocumentType[] = [
   'personnel_code',
   'personnel_settlement',
   'stock_count_audit',
+  'monthly_cogs_closeout',
 ];
 
 interface LocalSuiteStore {
@@ -1380,17 +1381,21 @@ export async function reversePurchaseInvoice(
     inv.reversalVoucherNo = String(rev.reversal.voucherNo);
   }
 
-  // Void / reverse any purchase VAT ledger snapshot linked to this invoice
+  // Remove purchase VAT ledger snapshot linked to this reversed invoice so VAT totals remain accurate
   const { pg: vatPg, pool: vatPool } = await getOpsPool(branchId);
+  let reversedVatLedgerRows = 0;
   if (vatPg && vatPool) {
-    await vatPool.query(
-      `UPDATE acc_purchase_vat_ledger
-       SET status = 'reversed', updated_at = NOW()
-       WHERE branch_id = $1 AND period_id = $2 AND (source_id = $3 OR purchase_doc_id = $3) AND status <> 'reversed'`,
-      [branchId, periodId, inv.id]
-    ).catch((err: any) => {
-      if (err?.code !== '42P01' && err?.code !== '42703') throw err;
-    });
+    const delVat = await vatPool
+      .query(
+        `DELETE FROM acc_purchase_vat_ledger
+         WHERE branch_id = $1 AND period_id = $2 AND purchase_doc_id = $3`,
+        [branchId, periodId, inv.id]
+      )
+      .catch((err: any) => {
+        if (err?.code === '42P01') return { rowCount: 0 };
+        throw err;
+      });
+    reversedVatLedgerRows = delVat.rowCount || 0;
   }
 
   inv.status = 'reversed';
@@ -1407,7 +1412,12 @@ export async function reversePurchaseInvoice(
     entityId: inv.id,
     action: 'reverse_purchase_invoice',
     actor,
-    details: { docNo: inv.docNo, reason: cleanReason, reversalVoucherNo: inv.reversalVoucherNo },
+    details: {
+      docNo: inv.docNo,
+      reason: cleanReason,
+      reversalVoucherNo: inv.reversalVoucherNo,
+      reversedVatLedgerRows,
+    },
   });
   return inv;
 }
@@ -3222,8 +3232,8 @@ export async function completeProductionOrder(
       {
         movementType: 'production_receipt',
         itemKind: 'product',
-        itemId: order.productId,
-        itemCode: order.productCode,
+        itemId: `${order.productId}::byproduct`,
+        itemCode: `${order.productCode}-BYP`,
         itemName: `${order.productName} (محصول فرعی)`,
         warehouseId: order.destWarehouseId,
         warehouseName: order.destWarehouseName,
@@ -3247,8 +3257,8 @@ export async function completeProductionOrder(
       {
         movementType: 'production_receipt',
         itemKind: 'product',
-        itemId: order.productId,
-        itemCode: order.productCode,
+        itemId: `${order.productId}::surplus`,
+        itemCode: `${order.productCode}-SRP`,
         itemName: `${order.productName} (مازاد قابل استفاده)`,
         warehouseId: order.destWarehouseId,
         warehouseName: order.destWarehouseName,
@@ -3687,7 +3697,26 @@ export async function previewProductionGlBatch(
   const totalMaterialCostRial = eligible.reduce((s, o) => s + o.actualMaterialCostRial, 0);
   const totalLaborCostRial = eligible.reduce((s, o) => s + o.directLaborRial, 0);
   const totalOverheadCostRial = eligible.reduce((s, o) => s + o.productionOverheadRial, 0);
-  const totalFinishedCostRial = eligible.reduce((s, o) => s + o.totalProductionCostRial, 0);
+  let totalGoodFinishedCostRial = 0;
+  let totalByproductValueRial = 0;
+  let totalAbnormalWasteCostRial = 0;
+  for (const o of eligible) {
+    const orderTotal = o.actualMaterialCostRial + o.directLaborRial + o.productionOverheadRial;
+    const bypVal = Math.max(0, roundRial(o.output?.byproductValueRial || 0));
+    const goodQty = Math.max(0, Number(o.output?.goodQty || 0));
+    const abnQty = Math.max(0, Number(o.output?.abnormalWasteQty || 0));
+    const unitBase = goodQty + abnQty;
+    const abnCost =
+      abnQty > 0 && unitBase > 0
+        ? roundRial((Math.max(0, orderTotal - bypVal) * abnQty) / unitBase)
+        : 0;
+    const goodCost = Math.max(0, orderTotal - bypVal - abnCost);
+    totalGoodFinishedCostRial += goodCost;
+    totalByproductValueRial += bypVal;
+    totalAbnormalWasteCostRial += abnCost;
+  }
+  const totalFinishedCostRial = totalGoodFinishedCostRial + totalByproductValueRial + totalAbnormalWasteCostRial;
+  const totalCredit = totalMaterialCostRial + totalLaborCostRial + totalOverheadCostRial;
   const errors: string[] = [];
   if (eligible.length === 0) {
     errors.push('هیچ سفارش تولید تکمیل‌شده و ثبت‌نشده در دفترکل در این بازه یافت نشد.');
@@ -3707,9 +3736,12 @@ export async function previewProductionGlBatch(
     totalLaborCostRial,
     totalOverheadCostRial,
     totalFinishedCostRial,
-    totalDebit: totalFinishedCostRial,
-    totalCredit: totalMaterialCostRial + totalLaborCostRial + totalOverheadCostRial,
-    isBalanced: totalFinishedCostRial === totalMaterialCostRial + totalLaborCostRial + totalOverheadCostRial,
+    totalGoodFinishedCostRial,
+    totalByproductValueRial,
+    totalAbnormalWasteCostRial,
+    totalDebit: totalGoodFinishedCostRial + totalByproductValueRial + totalAbnormalWasteCostRial,
+    totalCredit,
+    isBalanced: totalGoodFinishedCostRial + totalByproductValueRial + totalAbnormalWasteCostRial === totalCredit,
     errors,
   };
 }
@@ -3736,32 +3768,57 @@ export async function postProductionGlBatch(
   const settings = await getInventorySettings(branchId, periodId);
   const accounts = await ensureAccountsForBranch(branchId, actor);
   const finAcc = findAccountByCodeOrId(accounts, settings.inventoryFinishedAccountId, ['1303', '1301']);
-  const rawAcc = findAccountByCodeOrId(accounts, settings.inventoryRawAccountId, ['1301', '1303']);
+  const wipAcc = findAccountByCodeOrId(accounts, settings.wipAccountId, ['1302', '1303']);
+  const wasteAcc = findAccountByCodeOrId(accounts, settings.wasteLossAccountId, ['6102', '7103', '6101']);
+  const bypAcc = findAccountByCodeOrId(accounts, settings.byproductAccountId, ['1303', '1301']);
   const laborAcc = findAccountByCodeOrId(accounts, settings.productionLaborAppliedAccountId, ['6201', '7101', '2103']);
   const ohAcc = findAccountByCodeOrId(accounts, settings.productionOverheadAppliedAccountId, ['6301', '7201', '2103']);
 
-  if (!finAcc || !rawAcc) {
-    throw new Error('حساب‌های موجودی کالای ساخته‌شده و مواد اولیه در تنظیمات انبار تعیین نشده‌اند.');
+  if (!finAcc || !wipAcc) {
+    throw new Error('حساب‌های موجودی کالای ساخته‌شده و کالای در جریان ساخت (WIP) در تنظیمات انبار تعیین نشده‌اند.');
+  }
+  if (preview.totalAbnormalWasteCostRial > 0 && !wasteAcc) {
+    throw new Error('حساب هزینه ضایعات غیرعادی تولید تنظیم نشده است.');
+  }
+  if (preview.totalByproductValueRial > 0 && !bypAcc) {
+    throw new Error('حساب موجودی محصول فرعی تنظیم نشده است.');
   }
 
   const batchNo = `PGL-${preview.dateFrom.replace(/\//g, '')}-${preview.orderCount}`;
   const batchId = genId('pglb');
   const sourceKey = `prd_batch:${branchId}:${periodId}:${payload.postingMode}:${preview.dateFrom}:${preview.dateTo}:${preview.orderIds.sort().join(',')}`;
 
-  const glLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [
-    {
+  const glLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [];
+  if (preview.totalGoodFinishedCostRial > 0) {
+    glLines.push({
       accountId: finAcc.id,
-      debit: preview.totalFinishedCostRial,
+      debit: preview.totalGoodFinishedCostRial,
       credit: 0,
       description: `سند تجمیعی تولید (${preview.orderCount} سفارش: ${preview.dateFrom} تا ${preview.dateTo})`,
-    },
-  ];
+    });
+  }
+  if (preview.totalAbnormalWasteCostRial > 0 && wasteAcc) {
+    glLines.push({
+      accountId: wasteAcc.id,
+      debit: preview.totalAbnormalWasteCostRial,
+      credit: 0,
+      description: `ضایعات غیرعادی تولید تجمیعی (${preview.dateFrom} تا ${preview.dateTo})`,
+    });
+  }
+  if (preview.totalByproductValueRial > 0 && bypAcc) {
+    glLines.push({
+      accountId: bypAcc.id,
+      debit: preview.totalByproductValueRial,
+      credit: 0,
+      description: `محصول فرعی تولید تجمیعی (${preview.dateFrom} تا ${preview.dateTo})`,
+    });
+  }
   if (preview.totalMaterialCostRial > 0) {
     glLines.push({
-      accountId: rawAcc.id,
+      accountId: wipAcc.id,
       debit: 0,
       credit: preview.totalMaterialCostRial,
-      description: `مصرف مواد اولیه سفارش‌های تولید (${preview.orderNos.slice(0, 5).join('، ')})`,
+      description: `تسویه WIP مواد سفارش‌های تولید (${preview.orderNos.slice(0, 5).join('، ')})`,
     });
   }
   if (preview.totalLaborCostRial > 0 && laborAcc) {
@@ -3779,6 +3836,12 @@ export async function postProductionGlBatch(
       credit: preview.totalOverheadCostRial,
       description: `جذب سربار تولید تجمیعی`,
     });
+  }
+
+  const sumDr = glLines.reduce((s, l) => s + l.debit, 0);
+  const sumCr = glLines.reduce((s, l) => s + l.credit, 0);
+  if (sumDr <= 0 || sumDr !== sumCr) {
+    throw new Error(`سند تجمیعی تولید تراز نیست (بدهکار: ${sumDr}، بستانکار: ${sumCr}).`);
   }
 
   const { voucher } = await createOrUpdateJournalVoucher(

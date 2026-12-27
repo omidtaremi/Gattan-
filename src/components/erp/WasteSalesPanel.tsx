@@ -12,6 +12,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from '../ui/RialInput';
+import SearchableSelect from '../SearchableSelect';
 import {
   ArrowRight,
   FileText,
@@ -562,18 +563,17 @@ export const WasteSalesPanel: React.FC<Props> = ({
               <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
                 انبار خروج کالا *
               </label>
-              <select
+              <SearchableSelect
                 value={warehouseId}
-                onChange={(e) => setWarehouseId(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              >
-                {periodWarehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.code ? `[${toPersianDigits(w.code)}] ` : ''}
-                    {w.name}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => { if (val) setWarehouseId(val); }}
+                placeholder="انتخاب انبار خروج..."
+                searchPlaceholder="جستجوی انبار..."
+                options={periodWarehouses.map((w) => ({
+                  value: w.id,
+                  label: `${w.code ? `[${toPersianDigits(w.code)}] ` : ''}${w.name}`,
+                  searchText: `${w.code || ''} ${w.name}`,
+                }))}
+              />
             </div>
 
             <div>
@@ -597,18 +597,17 @@ export const WasteSalesPanel: React.FC<Props> = ({
               <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
                 انتخاب از لیست مشتریان (اختیاری)
               </label>
-              <select
+              <SearchableSelect
                 value={customerId}
-                onChange={(e) => handleSelectCustomer(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              >
-                <option value="">-- ورود دستی نام خریدار --</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} {c.phone ? `(${toPersianDigits(c.phone)})` : ''}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => handleSelectCustomer(val)}
+                placeholder="-- ورود دستی نام خریدار --"
+                searchPlaceholder="جستجوی مشتری یا تلفن..."
+                options={customers.map((c) => ({
+                  value: c.id,
+                  label: `${c.name}${c.phone ? ` (${toPersianDigits(c.phone)})` : ''}`,
+                  searchText: `${c.name} ${c.phone || ''}`,
+                }))}
+              />
             </div>
 
             <div className="md:col-span-2">
@@ -711,22 +710,21 @@ export const WasteSalesPanel: React.FC<Props> = ({
                         <label className="block text-[11px] font-bold text-slate-500 mb-1">
                           انتخاب کالا *
                         </label>
-                        <select
+                        <SearchableSelect
                           value={ln.itemId}
-                          onChange={(e) => handleLineChange(ln.uid, { itemId: e.target.value })}
-                          className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                        >
-                          <option value="">-- انتخاب کالا --</option>
-                          {catalog.map((c) => {
+                          onChange={(val) => handleLineChange(ln.uid, { itemId: val })}
+                          placeholder="-- انتخاب کالا --"
+                          searchPlaceholder="جستجوی کالا..."
+                          options={catalog.map((c) => {
                             const b = balanceMap.get(`${ln.itemKind}:${c.id}`);
                             const stockStr = b ? ` [موجودی: ${toPersianDigits(formatWithCommas(b.qty))}]` : '';
-                            return (
-                              <option key={c.id} value={c.id}>
-                                {c.name} ({c.unit || 'کیلوگرم'}){stockStr}
-                              </option>
-                            );
+                            return {
+                              value: c.id,
+                              label: `${c.name} (${c.unit || 'کیلوگرم'})${stockStr}`,
+                              searchText: c.name,
+                            };
                           })}
-                        </select>
+                        />
                       </div>
 
                       <div className="md:col-span-2">

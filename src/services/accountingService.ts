@@ -51,12 +51,13 @@ function buildHeaders(branchId?: string, withJson = false): Record<string, strin
 
 async function apiFetch<T>(
   url: string,
-  options: { method?: string; body?: unknown; branchId?: string } = {}
+  options: { method?: string; body?: unknown; branchId?: string; signal?: AbortSignal } = {}
 ): Promise<T> {
   const res = await fetch(url, {
     method: options.method || 'GET',
     headers: buildHeaders(options.branchId, options.body !== undefined),
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
   });
   const data = await res.json().catch(() => ({ ok: false, error: 'پاسخ نامعتبر از سرور' }));
   if (!res.ok || data?.ok === false) {
@@ -798,7 +799,11 @@ export async function postMonthlyDepreciationApi(
   );
 }
 
-export async function fetchTaxSummary(periodId: string, branchId?: string) {
+export async function fetchTaxSummary(
+  periodId: string,
+  branchId?: string,
+  reqOptions?: { signal?: AbortSignal }
+) {
   return apiFetch<{
     ok: boolean;
     settings: AccTaxSettings;
@@ -807,7 +812,7 @@ export async function fetchTaxSummary(periodId: string, branchId?: string) {
     netVatPayable: number;
     payrollAndWithholdingPayable: number;
     expenseTaxRecorded: number;
-  }>(`/api/accounting/tax${qs({ periodId })}`, { branchId });
+  }>(`/api/accounting/tax${qs({ periodId })}`, { branchId, signal: reqOptions?.signal });
 }
 
 export async function saveTaxSettingsApi(periodId: string, payload: any, branchId?: string) {

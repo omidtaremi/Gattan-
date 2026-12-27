@@ -15,6 +15,7 @@ import {
   getTodayJalali, getRelativeJalaliDate, isJalaliDateInRange, normalizeJalaliDate, numberToWordsPersian
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar from './TreasuryDateFilterBar';
+import SearchableSelect from '../SearchableSelect';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
   allocateNextDocNumber,
@@ -561,17 +562,18 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                   <label className="text-slate-300 font-bold">
                     انتخاب مشتری <span className="text-rose-400">*</span>
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={counterpartyId}
-                    onChange={(e) => handleCustomerChange(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-emerald-500 outline-none transition-colors"
-                    required
-                  >
-                    <option value="">-- انتخاب مشتری از لیست --</option>
-                    {customers.map(c => (
-                      <option key={c.id} value={c.id}>{c.name} ({c.code})</option>
-                    ))}
-                  </select>
+                    onChange={(val) => handleCustomerChange(val)}
+                    placeholder="-- انتخاب مشتری از لیست --"
+                    searchPlaceholder="جستجوی نام یا کد مشتری..."
+                    options={customers.map(c => ({
+                      value: c.id,
+                      label: `${c.name} (${c.code})`,
+                      searchText: `${c.name} ${c.code}`,
+                    }))}
+                  />
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -610,30 +612,31 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
               {/* Category */}
               <div className="space-y-1.5">
                 <label className="text-slate-300 font-bold">بابت / سرفصل دریافت</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-emerald-500 outline-none transition-colors"
-                >
-                  {RECEIPT_CATEGORIES.map(cat => (
-                    <option key={cat} value={cat}>{cat}</option>
-                  ))}
-                </select>
+                  onChange={(val) => { if (val) setCategory(val); }}
+                  placeholder="انتخاب سرفصل دریافت..."
+                  searchPlaceholder="جستجوی سرفصل..."
+                  options={RECEIPT_CATEGORIES.map(cat => ({ value: cat, label: cat }))}
+                />
               </div>
 
               {/* Cashier In Charge */}
               <div className="space-y-1.5">
                 <label className="text-slate-300 font-bold">صندوق‌دار / تحویل‌گیرنده</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={cashierId}
-                  onChange={(e) => setCashierId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-emerald-500 outline-none transition-colors"
-                >
-                  <option value="">-- بدون صندوق‌دار خاص --</option>
-                  {cashiers.map(c => (
-                    <option key={c.id} value={c.id}>{c.fullName} ({c.code})</option>
-                  ))}
-                </select>
+                  onChange={(val) => setCashierId(val)}
+                  placeholder="-- بدون صندوق‌دار خاص --"
+                  searchPlaceholder="جستجوی نام یا کد صندوق‌دار..."
+                  options={cashiers.map(c => ({
+                    value: c.id,
+                    label: `${c.fullName} (${c.code})`,
+                    searchText: `${c.fullName} ${c.code}`,
+                  }))}
+                />
               </div>
 
               {/* Inline Validation Error */}
@@ -757,16 +760,17 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>بابت / سرفصل دریافت</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه سرفصل‌ها</option>
-                {RECEIPT_CATEGORIES.map(cat => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
-              </select>
+                onChange={(val) => setCategoryFilter(val || 'all')}
+                placeholder="همه سرفصل‌ها"
+                searchPlaceholder="جستجوی سرفصل..."
+                options={[
+                  { value: 'all', label: 'همه سرفصل‌ها' },
+                  ...RECEIPT_CATEGORIES.map(cat => ({ value: cat, label: cat })),
+                ]}
+              />
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت سند</label>

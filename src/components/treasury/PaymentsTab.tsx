@@ -16,6 +16,7 @@ import {
   getTodayJalali, getRelativeJalaliDate, isJalaliDateInRange, normalizeJalaliDate, numberToWordsPersian
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
+import SearchableSelect from '../SearchableSelect';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
 import {
   allocateNextDocNumber,
@@ -764,34 +765,32 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                   <label className="text-slate-300 font-bold">
                     انتخاب تامین‌کننده <span className="text-rose-400">*</span>
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={beneficiaryId}
-                    onChange={(e) => handleSupplierChange(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-rose-500 outline-none transition-colors"
-                    required
-                  >
-                    <option value="">-- انتخاب تامین‌کننده --</option>
-                    {suppliers.map(s => (
-                      <option key={s.id} value={s.id}>{s.name}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => handleSupplierChange(val)}
+                    placeholder="-- انتخاب تامین‌کننده --"
+                    searchPlaceholder="جستجوی نام تامین‌کننده..."
+                    options={suppliers.map(s => ({ value: s.id, label: s.name }))}
+                  />
                 </div>
               ) : beneficiaryType === 'personnel' ? (
                 <div className="space-y-1.5">
                   <label className="text-slate-300 font-bold">
                     انتخاب پرسنل <span className="text-rose-400">*</span>
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={beneficiaryId}
-                    onChange={(e) => handlePersonnelChange(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-rose-500 outline-none transition-colors"
-                    required
-                  >
-                    <option value="">-- انتخاب پرسنل --</option>
-                    {personnelList.map(p => (
-                      <option key={p.id} value={p.id}>{p.fullName} ({p.role})</option>
-                    ))}
-                  </select>
+                    onChange={(val) => handlePersonnelChange(val)}
+                    placeholder="-- انتخاب پرسنل --"
+                    searchPlaceholder="جستجوی نام یا سمت..."
+                    options={personnelList.map(p => ({
+                      value: p.id,
+                      label: `${p.fullName} (${p.role})`,
+                      searchText: `${p.fullName} ${p.role || ''}`,
+                    }))}
+                  />
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -850,15 +849,14 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
               {/* Category */}
               <div className="space-y-1.5">
                 <label className="text-slate-300 font-bold">بابت / سرفصل هزینه</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-rose-500 outline-none transition-colors"
-                >
-                  {PAYMENT_CATEGORIES.map(cat => (
-                    <option key={cat} value={cat}>{cat}</option>
-                  ))}
-                </select>
+                  onChange={(val) => { if (val) setCategory(val); }}
+                  placeholder="انتخاب سرفصل هزینه..."
+                  searchPlaceholder="جستجوی سرفصل..."
+                  options={PAYMENT_CATEGORIES.map(cat => ({ value: cat, label: cat }))}
+                />
               </div>
 
               {/* Status */}
@@ -883,16 +881,18 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                       <Landmark className="w-3.5 h-3.5 text-cyan-400" />
                       حساب بانکی مبدا پرداخت
                     </label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={bankAccountId}
-                      onChange={(e) => setBankAccountId(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-rose-500 outline-none transition-colors"
-                      required
-                    >
-                      {bankAccounts.map(b => (
-                        <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo} ({b.accountHolder})</option>
-                      ))}
-                    </select>
+                      onChange={(val) => { if (val) setBankAccountId(val); }}
+                      placeholder="انتخاب حساب بانکی..."
+                      searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                      options={bankAccounts.map(b => ({
+                        value: b.id,
+                        label: `${b.bankName} - ${b.accountNo} (${b.accountHolder})`,
+                        searchText: `${b.bankName} ${b.accountNo} ${b.accountHolder}`,
+                      }))}
+                    />
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-slate-300 font-bold">کد پیگیری / ارجاع حواله</label>
@@ -913,16 +913,18 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                     <Vault className="w-3.5 h-3.5 text-amber-400" />
                     صندوق یا تنخواه مبدا پرداخت
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={cashDrawerId}
-                    onChange={(e) => setCashDrawerId(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-rose-500 outline-none transition-colors"
-                    required
-                  >
-                    {cashDrawers.map(d => (
-                      <option key={d.id} value={d.id}>{d.name} ({d.code})</option>
-                    ))}
-                  </select>
+                    onChange={(val) => { if (val) setCashDrawerId(val); }}
+                    placeholder="انتخاب صندوق یا تنخواه..."
+                    searchPlaceholder="جستجوی صندوق..."
+                    options={cashDrawers.map(d => ({
+                      value: d.id,
+                      label: `${d.name} (${d.code})`,
+                      searchText: `${d.name} ${d.code}`,
+                    }))}
+                  />
                 </div>
               )}
 
@@ -970,25 +972,22 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                         <BookOpen className="w-3.5 h-3.5 text-rose-400" />
                         انتخاب دسته چک بانکی <span className="text-rose-400">*</span>
                       </label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={chequeBookId}
-                        onChange={(e) => handleSelectChequeBook(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2.5 text-white focus:border-rose-500 outline-none transition-colors"
-                      >
-                        {chequeBooks.length === 0 ? (
-                          <option value="">دسته چکی تعریف نشده است</option>
-                        ) : (
-                          chequeBooks.map(book => {
-                            const bank = bankMap.get(book.bankAccountId);
-                            const blankCount = chequeLeaves.filter(l => l.chequeBookId === book.id && l.status === 'blank').length;
-                            return (
-                              <option key={book.id} value={book.id}>
-                                {bank?.bankName || 'بانک'} - سری {book.series} ({toPersianDigits(blankCount)} برگه سفید)
-                              </option>
-                            );
-                          })
-                        )}
-                      </select>
+                        onChange={(val) => handleSelectChequeBook(val)}
+                        placeholder={chequeBooks.length === 0 ? 'دسته چکی تعریف نشده است' : 'انتخاب دسته چک...'}
+                        searchPlaceholder="جستجوی بانک یا سری دسته چک..."
+                        options={chequeBooks.map(book => {
+                          const bank = bankMap.get(book.bankAccountId);
+                          const blankCount = chequeLeaves.filter(l => l.chequeBookId === book.id && l.status === 'blank').length;
+                          return {
+                            value: book.id,
+                            label: `${bank?.bankName || 'بانک'} - سری ${book.series} (${toPersianDigits(blankCount)} برگه سفید)`,
+                            searchText: `${bank?.bankName || ''} ${book.series}`,
+                          };
+                        })}
+                      />
                     </div>
 
                     {/* Select Leaf */}
@@ -997,21 +996,18 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                         <FileText className="w-3.5 h-3.5 text-cyan-400" />
                         انتخاب برگه چک سفید <span className="text-rose-400">*</span>
                       </label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={chequeLeafId}
-                        onChange={(e) => handleSelectChequeLeaf(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2.5 text-rose-300 font-bold focus:border-rose-500 outline-none transition-colors"
-                      >
-                        {availableBlankLeaves.length === 0 ? (
-                          <option value="">هیچ برگه سفیدی در این دسته چک وجود ندارد</option>
-                        ) : (
-                          availableBlankLeaves.map(leaf => (
-                            <option key={leaf.id} value={leaf.id}>
-                              برگه شماره {toPersianDigits(leaf.leafNumber)} (صیاد: {toPersianDigits(leaf.sayadNo)})
-                            </option>
-                          ))
-                        )}
-                      </select>
+                        onChange={(val) => handleSelectChequeLeaf(val)}
+                        placeholder={availableBlankLeaves.length === 0 ? 'هیچ برگه سفیدی وجود ندارد' : 'انتخاب برگه چک...'}
+                        searchPlaceholder="جستجوی شماره برگه یا صیاد..."
+                        options={availableBlankLeaves.map(leaf => ({
+                          value: leaf.id,
+                          label: `برگه شماره ${toPersianDigits(leaf.leafNumber)} (صیاد: ${toPersianDigits(leaf.sayadNo)})`,
+                          searchText: `${leaf.leafNumber} ${leaf.sayadNo}`,
+                        }))}
+                      />
                     </div>
 
                     {/* 16-Digit Sayad No */}
@@ -1195,16 +1191,17 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>بابت / سرفصل هزینه</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className={UNIFIED_FILTER_SELECT_CLASS}
-              >
-                <option value="all">همه سرفصل‌ها</option>
-                {PAYMENT_CATEGORIES.map(cat => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
-              </select>
+                onChange={(val) => setCategoryFilter(val || 'all')}
+                placeholder="همه سرفصل‌ها"
+                searchPlaceholder="جستجوی سرفصل..."
+                options={[
+                  { value: 'all', label: 'همه سرفصل‌ها' },
+                  ...PAYMENT_CATEGORIES.map(cat => ({ value: cat, label: cat })),
+                ]}
+              />
             </div>
             <div>
               <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت سند</label>

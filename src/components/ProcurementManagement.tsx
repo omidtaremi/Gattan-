@@ -4703,17 +4703,17 @@ export default function ProcurementManagement({
             <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-3">
               <div>
                 <label className={UNIFIED_FILTER_LABEL_CLASS}>تامین‌کننده</label>
-                <select
+                <SearchableSelect
                   value={reportSupplierFilter}
-                  onChange={e => setReportSupplierFilter(e.target.value)}
-                  className={UNIFIED_FILTER_SELECT_CLASS}
-                >
-                  <option value="ALL">همه تامین‌کنندگان</option>
-                  <option value="OPEN">فقط اقلام سفارش آزاد (بدون تامین‌کننده)</option>
-                  {activeSuppliers.map(s => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
+                  onChange={val => setReportSupplierFilter(val || 'ALL')}
+                  placeholder="همه تامین‌کنندگان"
+                  searchPlaceholder="جستجوی تامین‌کننده..."
+                  options={[
+                    { value: 'ALL', label: 'همه تامین‌کنندگان' },
+                    { value: 'OPEN', label: 'فقط اقلام سفارش آزاد (بدون تامین‌کننده)' },
+                    ...activeSuppliers.map(s => ({ value: s.id, label: s.name })),
+                  ]}
+                />
               </div>
 
               <div>
@@ -6269,24 +6269,21 @@ export default function ProcurementManagement({
                   <label htmlFor="qe-proc-pkg" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
                     واحد خرید کالا
                   </label>
-                  <select
+                  <SearchableSelect
                     id="qe-proc-pkg"
                     value={quickEditItemModal.packageType}
-                    onChange={e =>
-                      setQuickEditItemModal({ ...quickEditItemModal, packageType: e.target.value })
+                    onChange={val =>
+                      setQuickEditItemModal({ ...quickEditItemModal, packageType: val })
                     }
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 cursor-pointer"
-                  >
-                    {purchaseUnitOptions.map(u => (
-                      <option key={u} value={u}>
-                        {u}
-                      </option>
-                    ))}
-                    {quickEditItemModal.packageType &&
-                      !purchaseUnitOptions.includes(quickEditItemModal.packageType) && (
-                        <option value={quickEditItemModal.packageType}>{quickEditItemModal.packageType}</option>
-                      )}
-                  </select>
+                    placeholder="انتخاب واحد خرید..."
+                    searchPlaceholder="جستجوی واحد خرید..."
+                    options={[
+                      ...purchaseUnitOptions.map(u => ({ value: u, label: u })),
+                      ...(quickEditItemModal.packageType && !purchaseUnitOptions.includes(quickEditItemModal.packageType)
+                        ? [{ value: quickEditItemModal.packageType, label: quickEditItemModal.packageType }]
+                        : []),
+                    ]}
+                  />
                 </div>
 
                 <div className={`grid ${qeIsKg ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
@@ -6400,26 +6397,22 @@ export default function ProcurementManagement({
                   <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                     انبار مقصد
                   </label>
-                  <select
+                  <SearchableSelect
                     value={convertOrderModal.warehouseId}
-                    onChange={(e) =>
-                      setConvertOrderModal({ ...convertOrderModal, warehouseId: e.target.value })
+                    onChange={(val) =>
+                      setConvertOrderModal({ ...convertOrderModal, warehouseId: val })
                     }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-bold"
-                  >
-                    {(erpWarehouses.length > 0
+                    placeholder="انتخاب انبار مقصد..."
+                    searchPlaceholder="جستجوی انبار..."
+                    options={(erpWarehouses.length > 0
                       ? erpWarehouses
                       : [
                           { id: 'wh_raw', name: 'انبار مواد اولیه' },
                           { id: 'wh_finished', name: 'انبار محصول نهایی' },
                           { id: 'wh_pos', name: 'انبار فروش / فروشگاه' },
                         ]
-                    ).map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
+                    ).map((w) => ({ value: w.id, label: w.name }))}
+                  />
                 </div>
 
                 <div>

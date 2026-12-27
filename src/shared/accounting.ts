@@ -696,7 +696,10 @@ export function computeExpenseLineNet(line: {
   const discountAmount = Math.max(0, roundRial(line.discountAmount || 0));
   const taxAmount = Math.max(0, roundRial(line.taxAmount || 0));
   const ancillaryAmount = Math.max(0, roundRial(line.ancillaryAmount || 0));
-  const netAmount = Math.max(0, grossAmount - discountAmount + taxAmount + ancillaryAmount);
+  if (discountAmount > grossAmount + ancillaryAmount) {
+    throw new Error('مبلغ تخفیف ردیف هزینه نمی‌تواند از جمع مبلغ ناخالص و هزینه‌های جانبی بیشتر باشد.');
+  }
+  const netAmount = grossAmount - discountAmount + taxAmount + ancillaryAmount;
   return { grossAmount, discountAmount, taxAmount, ancillaryAmount, netAmount };
 }
 

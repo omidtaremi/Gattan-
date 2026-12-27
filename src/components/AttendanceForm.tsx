@@ -6138,35 +6138,31 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
                         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 md:w-2/3">
                           <div className="flex-1">
-                            <select
+                            <SearchableSelect
+                              variant="dark"
                               value={selectedPId}
                               disabled={isMonthLocked}
-                              onChange={(e) => {
-                                const val = e.target.value;
+                              onChange={(val) => {
                                 setSelectedPersonnelMap(prev => ({
                                   ...prev,
                                   [code]: val
                                 }));
                               }}
-                              className={`w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-amber-500 font-sans ${isMonthLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-                            >
-                              <option value="">--- انتخاب پرسنل از پرونده پرسنلی دوره فعال (مرتب بر اساس کد تردد) ---</option>
-                              {matcherPersonnelList.length === 0 ? (
-                                <option value="" disabled>هیچ پرسنلی در پرونده پرسنلی این دوره تعریف نشده است</option>
-                              ) : (
-                                matcherPersonnelList.map(p => {
-                                  const fullName = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'بدون نام';
-                                  const rawAtt = getEmpAttCode(p);
-                                  const attCodeLabel = rawAtt ? `کد تردد: ${toPersianDigits(rawAtt)}` : 'فاقد کد تردد';
-                                  const empCodeLabel = p.employeeCode ? `کد پرسنلی: ${toPersianDigits(p.employeeCode)}` : '';
-                                  return (
-                                    <option key={p.id} value={p.id}>
-                                      {attCodeLabel} — {fullName}{empCodeLabel ? ` [${empCodeLabel}]` : ''}
-                                    </option>
-                                  );
-                                })
-                              )}
-                            </select>
+                              placeholder="--- انتخاب پرسنل از پرونده پرسنلی دوره فعال ---"
+                              searchPlaceholder="جستجوی نام، کد تردد یا کد پرسنلی..."
+                              emptyText="هیچ پرسنلی در پرونده پرسنلی این دوره تعریف نشده است"
+                              options={matcherPersonnelList.map(p => {
+                                const fullName = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'بدون نام';
+                                const rawAtt = getEmpAttCode(p);
+                                const attCodeLabel = rawAtt ? `کد تردد: ${toPersianDigits(rawAtt)}` : 'فاقد کد تردد';
+                                const empCodeLabel = p.employeeCode ? `کد پرسنلی: ${toPersianDigits(p.employeeCode)}` : '';
+                                return {
+                                  value: p.id,
+                                  label: `${attCodeLabel} — ${fullName}${empCodeLabel ? ` [${empCodeLabel}]` : ''}`,
+                                  searchText: `${fullName} ${rawAtt || ''} ${p.employeeCode || ''}`,
+                                };
+                              })}
+                            />
                           </div>
 
                           <button
@@ -6257,13 +6253,14 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
               <div className="flex items-center gap-2">
                 <label className="text-xs font-bold text-slate-300 whitespace-nowrap">تفکیک پرسنل:</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={mismatchEmployeeFilter}
-                  onChange={(e) => setMismatchEmployeeFilter(e.target.value)}
-                  className="w-full sm:w-64 px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:border-rose-500 font-sans cursor-pointer transition-all"
-                >
-                  <option value="all">همه پرسنل</option>
-                  {(() => {
+                  onChange={(val) => setMismatchEmployeeFilter(val || 'all')}
+                  placeholder="همه پرسنل"
+                  searchPlaceholder="جستجوی پرسنل..."
+                  className="w-full sm:w-64"
+                  options={(() => {
                     const activeByEmp = new Map<string, number>();
                     const anomalyByEmp = new Map<string, number>();
                     const approvedByEmp = new Map<string, number>();
@@ -6289,27 +6286,28 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                       }
                     });
 
-                    return Array.from(empCandidates.values())
+                    const empOpts = Array.from(empCandidates.values())
                       .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || '', 'fa'))
-                      .map(emp => {
+                      .flatMap(emp => {
                         const activeCount = activeByEmp.get(emp.id) || 0;
                         const anomalyCount = anomalyByEmp.get(emp.id) || 0;
                         const approvedCount = approvedByEmp.get(emp.id) || 0;
-                        if (activeCount === 0 && anomalyCount === 0 && approvedCount === 0) return null;
+                        if (activeCount === 0 && anomalyCount === 0 && approvedCount === 0) return [];
 
                         const parts: string[] = [];
                         if (activeCount > 0) parts.push(`${toPersianDigits(activeCount)} عدم تطابق`);
                         if (anomalyCount > 0) parts.push(`${toPersianDigits(anomalyCount)} بدون شیفت/تاخیر/غیرمجاز`);
                         if (approvedCount > 0) parts.push(`${toPersianDigits(approvedCount)} تایید شده`);
 
-                        return (
-                          <option key={emp.id} value={emp.id}>
-                            {emp.fullName} ({toPersianDigits(emp.attendanceCode || emp.employeeCode)}) - {parts.join(' | ')}
-                          </option>
-                        );
+                        return [{
+                          value: emp.id,
+                          label: `${emp.fullName} (${toPersianDigits(emp.attendanceCode || emp.employeeCode)}) - ${parts.join(' | ')}`,
+                          searchText: `${emp.fullName} ${emp.attendanceCode || ''} ${emp.employeeCode || ''}`,
+                        }];
                       });
+                    return [{ value: 'all', label: 'همه پرسنل' }, ...empOpts];
                   })()}
-                </select>
+                />
               </div>
             </div>
           </div>
@@ -6726,26 +6724,28 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                                               const authorizedSections = periodProductionSections.filter(sec => empCapabilities.includes(sec.id));
                                               const authorizedShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && empCapabilities.includes(sh.id));
                                               return (
-                                                <select
+                                                <SearchableSelect
+                                                  variant="dark"
                                                   value={draftShifts[recordKey] !== undefined ? draftShifts[recordKey] : mismatch.currentSectionId}
                                                   disabled={isMonthLocked}
-                                                  onChange={(e) => setDraftShifts({ ...draftShifts, [recordKey]: e.target.value })}
-                                                  className={`flex-1 px-2 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-[11px] text-slate-200 focus:outline-none focus:border-rose-500 font-sans transition-all ${
-                                                    isMonthLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-                                                  }`}
-                                                >
-                                                  <option value="none">بدون شیفت</option>
-                                                  {authorizedSections.map(sec => (
-                                                    <option key={sec.id} value={sec.id}>
-                                                      {sec.name} ({toPersianDigits(sec.startTime)} الی {toPersianDigits(sec.endTime)})
-                                                    </option>
-                                                  ))}
-                                                  {authorizedShifts.map(sh => (
-                                                    <option key={sh.id} value={sh.id}>
-                                                      {sh.name} ({toPersianDigits(sh.startTime)} الی {toPersianDigits(sh.endTime)})
-                                                    </option>
-                                                  ))}
-                                                </select>
+                                                  onChange={(val) => setDraftShifts({ ...draftShifts, [recordKey]: val || 'none' })}
+                                                  placeholder="انتخاب شیفت..."
+                                                  searchPlaceholder="جستجوی شیفت..."
+                                                  className="flex-1 min-w-[160px]"
+                                                  options={[
+                                                    { value: 'none', label: 'بدون شیفت' },
+                                                    ...authorizedSections.map(sec => ({
+                                                      value: sec.id,
+                                                      label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
+                                                      searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+                                                    })),
+                                                    ...authorizedShifts.map(sh => ({
+                                                      value: sh.id,
+                                                      label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
+                                                      searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
+                                                    })),
+                                                  ]}
+                                                />
                                               );
                                             })()}
                                           </div>
@@ -6886,38 +6886,36 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
               <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-xl">
                 <label className="text-xs font-bold text-slate-300 whitespace-nowrap">انتخاب پرسنل:</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={inspectEmployeeId}
-                  onChange={(e) => setInspectEmployeeId(e.target.value)}
-                  className="bg-transparent text-xs text-white focus:outline-none font-sans cursor-pointer min-w-[190px]"
-                >
-                  {personnelWithCirculation.length > 0 && (
-                    <optgroup label="دارای گردش (کارکرد در این ماه)">
-                      {personnelWithCirculation.map(p => {
-                        const name = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'نامشخص';
-                        const code = p.attendanceCode ? ` (کد تردد: ${toPersianDigits(p.attendanceCode)})` : '';
-                        return (
-                          <option key={p.id} value={p.id} className="bg-slate-900 text-white">
-                            {name} {code}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  )}
-                  {personnelWithoutCirculation.length > 0 && (
-                    <optgroup label="بدون گردش (بدون کارکرد در این ماه)">
-                      {personnelWithoutCirculation.map(p => {
-                        const name = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'نامشخص';
-                        const code = p.attendanceCode ? ` (کد تردد: ${toPersianDigits(p.attendanceCode)})` : '';
-                        return (
-                          <option key={p.id} value={p.id} className="bg-slate-900 text-white">
-                            {name} {code}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  )}
-                </select>
+                  onChange={(val) => { if (val) setInspectEmployeeId(val); }}
+                  placeholder="انتخاب پرسنل..."
+                  searchPlaceholder="جستجوی نام یا کد تردد..."
+                  className="min-w-[220px]"
+                  options={[
+                    ...personnelWithCirculation.map(p => {
+                      const name = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'نامشخص';
+                      const code = p.attendanceCode ? ` (کد تردد: ${toPersianDigits(p.attendanceCode)})` : '';
+                      return {
+                        value: p.id,
+                        label: `${name}${code}`,
+                        subLabel: 'دارای گردش در این ماه',
+                        searchText: `${name} ${p.attendanceCode || ''} ${p.employeeCode || ''}`,
+                      };
+                    }),
+                    ...personnelWithoutCirculation.map(p => {
+                      const name = p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim() || 'نامشخص';
+                      const code = p.attendanceCode ? ` (کد تردد: ${toPersianDigits(p.attendanceCode)})` : '';
+                      return {
+                        value: p.id,
+                        label: `${name}${code}`,
+                        subLabel: 'بدون گردش در این ماه',
+                        searchText: `${name} ${p.attendanceCode || ''} ${p.employeeCode || ''}`,
+                      };
+                    }),
+                  ]}
+                />
               </div>
 
               <button
@@ -7325,26 +7323,28 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                             const authorizedSections = periodProductionSections.filter(sec => empCapabilities.includes(sec.id));
                             const authorizedShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && empCapabilities.includes(sh.id));
                             return (
-                              <select
+                              <SearchableSelect
+                                variant="dark"
                                 value={currentSectionId}
                                 disabled={isMonthLocked}
-                                onChange={(e) => handleUpdateShiftForDay(inspectionDetails.employee, day.weekday, e.target.value, day.dateStr)}
-                                className={`px-2 py-1 bg-slate-900 border border-slate-800 rounded-lg text-[11px] text-slate-200 focus:outline-none focus:border-rose-500 font-sans transition-all ${
-                                  isMonthLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-                                }`}
-                              >
-                                <option value="none">بدون شیفت</option>
-                                {authorizedSections.map(sec => (
-                                  <option key={sec.id} value={sec.id}>
-                                    {sec.name} ({toPersianDigits(sec.startTime)} الی {toPersianDigits(sec.endTime)})
-                                  </option>
-                                ))}
-                                {authorizedShifts.map(sh => (
-                                  <option key={sh.id} value={sh.id}>
-                                    {sh.name} ({toPersianDigits(sh.startTime)} الی {toPersianDigits(sh.endTime)})
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={(val) => handleUpdateShiftForDay(inspectionDetails.employee, day.weekday, val || 'none', day.dateStr)}
+                                placeholder="انتخاب شیفت..."
+                                searchPlaceholder="جستجوی شیفت..."
+                                className="min-w-[160px]"
+                                options={[
+                                  { value: 'none', label: 'بدون شیفت' },
+                                  ...authorizedSections.map(sec => ({
+                                    value: sec.id,
+                                    label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
+                                    searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+                                  })),
+                                  ...authorizedShifts.map(sh => ({
+                                    value: sh.id,
+                                    label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
+                                    searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
+                                  })),
+                                ]}
+                              />
                             );
                           })()}
                         </td>
@@ -7732,20 +7732,19 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             <div className="flex flex-wrap items-center gap-2 justify-end">
               <div className="flex items-center gap-1.5 border border-slate-800 bg-slate-950/70 rounded-lg px-2 py-1" title="انتخاب ساعت کاری یک بخش جهت محاسبه خودکار تردد ناقص پرسنل فاقد بخش اختصاصی">
                 <span className="text-[10px] text-slate-400 font-bold">بخش محاسباتی (شیفت نامشخص):</span>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={fallbackSectionId}
-                  onChange={(e) => setFallbackSectionId(e.target.value)}
-                  className="bg-transparent text-white text-[11px] font-bold outline-none border-none focus:ring-0 cursor-pointer p-0"
-                >
-                  {(db.productionSections || []).map(sec => (
-                    <option key={sec.id} value={sec.id} className="bg-slate-900 text-white">
-                      {sec.name} ({toPersianDigits(sec.startTime)} - {toPersianDigits(sec.endTime)})
-                    </option>
-                  ))}
-                  {(db.productionSections || []).length === 0 && (
-                    <option value="" className="bg-slate-900 text-white">هیچ بخشی تعریف نشده</option>
-                  )}
-                </select>
+                  onChange={(val) => setFallbackSectionId(val)}
+                  placeholder="هیچ بخشی تعریف نشده"
+                  searchPlaceholder="جستجوی بخش..."
+                  className="min-w-[180px]"
+                  options={(db.productionSections || []).map(sec => ({
+                    value: sec.id,
+                    label: `${sec.name} (${toPersianDigits(sec.startTime)} - ${toPersianDigits(sec.endTime)})`,
+                    searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+                  }))}
+                />
               </div>
               <button
                 type="button"
@@ -8049,20 +8048,23 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                           </td>
                           <td className="px-4 py-3 text-center">
                             <div className="flex flex-col items-center gap-1.5 max-w-[190px] mx-auto">
-                              <select
+                              <SearchableSelect
+                                variant="dark"
                                 value={item.selectedSectionId || 'fallback'}
                                 disabled={isMonthLocked}
-                                onChange={(e) => handleReportSectionChange(item.id, e.target.value)}
-                                className={`w-full bg-slate-900 border border-slate-800 rounded px-1.5 py-1 text-[10px] text-white focus:outline-none focus:border-rose-500 font-sans transition-colors ${isMonthLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-                              >
-                                <option value="fallback">بخش پیش‌فرض / محاسباتی</option>
-                                <option value="none">بدون بخش (مرخصی/تعطیل)</option>
-                                {(db.productionSections || []).map(sec => (
-                                  <option key={sec.id} value={sec.id}>
-                                    {sec.name} ({toPersianDigits(sec.startTime)} - {toPersianDigits(sec.endTime)})
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={(val) => handleReportSectionChange(item.id, val || 'fallback')}
+                                placeholder="بخش پیش‌فرض / محاسباتی"
+                                searchPlaceholder="جستجوی بخش..."
+                                options={[
+                                  { value: 'fallback', label: 'بخش پیش‌فرض / محاسباتی' },
+                                  { value: 'none', label: 'بدون بخش (مرخصی/تعطیل)' },
+                                  ...(db.productionSections || []).map(sec => ({
+                                    value: sec.id,
+                                    label: `${sec.name} (${toPersianDigits(sec.startTime)} - ${toPersianDigits(sec.endTime)})`,
+                                    searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+                                  })),
+                                ]}
+                              />
                               <span className="text-[9px] text-slate-400 block font-sans font-medium text-center">
                                 {toPersianDigits(item.shiftTimes)}
                               </span>

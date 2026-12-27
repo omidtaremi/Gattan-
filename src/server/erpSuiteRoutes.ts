@@ -272,19 +272,64 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
     '/api/erp-suite/doc-sequences/next',
     deps.requireAuth,
     deps.requireBranchAccess,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-      const user = req.authUser;
-      if (!user || !user.isActive || (!user.permissions?.length)) {
-        res.status(403).json({ ok: false, error: 'دسترسی به تخصیص شماره سند مجاز نیست.' });
-        return;
-      }
-      next();
-    },
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const user = req.authUser;
+        if (!user || !user.isActive) {
+          res.status(403).json({ ok: false, error: 'دسترسی به تخصیص شماره سند مجاز نیست.' });
+          return;
+        }
         const docType = String(req.body?.docType || '').trim();
         if (!docType) {
           res.status(400).json({ ok: false, error: 'نوع سند (docType) الزامی است.' });
+          return;
+        }
+        const allowedTabsByDocType: Record<string, string[]> = {
+          sale_invoice: ['pos', 'sales', 'sepidar_pos'],
+          online_order: ['online_store', 'sales', 'pos'],
+          customer_order: ['sales', 'customer_orders', 'production'],
+          purchase_invoice: ['items', 'procurement', 'suppliers'],
+          purchase_receipt: ['items', 'procurement', 'suppliers'],
+          procurement_order: ['procurement', 'items', 'suppliers'],
+          inventory_issue: ['items', 'production', 'procurement'],
+          warehouse_transfer: ['items', 'procurement'],
+          production_order: ['production', 'items'],
+          production_receipt: ['production', 'items'],
+          daily_production_order: ['production'],
+          stock_count: ['items', 'production'],
+          stock_count_audit: ['items', 'production'],
+          waste_surplus: ['items', 'production', 'pos'],
+          waste_sale_invoice: ['items', 'sales', 'production'],
+          journal_voucher: ['accounting'],
+          expense_voucher: ['accounting', 'treasury'],
+          monthly_cogs_closeout: ['accounting', 'cogs'],
+          treasury_receipt: ['treasury', 'pos', 'sales'],
+          treasury_payment: ['treasury', 'suppliers', 'procurement'],
+          treasury_barter: ['treasury'],
+          treasury_barter_contract: ['treasury'],
+          treasury_settlement: ['treasury', 'sales', 'suppliers'],
+          treasury_shift_closeout: ['treasury', 'pos'],
+          treasury_cash_drawer: ['treasury', 'pos'],
+          treasury_cashier: ['treasury', 'pos'],
+          personnel_code: ['payroll', 'attendance', 'personnel'],
+          personnel_settlement: ['payroll', 'treasury'],
+          item_catalog: ['items', 'procurement'],
+          product_catalog: ['items', 'sales', 'pos', 'digital_menu'],
+          customer_profile: ['customers', 'sales', 'pos'],
+          supplier_profile: ['suppliers', 'procurement'],
+        };
+        const tabs = allowedTabsByDocType[docType];
+        if (!tabs) {
+          res.status(400).json({ ok: false, error: 'نوع سند (docType) نامعتبر است.' });
+          return;
+        }
+        const authorized =
+          isAdminUser(user) ||
+          canApproveAccountingVouchers(user) ||
+          (tabs.includes('accounting') && canAccessAccountingModule(user)) ||
+          tabs.some((tab) => canAccessTab(user, tab as any));
+        if (!authorized) {
+          res.status(403).json({ ok: false, error: 'شما مجوز تخصیص شماره برای این نوع سند را ندارید.' });
           return;
         }
         const minFloor = Number(req.body?.minFloor || 0);

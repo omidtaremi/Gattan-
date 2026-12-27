@@ -1868,24 +1868,27 @@ export default function DigitalMenuAdmin({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={config.appearance.sourcePeriodId}
-                onChange={(e) =>
+                onChange={(val) =>
                   updateConfig((prev) => ({
                     ...prev,
-                    appearance: { ...prev.appearance, sourcePeriodId: e.target.value },
+                    appearance: { ...prev.appearance, sourcePeriodId: val },
                   }))
                 }
-                className="px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-slate-950 text-xs font-bold text-slate-100"
-              >
-                <option value="">خودکار (قفل دوره غیرفعال)</option>
-                {(db.periods || []).map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {p.id === activePeriodId ? ' (دوره فعلی)' : ''}
-                  </option>
-                ))}
-              </select>
+                placeholder="خودکار (قفل دوره غیرفعال)"
+                searchPlaceholder="جستجوی دوره مالی..."
+                className="min-w-[200px]"
+                options={[
+                  { value: '', label: 'خودکار (قفل دوره غیرفعال)' },
+                  ...(db.periods || []).map((p) => ({
+                    value: p.id,
+                    label: `${p.name}${p.id === activePeriodId ? ' (دوره فعلی)' : ''}`,
+                    searchText: p.name,
+                  })),
+                ]}
+              />
               {config.appearance.sourcePeriodId !== activePeriodId && activePeriodId && (
                 <button
                   type="button"
@@ -2173,18 +2176,20 @@ export default function DigitalMenuAdmin({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-              <select
+              <SearchableSelect
                 value={newCatParentId}
-                onChange={(e) => setNewCatParentId(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-              >
-                <option value="">سطح ۱: دسته اصلی جدید</option>
-                {mainCategories.map((mc) => (
-                  <option key={mc.id} value={mc.id}>
-                    زیر‌دسته برای: {mc.nameFa}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setNewCatParentId(val)}
+                placeholder="سطح ۱: دسته اصلی جدید"
+                searchPlaceholder="جستجوی دسته اصلی..."
+                options={[
+                  { value: '', label: 'سطح ۱: دسته اصلی جدید' },
+                  ...mainCategories.map((mc) => ({
+                    value: mc.id,
+                    label: `زیر‌دسته برای: ${mc.nameFa}`,
+                    searchText: mc.nameFa,
+                  })),
+                ]}
+              />
               <input
                 type="text"
                 value={newCatNameFa}
@@ -4531,24 +4536,22 @@ export default function DigitalMenuAdmin({
                 <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
                   دوره مالی مرجع منوی آنلاین و فروش آنلاین (قفل در سایر دوره‌ها)
                 </label>
-                <select
+                <SearchableSelect
                   value={config.appearance.sourcePeriodId}
                   disabled={isPeriodLockedForMenu}
-                  onChange={(e) =>
+                  onChange={(val) =>
                     updateConfig((prev) => ({
                       ...prev,
-                      appearance: { ...prev.appearance, sourcePeriodId: e.target.value },
+                      appearance: { ...prev.appearance, sourcePeriodId: val },
                     }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold disabled:opacity-60 disabled:cursor-not-allowed"
-                >
-                  <option value="">خودکار (آخرین دوره فعال دارای محصول)</option>
-                  {(db.periods || []).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  placeholder="خودکار (آخرین دوره فعال دارای محصول)"
+                  searchPlaceholder="جستجوی دوره مالی..."
+                  options={[
+                    { value: '', label: 'خودکار (آخرین دوره فعال دارای محصول)' },
+                    ...(db.periods || []).map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                />
               </div>
             </div>
 
@@ -5250,49 +5253,47 @@ export default function DigitalMenuAdmin({
               </p>
 
               {isTargetSub ? (
-                <select
+                <SearchableSelect
                   value={reassignCategoryId}
-                  onChange={(e) => setReassignCategoryId(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                >
-                  <option value="__keep_parent__">
-                    حفظ محصولات در دسته اصلی «{parentMain?.nameFa || ''}» بدون زیر‌دسته
-                  </option>
-                  {mainCategories.map((mc) => {
-                    const subs = (subcategoriesByParent.get(mc.id) || []).filter(
-                      (s) => s.id !== deleteCategoryTarget.id
-                    );
-                    return (
-                      <React.Fragment key={mc.id}>
-                        <option value={`main:${mc.id}`}>
-                          انتقال به دسته اصلی: {mc.nameFa}
-                        </option>
-                        {subs.map((s) => (
-                          <option key={s.id} value={`sub:${s.id}`}>
-                            انتقال به زیر‌دسته: {mc.nameFa} › {s.nameFa}
-                          </option>
-                        ))}
-                      </React.Fragment>
-                    );
-                  })}
-                  <option value="">بدون دسته‌بندی (مخفی تا انتساب مجدد)</option>
-                </select>
+                  onChange={(val) => setReassignCategoryId(val)}
+                  placeholder="بدون دسته‌بندی (مخفی تا انتساب مجدد)"
+                  searchPlaceholder="جستجوی دسته یا زیر‌دسته..."
+                  options={[
+                    { value: '__keep_parent__', label: `حفظ محصولات در دسته اصلی «${parentMain?.nameFa || ''}» بدون زیر‌دسته` },
+                    ...mainCategories.flatMap((mc) => {
+                      const subs = (subcategoriesByParent.get(mc.id) || []).filter(
+                        (s) => s.id !== deleteCategoryTarget.id
+                      );
+                      return [
+                        { value: `main:${mc.id}`, label: `انتقال به دسته اصلی: ${mc.nameFa}`, searchText: mc.nameFa },
+                        ...subs.map((s) => ({
+                          value: `sub:${s.id}`,
+                          label: `انتقال به زیر‌دسته: ${mc.nameFa} › ${s.nameFa}`,
+                          searchText: `${mc.nameFa} ${s.nameFa}`,
+                        })),
+                      ];
+                    }),
+                    { value: '', label: 'بدون دسته‌بندی (مخفی تا انتساب مجدد)' },
+                  ]}
+                />
               ) : (
                 <div className="space-y-3">
-                  <select
+                  <SearchableSelect
                     value={reassignCategoryId}
-                    onChange={(e) => setReassignCategoryId(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                  >
-                    <option value="">بدون دسته‌بندی (مخفی تا انتساب مجدد)</option>
-                    {mainCategories
-                      .filter((c) => c.id !== deleteCategoryTarget.id)
-                      .map((c) => (
-                        <option key={c.id} value={c.id}>
-                          انتقال محصولات به دسته اصلی: {c.nameFa}
-                        </option>
-                      ))}
-                  </select>
+                    onChange={(val) => setReassignCategoryId(val)}
+                    placeholder="بدون دسته‌بندی (مخفی تا انتساب مجدد)"
+                    searchPlaceholder="جستجوی دسته اصلی..."
+                    options={[
+                      { value: '', label: 'بدون دسته‌بندی (مخفی تا انتساب مجدد)' },
+                      ...mainCategories
+                        .filter((c) => c.id !== deleteCategoryTarget.id)
+                        .map((c) => ({
+                          value: c.id,
+                          label: `انتقال محصولات به دسته اصلی: ${c.nameFa}`,
+                          searchText: c.nameFa,
+                        })),
+                    ]}
+                  />
 
                   {childSubs.length > 0 && reassignCategoryId && (
                     <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer bg-slate-50 dark:bg-zinc-900/60 p-3 rounded-xl border border-slate-200 dark:border-zinc-800">

@@ -381,11 +381,12 @@ export const fetchInventoryMovements = (
 export const fetchInventoryBalances = (
   periodId: string,
   branchId?: string,
-  filters?: { warehouseId?: string; itemKind?: 'item' | 'product'; onlyNegative?: boolean }
+  filters?: { warehouseId?: string; itemKind?: 'item' | 'product'; onlyNegative?: boolean },
+  reqOptions?: { signal?: AbortSignal }
 ) =>
   opsFetch<{ ok: true; rows: InventoryBalanceRow[]; totalInventoryValueRial: number; negativeCount: number; totalMovements: number }>(
     `/api/erp-ops/inventory/balances${qs({ periodId, ...filters })}`,
-    undefined,
+    reqOptions?.signal ? { signal: reqOptions.signal } : undefined,
     branchId
   );
 

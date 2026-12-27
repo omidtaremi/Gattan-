@@ -15,6 +15,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RialInput } from './ui/RialInput';
+import SearchableSelect from './SearchableSelect';
 import {
   ShoppingCart,
   Barcode,
@@ -492,10 +493,15 @@ export default function PosManagement({
           return;
         }
         try {
-          const balRes = await fetchInventoryBalances(activePeriodId, activeBranchId, {
-            warehouseId: whId,
-            itemKind: 'product',
-          });
+          const balRes = await fetchInventoryBalances(
+            activePeriodId,
+            activeBranchId,
+            {
+              warehouseId: whId,
+              itemKind: 'product',
+            },
+            { signal: controller.signal }
+          );
           if (controller.signal.aborted || checkoutExtrasAbortRef.current !== controller) return;
           const sm = new Map<string, number>();
           const cm = new Map<string, number>();
@@ -513,7 +519,7 @@ export default function PosManagement({
       })(),
       (async () => {
         try {
-          const txRes = await fetchTaxSummary(activePeriodId, activeBranchId);
+          const txRes = await fetchTaxSummary(activePeriodId, activeBranchId, { signal: controller.signal });
           if (controller.signal.aborted || checkoutExtrasAbortRef.current !== controller) return;
           setTaxSettings({
             isApproved: Boolean(txRes.settings?.isApproved),
@@ -694,38 +700,38 @@ export default function PosManagement({
 
   // Global search across ALL products whenever cashier types in barcode/search box
   const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     if (!q) return configuredBestSellers;
     return rankedProducts.filter(
       (p) =>
-        p.name.toLowerCase().includes(q) ||
-        String(p.code || '').toLowerCase().includes(q) ||
-        String(p.barcode || '').toLowerCase().includes(q)
+        matchPersianString(p.name, q) ||
+        matchPersianString(p.code, q) ||
+        matchPersianString(p.barcode, q)
     );
   }, [rankedProducts, configuredBestSellers, searchQuery]);
 
   // Products available for assignment inside the Best-Seller Layout Modal (flat list, no department/category split)
   const modalPickerProducts = useMemo(() => {
-    const q = slotPickerQuery.trim().toLowerCase();
+    const q = slotPickerQuery.trim();
     return rankedProducts.filter((p) => {
       if (!q) return true;
       return (
-        p.name.toLowerCase().includes(q) ||
-        String(p.code || '').toLowerCase().includes(q) ||
-        String(p.barcode || '').toLowerCase().includes(q)
+        matchPersianString(p.name, q) ||
+        matchPersianString(p.code, q) ||
+        matchPersianString(p.barcode, q)
       );
     });
   }, [rankedProducts, slotPickerQuery]);
 
   const mobileSearchSuggestions = useMemo(() => {
-    const q = mobileSearchQuery.trim().toLowerCase();
+    const q = mobileSearchQuery.trim();
     if (!q) return [];
     return rankedProducts
       .filter(
         (p) =>
-          p.name.toLowerCase().includes(q) ||
-          String(p.code || '').toLowerCase().includes(q) ||
-          String(p.barcode || '').toLowerCase().includes(q)
+          matchPersianString(p.name, q) ||
+          matchPersianString(p.code, q) ||
+          matchPersianString(p.barcode, q)
       )
       .slice(0, 8);
   }, [rankedProducts, mobileSearchQuery]);
@@ -2081,18 +2087,22 @@ export default function PosManagement({
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
-                  <select
+                  <SearchableSelect
+                    variant="dark"
+                    className="flex-1 min-w-[200px]"
                     value={customerId}
-                    onChange={(e) => setCustomerId(e.target.value)}
-                    className="flex-1 min-w-[180px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
-                  >
-                    <option value="">-- انتخاب مشتری تعریف‌شده --</option>
-                    {(db.customers || []).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.creditLimit ? `(سقف: ${formatWithCommas(c.creditLimit)})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setCustomerId}
+                    placeholder="-- انتخاب مشتری تعریف‌شده --"
+                    searchPlaceholder="جستجوی نام یا موبایل مشتری..."
+                    options={[
+                      { value: '', label: '-- انتخاب مشتری تعریف‌شده --' },
+                      ...(db.customers || []).map((c) => ({
+                        value: c.id,
+                        label: `${c.name}${c.creditLimit ? ` (سقف: ${formatWithCommas(c.creditLimit)})` : ''}`,
+                        searchText: `${c.name} ${c.phone || ''}`,
+                      })),
+                    ]}
+                  />
                   {selectedCustomer && (
                     <div className="flex items-center gap-3 text-[11px] tabular-nums">
                       <span className="text-slate-400">
@@ -3154,79 +3164,80 @@ export default function PosManagement({
                       {p.method === 'pos' && (
                         <>
                           <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">دستگاه کارت‌خوان</label>
-                          <select
+                          <SearchableSelect
                             value={p.posTerminalId || ''}
-                            onChange={(e) => {
-                              const term = (db.posTerminals || []).find((t) => t.id === e.target.value);
+                            onChange={(val) => {
+                              const term = (db.posTerminals || []).find((t) => t.id === val);
                               setPayEntries((prev) =>
                                 prev.map((x, i) =>
                                   i === idx
                                     ? {
                                         ...x,
-                                        posTerminalId: e.target.value || undefined,
-                                        posTerminalName: term ? `${term.pspName} (${term.terminalId})` : e.target.value,
+                                        posTerminalId: val || undefined,
+                                        posTerminalName: term ? `${term.pspName} (${term.terminalId})` : val,
                                         bankAccountId: term?.bankAccountId || x.bankAccountId,
                                       }
                                     : x
                                 )
                               );
                             }}
-                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
-                          >
-                            <option value="">-- انتخاب پوز --</option>
-                            {(db.posTerminals || []).map((t) => (
-                              <option key={t.id} value={t.id}>
-                                {t.pspName} ({t.terminalId})
-                              </option>
-                            ))}
-                          </select>
+                            placeholder="-- انتخاب پوز --"
+                            searchPlaceholder="جستجوی نام PSP یا شماره پایانه..."
+                            options={[
+                              { value: '', label: '-- انتخاب پوز --' },
+                              ...(db.posTerminals || []).map((t) => ({
+                                value: t.id,
+                                label: `${t.pspName} (${t.terminalId})`,
+                              })),
+                            ]}
+                          />
                         </>
                       )}
 
                       {p.method === 'cash' && (
                         <>
                           <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">صندوق نقدی</label>
-                          <select
+                          <SearchableSelect
                             value={p.cashDrawerId || openShift?.cashDrawerId || db.cashDrawers?.[0]?.id || ''}
-                            onChange={(e) =>
+                            onChange={(val) =>
                               setPayEntries((prev) =>
-                                prev.map((x, i) => (i === idx ? { ...x, cashDrawerId: e.target.value || undefined } : x))
+                                prev.map((x, i) => (i === idx ? { ...x, cashDrawerId: val || undefined } : x))
                               )
                             }
-                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
-                          >
-                            {(db.cashDrawers || []).length === 0 ? (
-                              <option value="main-drawer">صندوق اصلی فروشگاه</option>
-                            ) : (
-                              (db.cashDrawers || []).map((d) => (
-                                <option key={d.id} value={d.id}>
-                                  {d.name} ({d.code})
-                                </option>
-                              ))
-                            )}
-                          </select>
+                            placeholder="انتخاب صندوق..."
+                            searchPlaceholder="جستجوی صندوق..."
+                            options={
+                              (db.cashDrawers || []).length === 0
+                                ? [{ value: 'main-drawer', label: 'صندوق اصلی فروشگاه' }]
+                                : (db.cashDrawers || []).map((d) => ({
+                                    value: d.id,
+                                    label: `${d.name} (${d.code})`,
+                                  }))
+                            }
+                          />
                         </>
                       )}
 
                       {p.method === 'bank_transfer' && (
                         <>
                           <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">حساب بانکی مقصد</label>
-                          <select
+                          <SearchableSelect
                             value={p.bankAccountId || ''}
-                            onChange={(e) =>
+                            onChange={(val) =>
                               setPayEntries((prev) =>
-                                prev.map((x, i) => (i === idx ? { ...x, bankAccountId: e.target.value || undefined } : x))
+                                prev.map((x, i) => (i === idx ? { ...x, bankAccountId: val || undefined } : x))
                               )
                             }
-                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
-                          >
-                            <option value="">-- انتخاب حساب بانکی --</option>
-                            {(db.bankAccounts || []).map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.bankName} - {b.accountNo}
-                              </option>
-                            ))}
-                          </select>
+                            placeholder="-- انتخاب حساب بانکی --"
+                            searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                            options={[
+                              { value: '', label: '-- انتخاب حساب بانکی --' },
+                              ...(db.bankAccounts || []).map((b) => ({
+                                value: b.id,
+                                label: `${b.bankName} - ${b.accountNo}`,
+                              })),
+                            ]}
+                          />
                         </>
                       )}
 
@@ -3285,20 +3296,21 @@ export default function PosManagement({
                       </div>
                       <div>
                         <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">حساب بانکی واریز پوز</label>
-                        <select
+                        <SearchableSelect
                           value={p.bankAccountId || ''}
-                          onChange={(e) =>
-                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, bankAccountId: e.target.value || undefined } : x)))
+                          onChange={(val) =>
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, bankAccountId: val || undefined } : x)))
                           }
-                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white"
-                        >
-                          <option value="">(خودکار از تنظیمات دستگاه پوز)</option>
-                          {(db.bankAccounts || []).map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.bankName} - {b.accountNo}
-                            </option>
-                          ))}
-                        </select>
+                          placeholder="(خودکار از تنظیمات دستگاه پوز)"
+                          searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                          options={[
+                            { value: '', label: '(خودکار از تنظیمات دستگاه پوز)' },
+                            ...(db.bankAccounts || []).map((b) => ({
+                              value: b.id,
+                              label: `${b.bankName} - ${b.accountNo}`,
+                            })),
+                          ]}
+                        />
                       </div>
                     </div>
                   )}
@@ -3474,17 +3486,17 @@ export default function PosManagement({
           <div className="space-y-3 text-right text-xs" dir="rtl">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">صندوق</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={openDrawerId}
-                onChange={(e) => setOpenDrawerId(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
-              >
-                {(db.cashDrawers && db.cashDrawers.length > 0 ? db.cashDrawers : [{ id: 'main-drawer', name: 'صندوق اصلی' }]).map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setOpenDrawerId}
+                placeholder="انتخاب صندوق..."
+                searchPlaceholder="جستجوی صندوق..."
+                options={(db.cashDrawers && db.cashDrawers.length > 0
+                  ? db.cashDrawers
+                  : [{ id: 'main-drawer', name: 'صندوق اصلی' }]
+                ).map((d) => ({ value: d.id, label: d.name }))}
+              />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">تاریخ شیفت</label>
@@ -4118,25 +4130,27 @@ export default function PosManagement({
                   />
                 </div>
                 <div className="sm:col-span-5">
-                  <select
+                  <SearchableSelect
                     value={selectedLinkReceiptId}
-                    onChange={(e) => setSelectedLinkReceiptId(e.target.value)}
-                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
-                  >
-                    <option value="">-- انتخاب رسید دریافت خزانه‌داری --</option>
-                    {periodTreasuryReceipts
-                      .filter(
-                        (r) =>
-                          !detailReceiptSearch.trim() ||
-                          matchPersianString(`${r.receiptNo} ${r.counterpartyName} ${r.date} ${r.linkedInvoiceNo || ''}`, detailReceiptSearch)
-                      )
-                      .slice(0, 80)
-                      .map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.receiptNo} · {r.counterpartyName} · {toPersianDigits(r.date)} · {formatWithCommas(r.amount)} ریال
-                        </option>
-                      ))}
-                  </select>
+                    onChange={setSelectedLinkReceiptId}
+                    placeholder="-- انتخاب رسید دریافت خزانه‌داری --"
+                    searchPlaceholder="جستجوی شماره رسید، طرف حساب یا تاریخ..."
+                    options={[
+                      { value: '', label: '-- انتخاب رسید دریافت خزانه‌داری --' },
+                      ...periodTreasuryReceipts
+                        .filter(
+                          (r) =>
+                            !detailReceiptSearch.trim() ||
+                            matchPersianString(`${r.receiptNo} ${r.counterpartyName} ${r.date} ${r.linkedInvoiceNo || ''}`, detailReceiptSearch)
+                        )
+                        .slice(0, 150)
+                        .map((r) => ({
+                          value: r.id,
+                          label: `${r.receiptNo} · ${r.counterpartyName} · ${toPersianDigits(r.date)} · ${formatWithCommas(r.amount)} ریال`,
+                          searchText: `${r.receiptNo} ${r.counterpartyName} ${r.date} ${r.linkedInvoiceNo || ''}`,
+                        })),
+                    ]}
+                  />
                 </div>
                 <div className="sm:col-span-3 flex items-center gap-1.5">
                   <ErpButton
@@ -4184,19 +4198,17 @@ export default function PosManagement({
                       <>
                         <div className="space-y-1.5">
                           <label className="block text-[10.5px] text-slate-500 dark:text-slate-400">انبار خروج کالا</label>
-                          <select
+                          <SearchableSelect
                             value={detailWarehouseId}
-                            onChange={(e) => setDetailWarehouseId(e.target.value)}
-                            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-900 dark:text-white"
-                          >
-                            {(db.warehouses || []).length > 0 ? (
-                              (db.warehouses || []).map((w) => (
-                                <option key={w.id} value={w.id}>{w.name}</option>
-                              ))
-                            ) : (
-                              <option value="MAIN">انبار اصلی فروش</option>
-                            )}
-                          </select>
+                            onChange={setDetailWarehouseId}
+                            placeholder="انتخاب انبار..."
+                            searchPlaceholder="جستجوی انبار..."
+                            options={
+                              (db.warehouses || []).length > 0
+                                ? (db.warehouses || []).map((w) => ({ value: w.id, label: w.name }))
+                                : [{ value: 'MAIN', label: 'انبار اصلی فروش' }]
+                            }
+                          />
                           <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
                             <input
                               type="checkbox"

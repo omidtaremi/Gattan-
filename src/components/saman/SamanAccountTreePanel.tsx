@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
-import { toPersianDigits } from '../../utils/persianUtils';
+import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 import {
   fetchSamanAccountTree,
   fetchSamanKolGroupMappings,
@@ -115,13 +115,13 @@ export const SamanAccountTreePanel: React.FC<SamanAccountTreePanelProps> = ({ ac
 
   const filteredKols = useMemo<SamanAccountTreeKolNode[]>(() => {
     const all = data?.kols || [];
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     if (!q) return all;
 
     const result: SamanAccountTreeKolNode[] = [];
     for (const kol of all) {
       const kolMatch =
-        kol.kolCode.toLowerCase().includes(q) || kol.title.toLowerCase().includes(q);
+        matchPersianString(kol.kolCode, q) || matchPersianString(kol.title, q);
       if (kolMatch) {
         result.push(kol);
         continue;
@@ -129,16 +129,16 @@ export const SamanAccountTreePanel: React.FC<SamanAccountTreePanelProps> = ({ ac
       const matchedMoins = [];
       for (const moin of kol.moins) {
         const moinMatch =
-          moin.moinCode.toLowerCase().includes(q) || moin.title.toLowerCase().includes(q);
+          matchPersianString(moin.moinCode, q) || matchPersianString(moin.title, q);
         if (moinMatch) {
           matchedMoins.push(moin);
           continue;
         }
         const matchedTafs = moin.tafsilis.filter(
           (t) =>
-            t.tafsiliId.toLowerCase().includes(q) ||
-            (t.tafsiliCode || '').toLowerCase().includes(q) ||
-            t.title.toLowerCase().includes(q)
+            matchPersianString(t.tafsiliId, q) ||
+            matchPersianString(t.tafsiliCode, q) ||
+            matchPersianString(t.title, q)
         );
         if (matchedTafs.length > 0) {
           matchedMoins.push({ ...moin, tafsilis: matchedTafs });

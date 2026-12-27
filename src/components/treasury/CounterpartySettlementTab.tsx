@@ -15,6 +15,7 @@ import {
   getTodayJalali, getRelativeJalaliDate, isJalaliDateInRange, normalizeJalaliDate
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
+import SearchableSelect from '../SearchableSelect';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
 import {
   allocateNextDocNumber,
@@ -358,25 +359,27 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
                   انتخاب طرف حساب <span className="text-rose-400">*</span>
                 </label>
                 {partyType === 'customer' ? (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyId}
-                    onChange={(e) => handlePartySelect(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                    required
-                  >
-                    <option value="">-- انتخاب مشتری --</option>
-                    {customers.map(c => <option key={c.id} value={c.id}>{c.name} ({c.code})</option>)}
-                  </select>
+                    onChange={(val) => handlePartySelect(val)}
+                    placeholder="-- انتخاب مشتری --"
+                    searchPlaceholder="جستجوی نام یا کد مشتری..."
+                    options={customers.map(c => ({
+                      value: c.id,
+                      label: `${c.name} (${c.code})`,
+                      searchText: `${c.name} ${c.code}`,
+                    }))}
+                  />
                 ) : (
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={partyId}
-                    onChange={(e) => handlePartySelect(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                    required
-                  >
-                    <option value="">-- انتخاب تامین‌کننده --</option>
-                    {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
+                    onChange={(val) => handlePartySelect(val)}
+                    placeholder="-- انتخاب تامین‌کننده --"
+                    searchPlaceholder="جستجوی نام تامین‌کننده..."
+                    options={suppliers.map(s => ({ value: s.id, label: s.name }))}
+                  />
                 )}
               </div>
 
@@ -426,16 +429,18 @@ export default function CounterpartySettlementTab({ db, onUpdateDb, activePeriod
               {/* Bank Account Select */}
               <div className="space-y-1.5">
                 <label className="text-slate-300 font-bold">حساب بانکی مربوطه</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={bankAccountId}
-                  onChange={(e) => setBankAccountId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-white focus:border-cyan-500 outline-none transition-colors"
-                >
-                  <option value="">-- بدون حساب بانکی --</option>
-                  {bankAccounts.map(b => (
-                    <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setBankAccountId(val)}
+                  placeholder="-- بدون حساب بانکی --"
+                  searchPlaceholder="جستجوی بانک یا شماره حساب..."
+                  options={bankAccounts.map(b => ({
+                    value: b.id,
+                    label: `${b.bankName} - ${b.accountNo}`,
+                    searchText: `${b.bankName} ${b.accountNo}`,
+                  }))}
+                />
               </div>
 
               {/* Bank Transfer Ref */}

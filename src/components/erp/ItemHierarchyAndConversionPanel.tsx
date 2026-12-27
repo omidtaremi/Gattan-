@@ -13,6 +13,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from '../ui/RialInput';
+import SearchableSelect from '../SearchableSelect';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -59,6 +60,7 @@ import { fetchAccounts, saveAccount } from '../../services/accountingService';
 import { nextSimpleId } from '../../utils/simpleId';
 import {
   formatWithCommas,
+  matchPersianString,
   toEnglishDigits,
   toPersianDigits,
 } from '../../utils/persianUtils';
@@ -255,21 +257,21 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
   );
 
   const filteredParents = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     if (!q) return aggregatedParents;
     return aggregatedParents.filter((p) => {
       if (
-        p.parentItemName.toLowerCase().includes(q) ||
-        p.parentItemCode.toLowerCase().includes(q) ||
-        p.controlAccountId.toLowerCase().includes(q)
+        matchPersianString(p.parentItemName, q) ||
+        matchPersianString(p.parentItemCode, q) ||
+        matchPersianString(p.controlAccountId, q)
       ) {
         return true;
       }
       return p.breakdown.some(
         (b) =>
-          b.itemName.toLowerCase().includes(q) ||
-          b.itemCode.toLowerCase().includes(q) ||
-          String(b.samanAccountingCode || '').toLowerCase().includes(q)
+          matchPersianString(b.itemName, q) ||
+          matchPersianString(b.itemCode, q) ||
+          matchPersianString(b.samanAccountingCode, q)
       );
     });
   }, [aggregatedParents, search]);
@@ -523,14 +525,14 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
 
   // ==================== TAB 2: MULTI-ITEM GROUPING DERIVED VALUES ====================
   const groupEligibleList = useMemo(() => {
-    const q = groupSearch.trim().toLowerCase();
+    const q = groupSearch.trim();
     return parentEligibleItems.filter((it) => {
       if (!q) return true;
       return (
-        it.name.toLowerCase().includes(q) ||
-        it.code.toLowerCase().includes(q) ||
-        String(it.accountId || '').toLowerCase().includes(q) ||
-        normalizePrimaryUnit(it.unit).toLowerCase().includes(q)
+        matchPersianString(it.name, q) ||
+        matchPersianString(it.code, q) ||
+        matchPersianString(it.accountId, q) ||
+        matchPersianString(normalizePrimaryUnit(it.unit), q)
       );
     });
   }, [parentEligibleItems, groupSearch]);
@@ -1363,20 +1365,22 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <select
+        <SearchableSelect
           value={sortedCoaAccounts.some((a) => a.code === value) ? value : ''}
-          onChange={(e) => {
-            if (e.target.value) onChange(e.target.value);
+          onChange={(val) => {
+            if (val) onChange(val);
           }}
-          className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-        >
-          <option value="">-- انتخاب از کدینگ حسابداری ERP --</option>
-          {sortedCoaAccounts.map((acc) => (
-            <option key={acc.id} value={acc.code}>
-              {toPersianDigits(acc.code)} — {acc.title}
-            </option>
-          ))}
-        </select>
+          placeholder="-- انتخاب از کدینگ حسابداری ERP --"
+          searchPlaceholder="جستجوی کد یا عنوان حساب..."
+          options={[
+            { value: '', label: '-- انتخاب از کدینگ حسابداری ERP --' },
+            ...sortedCoaAccounts.map((acc) => ({
+              value: acc.code,
+              label: `${toPersianDigits(acc.code)} — ${acc.title}`,
+              searchText: `${acc.code} ${acc.title}`,
+            })),
+          ]}
+        />
         <input
           type="text"
           required
@@ -1395,20 +1399,23 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <div>
               <label className="block text-[10px] text-slate-300 mb-1">حساب والد (گروه / کل / معین)</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={quickCoaParentId}
-                onChange={(e) => setQuickCoaParentId(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-700 bg-slate-950 text-slate-100"
-              >
-                <option value="">بدون والد (حساب مستقل)</option>
-                {sortedCoaAccounts
-                  .filter((a) => a.level <= 3)
-                  .map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {toPersianDigits(a.code)} — {a.title}
-                    </option>
-                  ))}
-              </select>
+                onChange={setQuickCoaParentId}
+                placeholder="بدون والد (حساب مستقل)"
+                searchPlaceholder="جستجوی کد یا عنوان حساب..."
+                options={[
+                  { value: '', label: 'بدون والد (حساب مستقل)' },
+                  ...sortedCoaAccounts
+                    .filter((a) => a.level <= 3)
+                    .map((a) => ({
+                      value: a.id,
+                      label: `${toPersianDigits(a.code)} — ${a.title}`,
+                      searchText: `${a.code} ${a.title}`,
+                    })),
+                ]}
+              />
             </div>
             <div>
               <label className="block text-[10px] text-slate-300 mb-1">کد حساب جدید *</label>
@@ -2123,27 +2130,29 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">انتخاب کالا *</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={convItemId}
-                  onChange={(e) => {
-                    setConvItemId(e.target.value);
+                  onChange={(val) => {
+                    setConvItemId(val);
                     setConvTargetParentId('');
                   }}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-700 bg-slate-900 text-slate-100"
-                >
-                  <option value="">-- انتخاب کالا --</option>
-                  {periodItems
-                    .filter((i) => (convMode === 'to_sub_item' ? !isSubItem(i) : isSubItem(i)))
-                    .map((i) => {
-                      const kidCount = getSubItemsOf(periodItems, i.id).length;
-                      return (
-                        <option key={i.id} value={i.id}>
-                          {i.name} ({toPersianDigits(i.code)}) — {normalizePrimaryUnit(i.unit)}
-                          {kidCount > 0 ? ` [${toPersianDigits(kidCount)} زیرکالا]` : ''}
-                        </option>
-                      );
-                    })}
-                </select>
+                  placeholder="-- انتخاب کالا --"
+                  searchPlaceholder="جستجوی نام یا کد کالا..."
+                  options={[
+                    { value: '', label: '-- انتخاب کالا --' },
+                    ...periodItems
+                      .filter((i) => (convMode === 'to_sub_item' ? !isSubItem(i) : isSubItem(i)))
+                      .map((i) => {
+                        const kidCount = getSubItemsOf(periodItems, i.id).length;
+                        return {
+                          value: i.id,
+                          label: `${i.name} (${toPersianDigits(i.code)}) — ${normalizePrimaryUnit(i.unit)}${kidCount > 0 ? ` [${toPersianDigits(kidCount)} زیرکالا]` : ''}`,
+                          searchText: `${i.name} ${i.code}`,
+                        };
+                      }),
+                  ]}
+                />
               </div>
 
               {convMode === 'to_sub_item' && (
@@ -2151,30 +2160,32 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
                   <label className="block text-xs font-bold text-slate-300 mb-1">
                     کالای اصلی مقصد (فقط هم‌واحد) *
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={convTargetParentId}
-                    onChange={(e) => setConvTargetParentId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-700 bg-slate-900 text-slate-100"
-                  >
-                    <option value="">-- انتخاب کالای اصلی مقصد --</option>
-                    {parentEligibleItems
-                      .filter((p) => {
-                        if (p.id === convItemId) return false;
-                        if (selectedConvItem && normalizePrimaryUnit(p.unit) !== normalizePrimaryUnit(selectedConvItem.unit)) {
-                          return false;
-                        }
-                        return true;
-                      })
-                      .map((p) => {
-                        const kidCount = getSubItemsOf(periodItems, p.id).length;
-                        return (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({toPersianDigits(p.code)}) — {normalizePrimaryUnit(p.unit)}
-                            {kidCount > 0 ? ` (${toPersianDigits(kidCount)} زیرکالا)` : ''}
-                          </option>
-                        );
-                      })}
-                  </select>
+                    onChange={setConvTargetParentId}
+                    placeholder="-- انتخاب کالای اصلی مقصد --"
+                    searchPlaceholder="جستجوی نام یا کد کالای اصلی..."
+                    options={[
+                      { value: '', label: '-- انتخاب کالای اصلی مقصد --' },
+                      ...parentEligibleItems
+                        .filter((p) => {
+                          if (p.id === convItemId) return false;
+                          if (selectedConvItem && normalizePrimaryUnit(p.unit) !== normalizePrimaryUnit(selectedConvItem.unit)) {
+                            return false;
+                          }
+                          return true;
+                        })
+                        .map((p) => {
+                          const kidCount = getSubItemsOf(periodItems, p.id).length;
+                          return {
+                            value: p.id,
+                            label: `${p.name} (${toPersianDigits(p.code)}) — ${normalizePrimaryUnit(p.unit)}${kidCount > 0 ? ` (${toPersianDigits(kidCount)} زیرکالا)` : ''}`,
+                            searchText: `${p.name} ${p.code}`,
+                          };
+                        }),
+                    ]}
+                  />
                 </div>
               )}
             </div>
@@ -2505,23 +2516,24 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
                     ? 'کالای فعلی (تبدیل خودکار به زیرکالای اول بدون تغییر سوابق) *'
                     : 'کالای اصلی (مرجع فرمول و حساب کنترل) *'}
                 </label>
-                <select
-                  required
+                <SearchableSelect
                   value={subParentId}
-                  onChange={(e) => {
-                    setSubParentId(e.target.value);
-                    const picked = periodItems.find((p) => p.id === e.target.value);
+                  onChange={(val) => {
+                    setSubParentId(val);
+                    const picked = periodItems.find((p) => p.id === val);
                     if (picked) setSubUnit(normalizePrimaryUnit(picked.unit));
                   }}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="">-- انتخاب کالای اصلی --</option>
-                  {parentEligibleItems.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({toPersianDigits(p.code)}) — واحد اصلی: {normalizePrimaryUnit(p.unit)}
-                    </option>
-                  ))}
-                </select>
+                  placeholder="-- انتخاب کالای اصلی --"
+                  searchPlaceholder="جستجوی نام یا کد کالای اصلی..."
+                  options={[
+                    { value: '', label: '-- انتخاب کالای اصلی --' },
+                    ...parentEligibleItems.map((p) => ({
+                      value: p.id,
+                      label: `${p.name} (${toPersianDigits(p.code)}) — واحد اصلی: ${normalizePrimaryUnit(p.unit)}`,
+                      searchText: `${p.name} ${p.code}`,
+                    })),
+                  ]}
+                />
               </div>
 
               <div className="md:col-span-2">
@@ -2566,18 +2578,19 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
                   تأمین‌کننده پیش‌فرض
                 </label>
-                <select
+                <SearchableSelect
                   value={subSupplierId}
-                  onChange={(e) => setSubSupplierId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="">-- انتخاب تأمین‌کننده --</option>
-                  {periodSuppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSubSupplierId}
+                  placeholder="-- انتخاب تأمین‌کننده --"
+                  searchPlaceholder="جستجوی نام تأمین‌کننده..."
+                  options={[
+                    { value: '', label: '-- انتخاب تأمین‌کننده --' },
+                    ...periodSuppliers.map((s) => ({
+                      value: s.id,
+                      label: s.name,
+                    })),
+                  ]}
+                />
               </div>
 
               <div>

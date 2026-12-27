@@ -69,6 +69,7 @@ import { getPurchasableItems } from '../../shared/itemHierarchy';
 import {
   formatWithCommas,
   getTodayJalali,
+  matchPersianString,
   printStandardDocument,
   printThermalReceipt,
   toPersianDigits,
@@ -906,16 +907,16 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
   };
 
   const filteredInvoices = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return invoices.filter((inv) => {
       if (statusFilter && inv.status !== statusFilter) return false;
       if (!q) return true;
       return (
-        inv.docNo.toLowerCase().includes(q) ||
-        String(inv.vendorInvoiceNo || '').toLowerCase().includes(q) ||
-        inv.supplierName.toLowerCase().includes(q) ||
-        inv.description.toLowerCase().includes(q) ||
-        inv.autoSummary.toLowerCase().includes(q)
+        matchPersianString(inv.docNo, q) ||
+        matchPersianString(inv.vendorInvoiceNo, q) ||
+        matchPersianString(inv.supplierName, q) ||
+        matchPersianString(inv.description, q) ||
+        matchPersianString(inv.autoSummary, q)
       );
     });
   }, [invoices, search, statusFilter]);
@@ -1871,50 +1872,43 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
               </div>
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">دسته‌بندی</label>
-                <select
+                <SearchableSelect
                   value={editItemForm.categoryId}
-                  onChange={(e) => setEditItemForm({ ...editItemForm, categoryId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="">بدون دسته‌بندی</option>
-                  {periodCategories.map((cat) => (
-                    <option key={cat.id} value={cat.id}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setEditItemForm({ ...editItemForm, categoryId: val })}
+                  placeholder="بدون دسته‌بندی"
+                  searchPlaceholder="جستجوی دسته‌بندی..."
+                  options={periodCategories.map((cat) => ({ value: cat.id, label: cat.name }))}
+                />
               </div>
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">انبار کاردکس کالا</label>
-                <select
+                <SearchableSelect
                   value={editItemForm.warehouse}
-                  onChange={(e) => setEditItemForm({ ...editItemForm, warehouse: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  {warehouses.map((w) => (
-                    <option key={w.id} value={w.name}>
-                      {w.code ? `[${toPersianDigits(w.code)}] ` : ''}{w.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setEditItemForm({ ...editItemForm, warehouse: val })}
+                  placeholder="انتخاب انبار..."
+                  searchPlaceholder="جستجوی انبار..."
+                  options={warehouses.map((w) => ({
+                    value: w.name,
+                    label: `${w.code ? `[${toPersianDigits(w.code)}] ` : ''}${w.name}`,
+                    searchText: `${w.code || ''} ${w.name}`,
+                  }))}
+                />
               </div>
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">واحد سنجش اصلی</label>
                 {periodPrimaryUnits.length > 0 ? (
-                  <select
+                  <SearchableSelect
                     value={editItemForm.unit}
-                    onChange={(e) => setEditItemForm({ ...editItemForm, unit: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  >
-                    {!periodPrimaryUnits.some((u) => u.name === editItemForm.unit) && editItemForm.unit && (
-                      <option value={editItemForm.unit}>{editItemForm.unit}</option>
-                    )}
-                    {periodPrimaryUnits.map((u) => (
-                      <option key={u.id} value={u.name}>
-                        {u.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setEditItemForm({ ...editItemForm, unit: val })}
+                    placeholder="انتخاب واحد سنجش..."
+                    searchPlaceholder="جستجوی واحد..."
+                    options={[
+                      ...(!periodPrimaryUnits.some((u) => u.name === editItemForm.unit) && editItemForm.unit
+                        ? [{ value: editItemForm.unit, label: editItemForm.unit }]
+                        : []),
+                      ...periodPrimaryUnits.map((u) => ({ value: u.name, label: u.name })),
+                    ]}
+                  />
                 ) : (
                   <input
                     type="text"
@@ -1927,22 +1921,19 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">واحد خرید کالا</label>
                 {periodPurchaseUnits.length > 0 ? (
-                  <select
+                  <SearchableSelect
                     value={editItemForm.purchaseUnit}
-                    onChange={(e) => setEditItemForm({ ...editItemForm, purchaseUnit: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  >
-                    <option value="">هم‌سان با واحد اصلی</option>
-                    {editItemForm.purchaseUnit &&
-                      !periodPurchaseUnits.some((u) => u.name === editItemForm.purchaseUnit) && (
-                        <option value={editItemForm.purchaseUnit}>{editItemForm.purchaseUnit}</option>
-                      )}
-                    {periodPurchaseUnits.map((u) => (
-                      <option key={u.id} value={u.name}>
-                        {u.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setEditItemForm({ ...editItemForm, purchaseUnit: val })}
+                    placeholder="هم‌سان با واحد اصلی"
+                    searchPlaceholder="جستجوی واحد خرید..."
+                    options={[
+                      { value: '', label: 'هم‌سان با واحد اصلی' },
+                      ...(editItemForm.purchaseUnit && !periodPurchaseUnits.some((u) => u.name === editItemForm.purchaseUnit)
+                        ? [{ value: editItemForm.purchaseUnit, label: editItemForm.purchaseUnit }]
+                        : []),
+                      ...periodPurchaseUnits.map((u) => ({ value: u.name, label: u.name })),
+                    ]}
+                  />
                 ) : (
                   <input
                     type="text"

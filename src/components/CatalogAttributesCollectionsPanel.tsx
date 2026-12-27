@@ -36,7 +36,7 @@ import {
   SUGGESTED_HEALTH_ATTRIBUTES,
 } from '../shared/digitalMenu';
 import { Product } from '../types';
-import { toPersianDigits } from '../utils/persianUtils';
+import { matchPersianString, toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
 
 interface CatalogAttributesCollectionsPanelProps {
@@ -281,16 +281,16 @@ export const CatalogAttributesCollectionsPanel: React.FC<
   };
 
   const pickerProducts = useMemo(() => {
-    const q = colProductSearch.trim().toLowerCase();
+    const q = colProductSearch.trim();
     return menuProductEntries.filter(({ product, setting }) => {
       if (colProductCatFilter !== 'all' && setting.menuCategoryId !== colProductCatFilter) {
         return false;
       }
       if (!q) return true;
       return (
-        product.name.toLowerCase().includes(q) ||
-        (setting.nameFaOverride || '').toLowerCase().includes(q) ||
-        String(product.code || '').toLowerCase().includes(q)
+        matchPersianString(product.name, q) ||
+        matchPersianString(setting.nameFaOverride, q) ||
+        matchPersianString(product.code, q)
       );
     });
   }, [menuProductEntries, colProductSearch, colProductCatFilter]);

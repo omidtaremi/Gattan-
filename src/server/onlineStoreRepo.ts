@@ -24,6 +24,7 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import {
   getProductRatingSummaries,
   recordPromoRedemption,
@@ -1229,6 +1230,7 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
          WHERE id = $1`,
         [row.id]
       );
+      await releaseOrderPromoRedemptionsInTx(client, safeBranch, String(row.id));
       await releaseWalletReservationForOrder({
         branchId: safeBranch,
         orderId: String(row.id),
@@ -1255,6 +1257,35 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
     throw err;
   } finally {
     client.release();
+  }
+}
+
+async function releaseOrderPromoRedemptionsInTx(
+  client: PoolClient,
+  branchId: string,
+  orderId: string
+): Promise<void> {
+  await client.query('SAVEPOINT sp_cancel_promo_release');
+  try {
+    const delRed = await client.query(
+      `DELETE FROM online_promo_redemptions
+       WHERE branch_id = $1 AND order_id = $2
+       RETURNING promo_id`,
+      [branchId, orderId]
+    );
+    for (const rr of delRed.rows) {
+      await client.query(
+        `UPDATE online_promo_codes
+         SET used_count = GREATEST(0, used_count - 1), updated_at = NOW()
+         WHERE id = $1 AND branch_id = $2`,
+        [rr.promo_id, branchId]
+      );
+    }
+    await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
+  } catch (err: any) {
+    await client.query('ROLLBACK TO SAVEPOINT sp_cancel_promo_release');
+    await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
+    if (err?.code !== '42P01' && err?.code !== '42703') throw err;
   }
 }
 
@@ -4914,10 +4945,13 @@ export async function listOnlineOrders(
     conditions.push(`payment_status = $${values.length}`);
   }
   if (search) {
-    values.push(`%${search}%`);
-    conditions.push(
-      `(LOWER(public_order_code) LIKE $${values.length} OR LOWER(customer_name) LIKE $${values.length} OR customer_mobile LIKE $${values.length})`
-    );
+    const normSearch = normalizePersianSearchParam(search);
+    if (normSearch) {
+      values.push(`%${normSearch}%`);
+      conditions.push(
+        `(${pgNormalizePersianSql('public_order_code')} LIKE $${values.length} OR ${pgNormalizePersianSql('customer_name')} LIKE $${values.length} OR ${pgNormalizePersianSql('customer_mobile')} LIKE $${values.length})`
+      );
+    }
   }
 
   values.push(limit);
@@ -5062,28 +5096,7 @@ export async function updateOnlineOrderStatus(
         await releaseOrderStockInTx(client, safeBranch, orderId);
       }
       if (nextStatus === 'cancelled' && existing.paymentStatus !== 'paid') {
-        await client.query('SAVEPOINT sp_cancel_promo_release');
-        try {
-          const delRed = await client.query(
-            `DELETE FROM online_promo_redemptions
-             WHERE branch_id = $1 AND order_id = $2
-             RETURNING promo_id`,
-            [safeBranch, orderId]
-          );
-          for (const rr of delRed.rows) {
-            await client.query(
-              `UPDATE online_promo_codes
-               SET used_count = GREATEST(0, used_count - 1), updated_at = NOW()
-               WHERE id = $1 AND branch_id = $2`,
-              [rr.promo_id, safeBranch]
-            );
-          }
-          await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
-        } catch (err: any) {
-          await client.query('ROLLBACK TO SAVEPOINT sp_cancel_promo_release');
-          await client.query('RELEASE SAVEPOINT sp_cancel_promo_release');
-          if (err?.code !== '42P01' && err?.code !== '42703') throw err;
-        }
+        await releaseOrderPromoRedemptionsInTx(client, safeBranch, orderId);
       }
       await client.query(
         `UPDATE online_orders

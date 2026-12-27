@@ -18,7 +18,7 @@ import {
   X
 } from 'lucide-react';
 import { Period, Personnel } from '../../types';
-import { toPersianDigits } from '../../utils/persianUtils';
+import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 import {
   applyPersonnelCrossPeriodSelections,
   buildPersonnelCrossPeriodReport,
@@ -141,14 +141,13 @@ export const PersonnelCrossPeriodSyncModal: React.FC<PersonnelCrossPeriodSyncMod
       }
 
       if (q) {
-        const nameMatch = person.displayName.toLowerCase().includes(q);
-        const recMatch = person.records.some(r => {
-          const att = (r.record.attendanceCode || '').toLowerCase();
-          const code = (r.record.employeeCode || '').toLowerCase();
-          const nat = (r.record.nationalId || '').toLowerCase();
-          const mob = (r.record.mobile || '').toLowerCase();
-          return att.includes(q) || code.includes(q) || nat.includes(q) || mob.includes(q);
-        });
+        const nameMatch = matchPersianString(person.displayName, q);
+        const recMatch = person.records.some(r => (
+          matchPersianString(r.record.attendanceCode, q) ||
+          matchPersianString(r.record.employeeCode, q) ||
+          matchPersianString(r.record.nationalId, q) ||
+          matchPersianString(r.record.mobile, q)
+        ));
         if (!nameMatch && !recMatch) return false;
       }
 

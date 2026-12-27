@@ -20,6 +20,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RialInput } from '../ui/RialInput';
+import SearchableSelect from '../SearchableSelect';
 import {
   ArrowLeftRight,
   CheckCircle2,
@@ -1057,57 +1058,52 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
                       <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 pt-2.5 text-xs">
                         <div className="md:col-span-3 space-y-1">
                           <label className="text-[10.5px] font-bold text-slate-500">دسته‌بندی</label>
-                          <select
+                          <SearchableSelect
                             value={draft.category}
-                            onChange={(e) => {
-                              const nextCat = e.target.value as WasteSurplusCategory;
+                            onChange={(val) => {
+                              if (!val) return;
+                              const nextCat = val as WasteSurplusCategory;
                               updateRowDraft(rec, {
                                 category: nextCat,
                                 disposition: pickDefaultDisposition(nextCat, rule),
                               });
                             }}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold"
-                          >
-                            {(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => (
-                              <option key={cat} value={cat}>
-                                {WASTE_SURPLUS_CATEGORY_LABELS_FA[cat]}
-                              </option>
-                            ))}
-                          </select>
+                            placeholder="انتخاب دسته..."
+                            searchPlaceholder="جستجوی دسته‌بندی..."
+                            options={(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => ({
+                              value: cat,
+                              label: WASTE_SURPLUS_CATEGORY_LABELS_FA[cat],
+                            }))}
+                          />
                         </div>
 
                         <div className="md:col-span-4 space-y-1">
                           <label className="text-[10.5px] font-bold text-slate-500">
                             وضعیت تعیین تکلیف {rule ? '(محدود به استاندارد محصول)' : ''}
                           </label>
-                          <select
+                          <SearchableSelect
                             value={draft.disposition}
-                            onChange={(e) =>
-                              updateRowDraft(rec, { disposition: e.target.value as WasteSurplusDisposition })
-                            }
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold"
-                          >
-                            {allowedDisps.map((d) => (
-                              <option key={d} value={d}>
-                                {WASTE_SURPLUS_DISPOSITION_LABELS_FA[d]}
-                              </option>
-                            ))}
-                          </select>
+                            onChange={(val) => {
+                              if (val) updateRowDraft(rec, { disposition: val as WasteSurplusDisposition });
+                            }}
+                            placeholder="وضعیت تعیین تکلیف..."
+                            searchPlaceholder="جستجوی وضعیت..."
+                            options={allowedDisps.map((d) => ({
+                              value: d,
+                              label: WASTE_SURPLUS_DISPOSITION_LABELS_FA[d],
+                            }))}
+                          />
                         </div>
 
                         <div className="md:col-span-3 space-y-1">
                           <label className="text-[10.5px] font-bold text-slate-500">انبار مبدا</label>
-                          <select
+                          <SearchableSelect
                             value={draft.warehouseId}
-                            onChange={(e) => updateRowDraft(rec, { warehouseId: e.target.value })}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                          >
-                            {warehouses.map((w) => (
-                              <option key={w.id} value={w.id}>
-                                {w.name}
-                              </option>
-                            ))}
-                          </select>
+                            onChange={(val) => updateRowDraft(rec, { warehouseId: val })}
+                            placeholder="انتخاب انبار..."
+                            searchPlaceholder="جستجوی انبار..."
+                            options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                          />
                         </div>
 
                         <div className="md:col-span-2 space-y-1">
@@ -1147,33 +1143,30 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
                               <label className="text-[10.5px] font-bold text-slate-500">
                                 {isSellable ? 'محصول/کالای ضایعاتی مقصد *' : 'محصول مقصد تبدیل *'}
                               </label>
-                              <select
+                              <SearchableSelect
                                 value={draft.targetItemId}
-                                onChange={(e) => updateRowDraft(rec, { targetItemId: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
-                              >
-                                <option value="">-- انتخاب کالا/محصول مقصد --</option>
-                                {targetList.map((it: any) => (
-                                  <option key={it.id} value={it.id}>
-                                    {it.name} ({it.unit || it.baseUnit || 'کیلوگرم'})
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={(val) => updateRowDraft(rec, { targetItemId: val })}
+                                placeholder="-- انتخاب کالا/محصول مقصد --"
+                                searchPlaceholder="جستجوی نام کالا یا محصول..."
+                                options={[
+                                  { value: '', label: '-- انتخاب کالا/محصول مقصد --' },
+                                  ...targetList.map((it: any) => ({
+                                    value: it.id,
+                                    label: `${it.name} (${it.unit || it.baseUnit || 'کیلوگرم'})`,
+                                  })),
+                                ]}
+                              />
                             </div>
 
                             <div className="md:col-span-3 space-y-1">
                               <label className="text-[10.5px] font-bold text-slate-500">انبار مقصد *</label>
-                              <select
+                              <SearchableSelect
                                 value={draft.targetWarehouseId}
-                                onChange={(e) => updateRowDraft(rec, { targetWarehouseId: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                              >
-                                {warehouses.map((w) => (
-                                  <option key={w.id} value={w.id}>
-                                    {w.name}
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={(val) => updateRowDraft(rec, { targetWarehouseId: val })}
+                                placeholder="انتخاب انبار مقصد..."
+                                searchPlaceholder="جستجوی انبار..."
+                                options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                              />
                             </div>
 
                             <div className="md:col-span-3 space-y-1">
@@ -1299,63 +1292,62 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">دسته</label>
-                <select
+                <SearchableSelect
                   value={wsCategory}
-                  onChange={(e) => setWsCategory(e.target.value as WasteSurplusCategory)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
-                >
-                  {(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => (
-                    <option key={cat} value={cat}>
-                      {WASTE_SURPLUS_CATEGORY_LABELS_FA[cat]}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => {
+                    if (val) setWsCategory(val as WasteSurplusCategory);
+                  }}
+                  placeholder="انتخاب دسته..."
+                  searchPlaceholder="جستجوی دسته..."
+                  options={(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => ({
+                    value: cat,
+                    label: WASTE_SURPLUS_CATEGORY_LABELS_FA[cat],
+                  }))}
+                />
               </div>
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">محصول (دوره فعال)</label>
-                <select
+                <SearchableSelect
                   value={wsItemId}
-                  onChange={(e) => handleSelectManualProduct(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
-                >
-                  <option value="">-- انتخاب محصول --</option>
-                  {periodProducts.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.unit || 'عدد'})
-                    </option>
-                  ))}
-                </select>
+                  onChange={handleSelectManualProduct}
+                  placeholder="-- انتخاب محصول --"
+                  searchPlaceholder="جستجوی نام محصول..."
+                  options={[
+                    { value: '', label: '-- انتخاب محصول --' },
+                    ...periodProducts.map((p) => ({
+                      value: p.id,
+                      label: `${p.name} (${p.unit || 'عدد'})`,
+                    })),
+                  ]}
+                />
               </div>
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">وضعیت تعیین تکلیف</label>
-                <select
+                <SearchableSelect
                   value={wsDisposition}
-                  onChange={(e) => setWsDisposition(e.target.value as WasteSurplusDisposition)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
-                >
-                  {manualAllowedDispositions.map((d) => (
-                    <option key={d} value={d}>
-                      {WASTE_SURPLUS_DISPOSITION_LABELS_FA[d]}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => {
+                    if (val) setWsDisposition(val as WasteSurplusDisposition);
+                  }}
+                  placeholder="وضعیت تعیین تکلیف..."
+                  searchPlaceholder="جستجوی وضعیت..."
+                  options={manualAllowedDispositions.map((d) => ({
+                    value: d,
+                    label: WASTE_SURPLUS_DISPOSITION_LABELS_FA[d],
+                  }))}
+                />
               </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">انبار مبدا</label>
-                <select
+                <SearchableSelect
                   value={wsWarehouseId}
-                  onChange={(e) => setWsWarehouseId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                >
-                  {warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setWsWarehouseId}
+                  placeholder="انتخاب انبار..."
+                  searchPlaceholder="جستجوی انبار..."
+                  options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                />
               </div>
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">مقدار</label>
@@ -1415,32 +1407,29 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
                 </div>
                 <div className="space-y-1">
                   <label className="font-bold text-slate-600 dark:text-slate-300">کالای مقصد *</label>
-                  <select
+                  <SearchableSelect
                     value={wsTargetId}
-                    onChange={(e) => setWsTargetId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
-                  >
-                    <option value="">-- انتخاب --</option>
-                    {(wsTargetKind === 'item' ? periodItems : periodProducts).map((it: any) => (
-                      <option key={it.id} value={it.id}>
-                        {it.name} ({it.unit || it.baseUnit || 'کیلوگرم'})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setWsTargetId}
+                    placeholder="-- انتخاب --"
+                    searchPlaceholder="جستجوی نام کالا یا محصول..."
+                    options={[
+                      { value: '', label: '-- انتخاب --' },
+                      ...(wsTargetKind === 'item' ? periodItems : periodProducts).map((it: any) => ({
+                        value: it.id,
+                        label: `${it.name} (${it.unit || it.baseUnit || 'کیلوگرم'})`,
+                      })),
+                    ]}
+                  />
                 </div>
                 <div className="space-y-1">
                   <label className="font-bold text-slate-600 dark:text-slate-300">انبار مقصد *</label>
-                  <select
+                  <SearchableSelect
                     value={wsTargetWarehouseId}
-                    onChange={(e) => setWsTargetWarehouseId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  >
-                    {warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setWsTargetWarehouseId}
+                    placeholder="انتخاب انبار مقصد..."
+                    searchPlaceholder="جستجوی انبار..."
+                    options={warehouses.map((w) => ({ value: w.id, label: w.name }))}
+                  />
                 </div>
                 <div className="space-y-1">
                   <label className="font-bold text-slate-600 dark:text-slate-300">
@@ -1597,18 +1586,19 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
         <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
           <ShamsiDatePicker value={treeDateFrom} onChange={setTreeDateFrom} placeholder="از تاریخ..." />
           <ShamsiDatePicker value={treeDateTo} onChange={setTreeDateTo} placeholder="تا تاریخ..." />
-          <select
+          <SearchableSelect
             value={treeCategoryFilter}
-            onChange={(e) => setTreeCategoryFilter(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-          >
-            <option value="">همه دسته‌ها</option>
-            {(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => (
-              <option key={cat} value={cat}>
-                {WASTE_SURPLUS_CATEGORY_LABELS_FA[cat]}
-              </option>
-            ))}
-          </select>
+            onChange={setTreeCategoryFilter}
+            placeholder="همه دسته‌ها"
+            searchPlaceholder="جستجوی دسته..."
+            options={[
+              { value: '', label: 'همه دسته‌ها' },
+              ...(Object.keys(WASTE_SURPLUS_CATEGORY_LABELS_FA) as WasteSurplusCategory[]).map((cat) => ({
+                value: cat,
+                label: WASTE_SURPLUS_CATEGORY_LABELS_FA[cat],
+              })),
+            ]}
+          />
           <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 cursor-pointer">
             <input
               type="checkbox"

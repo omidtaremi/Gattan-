@@ -10,6 +10,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { matchPersianString, normalizePersianString } from '../utils/persianUtils';
 
 export interface SearchableSelectOption {
   value: string;
@@ -34,17 +35,7 @@ export interface SearchableSelectProps {
 }
 
 export function normalizePersianQuery(input: string): string {
-  return String(input || '')
-    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0))
-    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660))
-    .replace(/ي/g, 'ی')
-    .replace(/ك/g, 'ک')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/[\u200c\u200b\u200e\u200f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+  return normalizePersianString(input);
 }
 
 export const SearchableSelect: React.FC<SearchableSelectProps> = ({
@@ -58,7 +49,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   disabled = false,
   className = '',
   variant = 'default',
-  usePortal = false,
+  usePortal = true,
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -69,26 +60,35 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const listRef = useRef<HTMLDivElement | null>(null);
+
   const selectedOption = useMemo(
     () => options.find((opt) => opt.value === value) || null,
     [options, value]
   );
 
   const filteredOptions = useMemo(() => {
-    const q = normalizePersianQuery(query);
+    const q = normalizePersianString(query);
     if (!q) return options;
-    const tokens = q.split(' ').filter(Boolean);
-    return options.filter((opt) => {
-      const hay = normalizePersianQuery(
-        `${opt.label} ${opt.subLabel || ''} ${opt.searchText || ''} ${opt.value}`
-      );
-      return tokens.every((tok) => hay.includes(tok));
-    });
+    return options.filter((opt) =>
+      matchPersianString(
+        `${opt.label} ${opt.subLabel || ''} ${opt.searchText || ''} ${opt.value}`,
+        q
+      )
+    );
   }, [options, query]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query, open]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const activeEl = listRef.current.querySelector<HTMLElement>(
+      `[data-option-index="${activeIndex}"]`
+    );
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, open, filteredOptions.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -226,7 +226,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
         </div>
       </div>
 
-      <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+      <div ref={listRef} className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
         {filteredOptions.length === 0 ? (
           <div className="px-3 py-5 text-center text-[11px] text-slate-400">
             {emptyText}
@@ -238,6 +238,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
             return (
               <button
                 key={`${opt.value}-${idx}`}
+                data-option-index={idx}
                 type="button"
                 disabled={opt.disabled}
                 onMouseEnter={() => setActiveIndex(idx)}

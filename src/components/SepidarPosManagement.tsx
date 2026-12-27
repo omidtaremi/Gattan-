@@ -2351,18 +2351,18 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             </select>
 
             {dateFilterMode === 'period' && periods.length > 0 && (
-              <select
+              <SearchableSelect
                 value={filterPeriodId}
-                onChange={(e) => setFilterPeriodId(e.target.value)}
-                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-100"
-              >
-                {periods.map((pr) => (
-                  <option key={pr.id} value={pr.id}>
-                    {pr.name}
-                    {pr.isActive ? ' (فعال)' : ''}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => { if (val) setFilterPeriodId(val); }}
+                placeholder="انتخاب دوره مالی..."
+                searchPlaceholder="جستجوی دوره..."
+                className="min-w-[180px]"
+                options={periods.map((pr) => ({
+                  value: pr.id,
+                  label: `${pr.name}${pr.isActive ? ' (فعال)' : ''}`,
+                  searchText: pr.name,
+                }))}
+              />
             )}
 
             {dateFilterMode === 'single' && (
@@ -4207,22 +4207,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
                   <div className="space-y-1.5">
                     <label className="block font-bold text-slate-700 dark:text-slate-200">دسته‌بندی محصول در ERP</label>
-                    <select
+                    <SearchableSelect
                       value={overrideCategoryId}
                       disabled={overrideCreateSepidarCat}
-                      onChange={(e) => setOverrideCategoryId(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-50"
-                    >
-                      {cats.length === 0 ? (
-                        <option value="">دسته پیش‌فرض سیستم</option>
-                      ) : (
-                        cats.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))
-                      )}
-                    </select>
+                      onChange={(val) => setOverrideCategoryId(val)}
+                      placeholder="دسته پیش‌فرض سیستم"
+                      searchPlaceholder="جستجوی دسته‌بندی..."
+                      options={cats.map((c) => ({ value: c.id, label: c.name }))}
+                    />
 
                     {grpMeta?.groupTitle && !hasMatchingErpCat && (
                       <label className="flex items-center gap-2 pt-1 cursor-pointer font-bold text-emerald-700 dark:text-emerald-400">
@@ -4730,22 +4722,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     <label className="block font-bold text-slate-700 dark:text-slate-200">
                       دسته‌بندی پیش‌فرض ERP (برای کالاهای بدون گروه)
                     </label>
-                    <select
+                    <SearchableSelect
                       value={batchCreateModal.defaultCategoryId}
                       disabled={batchCreateModal.loading || busyAction}
-                      onChange={(e) => updateSettingAndReload({ defaultCategoryId: e.target.value })}
-                      className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
-                    >
-                      {cats.length === 0 ? (
-                        <option value="">دسته پیش‌فرض سیستم</option>
-                      ) : (
-                        cats.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))
-                      )}
-                    </select>
+                      onChange={(val) => updateSettingAndReload({ defaultCategoryId: val })}
+                      placeholder="دسته پیش‌فرض سیستم"
+                      searchPlaceholder="جستجوی دسته‌بندی..."
+                      options={cats.map((c) => ({ value: c.id, label: c.name }))}
+                    />
                   </div>
 
                   <div className="space-y-1">
@@ -4943,32 +4927,25 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                         )}
                                       </div>
                                     ) : (
-                                      <select
+                                      <SearchableSelect
                                         value={rowOv.categoryId || item.resolvedCategoryId || ''}
                                         disabled={batchCreateModal.loading || busyAction}
-                                        onChange={(e) => {
+                                        onChange={(val) => {
                                           const nextOv = {
                                             ...batchCreateModal.perItemOverrides,
                                             [item.stagingId]: {
                                               ...rowOv,
-                                              categoryId: e.target.value || undefined,
+                                              categoryId: val || undefined,
                                               createCategoryName: undefined,
                                             },
                                           };
                                           updateSettingAndReload({ perItemOverrides: nextOv });
                                         }}
-                                        className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold max-w-[180px]"
-                                      >
-                                        {cats.length === 0 ? (
-                                          <option value="">{item.resolvedCategoryName}</option>
-                                        ) : (
-                                          cats.map((c) => (
-                                            <option key={c.id} value={c.id}>
-                                              {c.name}
-                                            </option>
-                                          ))
-                                        )}
-                                      </select>
+                                        placeholder={item.resolvedCategoryName || 'انتخاب دسته...'}
+                                        searchPlaceholder="جستجوی دسته..."
+                                        className="min-w-[140px] max-w-[180px]"
+                                        options={cats.map((c) => ({ value: c.id, label: c.name }))}
+                                      />
                                     )}
                                   </td>
                                   <td className="py-2 px-3 font-mono font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">

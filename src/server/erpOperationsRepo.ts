@@ -21,6 +21,7 @@ import type { Pool, PoolClient } from 'pg';
 import { getPgPoolAsync, isPostgresModeActive, loadCollectionsFromPg, syncCollectionsDeltaToPg } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { runTrackedBranchMigrations } from './migrationRunner.ts';
+import { normalizePersianSearchParam, pgNormalizePersianSql } from './sqlPersian.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import type { TreasuryReceipt, TreasuryReceiptPaymentLine } from '../types.ts';
 import { buildUnifiedReceiptFieldsFromLines } from '../shared/treasuryReceipt.ts';
@@ -5443,11 +5444,14 @@ export async function listPosInvoicesPaged(
     }
   }
   if (filters?.search && filters.search.trim()) {
-    params.push(`%${filters.search.trim()}%`);
-    const idx = params.length;
-    where.push(
-      `(invoice_no ILIKE $${idx} OR COALESCE(external_source_code,'') ILIKE $${idx} OR COALESCE(customer_name,'') ILIKE $${idx} OR COALESCE(customer_phone,'') ILIKE $${idx} OR COALESCE(cashier_name,'') ILIKE $${idx} OR COALESCE(linked_treasury_receipt_no,'') ILIKE $${idx})`
-    );
+    const normSearch = normalizePersianSearchParam(filters.search);
+    if (normSearch) {
+      params.push(`%${normSearch}%`);
+      const idx = params.length;
+      where.push(
+        `(${pgNormalizePersianSql('invoice_no')} LIKE $${idx} OR ${pgNormalizePersianSql('external_source_code')} LIKE $${idx} OR ${pgNormalizePersianSql('customer_name')} LIKE $${idx} OR ${pgNormalizePersianSql('customer_phone')} LIKE $${idx} OR ${pgNormalizePersianSql('cashier_name')} LIKE $${idx} OR ${pgNormalizePersianSql('linked_treasury_receipt_no')} LIKE $${idx})`
+      );
+    }
   }
 
   const isSummary = Boolean(filters?.summaryOnly);
@@ -9934,7 +9938,7 @@ export async function linkPosInvoiceTreasuryReceipt(
 export async function getPosReports(
   branchId: string,
   periodId: string,
-  filters?: { fromDate?: string; toDate?: string; month?: string }
+  filters?: { fromDate?: string; toDate?: string; month?: string; year?: string | number }
 ) {
   const byDay = new Map<string, { date: string; count: number; netTotal: number; vatTotal: number; cogsTotal: number }>();
   const byProduct = new Map<string, { productId: string; productName: string; qty: number; netTotal: number; cogsTotal: number }>();
@@ -10131,7 +10135,7 @@ export async function getPosReports(
     }
     if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
       const mStr = String(filters.month).trim();
-      const range = getJalaliMonthRange(periodId, mStr);
+      const range = getJalaliMonthRange(periodId, mStr, filters?.year);
       if (range) {
         params.push(range.start);
         const startIdx = params.length;
@@ -10151,13 +10155,15 @@ export async function getPosReports(
     }
 
     const whereClause = where.join(' AND ');
-    const isReturnExpr = `(COALESCE(original_invoice_id, '') <> '' OR COALESCE(is_return_doc, FALSE) = TRUE)`;
+    const isReturnExpr = `(status <> 'voided' AND (COALESCE(original_invoice_id, '') <> '' OR COALESCE(is_return_doc, FALSE) = TRUE))`;
     const isFullRevExpr = `(status = 'voided' OR (status = 'returned' AND NOT ${isReturnExpr}))`;
     const isActiveSaleExpr = `(NOT ${isReturnExpr} AND status IN ('finalized', 'partially_returned'))`;
     const signExpr = `CASE WHEN ${isReturnExpr} THEN -1 ELSE 1 END`;
 
-    const [totalsRes, byDayRes, byCashierRes, creditRes, byProductRes, byPayRes, byTermRes] = await Promise.all([
-      pool.query(
+    const client = await pool.connect();
+    let totalsRes, byDayRes, byCashierRes, creditRes, byProductRes, byPayRes, byTermRes;
+    try {
+      totalsRes = await client.query(
         `SELECT
            COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS finalized_count,
            COUNT(*) FILTER (WHERE ${isFullRevExpr})::int AS full_reversed_count,
@@ -10182,8 +10188,8 @@ export async function getPosReports(
          FROM pos_invoices
          WHERE ${whereClause}`,
         params
-      ),
-      pool.query(
+      );
+      byDayRes = await client.query(
         `SELECT
            sale_date AS date,
            COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS count,
@@ -10195,8 +10201,8 @@ export async function getPosReports(
          GROUP BY sale_date
          ORDER BY sale_date DESC`,
         params
-      ),
-      pool.query(
+      );
+      byCashierRes = await client.query(
         `SELECT
            COALESCE(cashier_name, '') AS cashier_name,
            COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS count,
@@ -10206,8 +10212,8 @@ export async function getPosReports(
          GROUP BY COALESCE(cashier_name, '')
          ORDER BY net_total DESC`,
         params
-      ),
-      pool.query(
+      );
+      creditRes = await client.query(
         `SELECT
            customer_id,
            MAX(COALESCE(customer_name, 'مشتری عمومی')) AS customer_name,
@@ -10221,8 +10227,8 @@ export async function getPosReports(
          GROUP BY customer_id
          ORDER BY credit_rial DESC`,
         params
-      ),
-      pool.query(
+      );
+      byProductRes = await client.query(
         `SELECT
            COALESCE(ln->>'productId', '') AS product_id,
            MAX(COALESCE(ln->>'productName', '')) AS product_name,
@@ -10237,11 +10243,10 @@ export async function getPosReports(
          ) s
          CROSS JOIN LATERAL jsonb_array_elements(s.lines_arr) AS ln
          GROUP BY COALESCE(ln->>'productId', '')
-         ORDER BY net_total DESC
-         LIMIT 500`,
+         ORDER BY net_total DESC`,
         params
-      ),
-      pool.query(
+      );
+      byPayRes = await client.query(
         `SELECT
            COALESCE(pay->>'method', '') AS method,
            COALESCE(SUM(s.sign * (CASE WHEN (pay->>'amountRial') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (pay->>'amountRial')::float8 ELSE 0 END)), 0)::float8 AS amount_rial,
@@ -10255,8 +10260,8 @@ export async function getPosReports(
          CROSS JOIN LATERAL jsonb_array_elements(s.pays_arr) AS pay
          GROUP BY COALESCE(pay->>'method', '')`,
         params
-      ),
-      pool.query(
+      );
+      byTermRes = await client.query(
         `SELECT
            COALESCE(pay->>'posTerminalId', '') AS terminal_id,
            MAX(COALESCE(NULLIF(pay->>'posTerminalName', ''), pay->>'posTerminalId', '')) AS terminal_name,
@@ -10272,8 +10277,10 @@ export async function getPosReports(
          WHERE pay->>'method' = 'pos' AND COALESCE(pay->>'posTerminalId', '') <> ''
          GROUP BY COALESCE(pay->>'posTerminalId', '')`,
         params
-      ),
-    ]);
+      );
+    } finally {
+      client.release();
+    }
 
     const t = totalsRes.rows[0] || {};
     finalizedCount = Number(t.finalized_count || 0);

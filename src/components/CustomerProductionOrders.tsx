@@ -54,7 +54,7 @@ import {
 } from '../services/printQueueService';
 import PrintQueueModal from './PrintQueueModal';
 import ShamsiDatePicker from './ShamsiDatePicker';
-import { normalizePersianQuery } from './SearchableSelect';
+import SearchableSelect, { normalizePersianQuery } from './SearchableSelect';
 import { nextSimpleId } from '../utils/simpleId';
 import {
   Plus,
@@ -2094,18 +2094,20 @@ export default function CustomerProductionOrders({
             <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-3">
               <div>
                 <label className={UNIFIED_FILTER_LABEL_CLASS}>دپارتمان تولید</label>
-                <select
+                <SearchableSelect
                   value={selectedDepartmentFilter}
-                  onChange={e => setSelectedDepartmentFilter(e.target.value)}
-                  className={UNIFIED_FILTER_SELECT_CLASS}
-                >
-                  <option value="ALL">همه دپارتمان‌ها ({toPersianDigits(boardStats.activeCount)})</option>
-                  {filterDepartments.map(dept => (
-                    <option key={dept.id} value={dept.id}>
-                      {dept.name} ({toPersianDigits(boardStats.activeLineCountByDept[dept.id] || 0)})
-                    </option>
-                  ))}
-                </select>
+                  onChange={val => setSelectedDepartmentFilter(val || 'ALL')}
+                  placeholder={`همه دپارتمان‌ها (${toPersianDigits(boardStats.activeCount)})`}
+                  searchPlaceholder="جستجوی دپارتمان..."
+                  options={[
+                    { value: 'ALL', label: `همه دپارتمان‌ها (${toPersianDigits(boardStats.activeCount)})` },
+                    ...filterDepartments.map(dept => ({
+                      value: dept.id,
+                      label: `${dept.name} (${toPersianDigits(boardStats.activeLineCountByDept[dept.id] || 0)})`,
+                      searchText: dept.name,
+                    })),
+                  ]}
+                />
               </div>
 
               <div>
@@ -2573,17 +2575,13 @@ export default function CustomerProductionOrders({
                     <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
                       گروه مشتری
                     </label>
-                    <select
+                    <SearchableSelect
                       value={quickCustCategoryId}
-                      onChange={e => setQuickCustCategoryId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white cursor-pointer"
-                    >
-                      {customerCategories.map(cc => (
-                        <option key={cc.id} value={cc.id}>
-                          {cc.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={val => setQuickCustCategoryId(val)}
+                      placeholder="انتخاب گروه مشتری..."
+                      searchPlaceholder="جستجوی گروه مشتری..."
+                      options={customerCategories.map(cc => ({ value: cc.id, label: cc.name }))}
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -3140,17 +3138,13 @@ export default function CustomerProductionOrders({
                       <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
                         دپارتمان تولید مربوطه *
                       </label>
-                      <select
+                      <SearchableSelect
                         value={line.departmentId}
-                        onChange={e => handleSelectDepartmentForLine(line.lineId, e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50/40 dark:bg-emerald-500/10 text-xs font-black text-slate-900 dark:text-white cursor-pointer"
-                      >
-                        {periodDepartments.map(d => (
-                          <option key={d.id} value={d.id}>
-                            {d.name}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={val => { if (val) handleSelectDepartmentForLine(line.lineId, val); }}
+                        placeholder="انتخاب دپارتمان تولید..."
+                        searchPlaceholder="جستجوی دپارتمان..."
+                        options={periodDepartments.map(d => ({ value: d.id, label: d.name }))}
+                      />
                     </div>
                   </div>
 

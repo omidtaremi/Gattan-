@@ -58,7 +58,8 @@ export type ErpDocumentType =
   | 'treasury_cashier'
   | 'personnel_code'
   | 'personnel_settlement'
-  | 'stock_count_audit';
+  | 'stock_count_audit'
+  | 'monthly_cogs_closeout';
 
 export type ErpDocumentCategory = 'treasury' | 'accounting' | 'sales' | 'inventory_prod' | 'hr' | 'master';
 
@@ -89,6 +90,7 @@ export const ERP_DOCUMENT_TYPE_CATEGORY: Record<ErpDocumentType, ErpDocumentCate
   waste_sale_invoice: 'inventory_prod',
   journal_voucher: 'accounting',
   expense_voucher: 'accounting',
+  monthly_cogs_closeout: 'accounting',
   treasury_receipt: 'treasury',
   treasury_payment: 'treasury',
   treasury_barter: 'treasury',
@@ -137,6 +139,7 @@ export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   personnel_code: 'کد پرسنلی کارکنان',
   personnel_settlement: 'سند تسویه حساب پرسنل',
   stock_count_audit: 'برگه انبارگردانی دوره‌ای',
+  monthly_cogs_closeout: 'بستن بهای تمام‌شده ماهانه',
 };
 
 export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'client'> = {
@@ -153,6 +156,7 @@ export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'clie
   waste_surplus: 'server',
   waste_sale_invoice: 'server',
   expense_voucher: 'server',
+  monthly_cogs_closeout: 'server',
   item_catalog: 'client',
   product_catalog: 'client',
   customer_profile: 'client',
@@ -208,6 +212,7 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   personnel_code: { prefix: 'EMP', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_global' },
   personnel_settlement: { prefix: 'PSET', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
   stock_count_audit: { prefix: 'AUD', separator: '-', padLength: 1, startNumber: 1, scopeMode: 'branch_period' },
+  monthly_cogs_closeout: { prefix: 'MCOGS', separator: '-', padLength: 2, startNumber: 1, scopeMode: 'branch_period' },
 };
 
 export interface ErpDocSequenceConfig {

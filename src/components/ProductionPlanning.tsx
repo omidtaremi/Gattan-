@@ -11,6 +11,7 @@ import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssign
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
 import { getPeriodProductionSettings, setPeriodProductionSettings } from '../utils/periodIsolation';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
+import SearchableSelect from './SearchableSelect';
 import {
   ModuleHeader,
   ModulePrimaryTabs,
@@ -3423,18 +3424,18 @@ export default function ProductionPlanning({
                     <div className="space-y-1.5">
                       <label className="block text-[10.5px] font-bold text-zinc-400">کد/شماره راک:</label>
                       {settings.racks && settings.racks.length > 0 ? (
-                        <select
+                        <SearchableSelect
+                          variant="dark"
                           value={editingRackOrder.rackNumber || ''}
-                          onChange={(e) => setEditingRackOrder({ ...editingRackOrder, rackNumber: e.target.value })}
-                          className="w-full bg-zinc-900 border border-zinc-800 rounded-xl p-2.5 text-xs font-bold text-white outline-none focus:border-emerald-500"
-                        >
-                          <option value="">انتخاب راک...</option>
-                          {availableRacksForEditing.map(r => (
-                            <option key={r.id} value={r.rackNumber}>
-                              {r.name} ({toPersianDigits(r.tiersCount)} طبقه)
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setEditingRackOrder({ ...editingRackOrder, rackNumber: val })}
+                          placeholder="انتخاب راک..."
+                          searchPlaceholder="جستجوی راک..."
+                          options={availableRacksForEditing.map(r => ({
+                            value: r.rackNumber,
+                            label: `${r.name} (${toPersianDigits(r.tiersCount)} طبقه)`,
+                            searchText: `${r.name} ${r.rackNumber}`,
+                          }))}
+                        />
                       ) : (
                         <input 
                           type="text" 
@@ -3592,15 +3593,15 @@ export default function ProductionPlanning({
                               {isEditingRow ? (
                                 <div className="flex flex-col gap-2 flex-grow">
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <select
+                                    <SearchableSelect
+                                      variant="dark"
                                       value={editingOrderItemProdId}
-                                      onChange={(e) => setEditingOrderItemProdId(e.target.value)}
-                                      className="bg-zinc-950 border border-zinc-800 text-white rounded-xl p-2 text-xs font-bold outline-none flex-grow sm:flex-grow-0"
-                                    >
-                                      {periodProducts.map(p => (
-                                        <option key={p.id} value={p.id}>{p.name}</option>
-                                      ))}
-                                    </select>
+                                      onChange={(val) => { if (val) setEditingOrderItemProdId(val); }}
+                                      placeholder="انتخاب محصول..."
+                                      searchPlaceholder="جستجوی محصول..."
+                                      options={periodProducts.map(p => ({ value: p.id, label: p.name }))}
+                                      className="flex-grow sm:flex-grow-0 min-w-[180px]"
+                                    />
                                     <input
                                       type="number"
                                       value={editingOrderItemQty || ''}
@@ -4427,18 +4428,18 @@ export default function ProductionPlanning({
                     {/* Tray Type Selector */}
                     <div className="space-y-1.5">
                       <label className="block text-[10px] font-bold text-zinc-400">انتخاب سینی تولید منتسب:</label>
-                      <select
+                      <SearchableSelect
+                        variant="dark"
                         value={editingAssignment.trayTypeId || ''}
-                        onChange={(e) => setEditingAssignment({ ...editingAssignment, trayTypeId: e.target.value })}
-                        className="w-full bg-zinc-900 border border-zinc-800 rounded-xl p-2 text-xs text-white font-medium"
-                        required
-                      >
-                        {settings.trays.map(t => (
-                          <option key={t.id} value={t.id}>
-                            {t.name} (کل: {toPersianDigits(t.totalCount)})
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(val) => { if (val) setEditingAssignment({ ...editingAssignment, trayTypeId: val }); }}
+                        placeholder="انتخاب سینی تولید..."
+                        searchPlaceholder="جستجوی سینی..."
+                        options={settings.trays.map(t => ({
+                          value: t.id,
+                          label: `${t.name} (کل: ${toPersianDigits(t.totalCount)})`,
+                          searchText: t.name,
+                        }))}
+                      />
                     </div>
 
                     {/* Quantity per tray */}

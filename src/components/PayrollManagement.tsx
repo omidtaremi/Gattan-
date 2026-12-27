@@ -2942,12 +2942,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     if (rateSearchQuery.trim()) {
-      const q = toEnglishDigits(rateSearchQuery.trim()).toLowerCase();
+      const q = rateSearchQuery.trim();
       result = result.filter(r =>
-        toEnglishDigits(String(r.year || '')).toLowerCase().includes(q) ||
-        String(r.title || '').toLowerCase().includes(q) ||
-        toEnglishDigits(String(r.startDate || '')).includes(q) ||
-        toEnglishDigits(String(r.endDate || '')).includes(q)
+        matchPersianString(r.year, q) ||
+        matchPersianString(r.title, q) ||
+        matchPersianString(r.startDate, q) ||
+        matchPersianString(r.endDate, q)
       );
     }
     return result;
@@ -8892,7 +8892,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         const emp = row.employee;
         const alloc = allocMap[emp.employeeCode];
         const dept = alloc ? (departmentNameMap[alloc.departmentCategoryId] || '') : '';
-        const contract = findMatchingContractForDate(db.personnelContracts || [], emp.employeeCode, calcYear, calcMonth, activePeriodId);
+        const contract = findMatchingContractForDate(db.personnelContracts || [], emp.employeeCode, calcYear, calcMonth, activePeriodId, (row as any).contractId);
         const slipNumber = `PAY-${calcYear}-${String(calcMonth).padStart(2, '0')}-${String(emp.employeeCode).padStart(4, '0')}`;
         const netWords = numberToWordsPersian(row.netPayableUser);
 
@@ -9027,7 +9027,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     return personnel.filter(emp => isEmployeeEligibleForMonth(emp, Number(calcYear), Number(calcMonth))).map((emp) => {
       const alloc = allocMap[emp.employeeCode];
       const dept = alloc ? (departmentNameMap[alloc.departmentCategoryId] || 'کارگاه تولیدی') : 'کارگاه تولیدی';
-      const contract = findMatchingContractForDate(db.personnelContracts || [], emp.employeeCode, calcYear, calcMonth, activePeriodId);
+      const fallbackContractId =
+        (attendancePayrollCalculations.rows?.find(r => r.employee.employeeCode === emp.employeeCode) as any)?.contractId ||
+        monthlyRegisteredPayrollItems?.find((it: any) => it.employeeCode === emp.employeeCode)?.contractId;
+      const contract = findMatchingContractForDate(db.personnelContracts || [], emp.employeeCode, calcYear, calcMonth, activePeriodId, fallbackContractId);
       const activeRates = getMatchingSalaryBaseRate(db, calcYear, calcMonth, activePeriodId);
 
       const dailyBase = (activeRates && Number(activeRates.dailyBaseSalary) > 0)
@@ -9258,18 +9261,18 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   }, [db, activePeriodId]);
 
   const searchedPersonnel = useMemo(() => {
-    const q = empSearch.trim().toLowerCase();
+    const q = empSearch.trim();
     const filtered = db.personnel.filter(p => {
       if (p.periodId !== activePeriodId) return false;
 
       if (q) {
         const matchesSearch =
-          p.fullName?.toLowerCase().includes(q) ||
-          p.employeeCode.toLowerCase().includes(q) ||
-          p.attendanceCode?.toLowerCase().includes(q) ||
-          p.role?.toLowerCase().includes(q) ||
-          p.nationalId?.includes(q) ||
-          p.mobile?.includes(q);
+          matchPersianString(p.fullName, q) ||
+          matchPersianString(p.employeeCode, q) ||
+          matchPersianString(p.attendanceCode, q) ||
+          matchPersianString(p.role, q) ||
+          matchPersianString(p.nationalId, q) ||
+          matchPersianString(p.mobile, q);
         if (!matchesSearch) return false;
       }
 
@@ -15082,24 +15085,31 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       {/* Department Filter */}
                       <div>
                         <label className="block text-[10px] font-bold text-slate-400 mb-1">دپارتمان تولید</label>
-                        <select
+                        <SearchableSelect
+                          variant="dark"
                           value={empDeptFilter}
-                          onChange={(e) => setEmpDeptFilter(e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-200 text-xs font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
-                        >
-                          <option value="all">همه دپارتمان‌ها ({toPersianDigits(personnel.length)})</option>
-                          <option value="cat-4">
-                            بخش مشترک / سربار کارگاه ({toPersianDigits(personnel.filter(p => {
-                              const a = allocMap[p.employeeCode];
-                              return !a || a.departmentCategoryId === 'cat-4' || a.departmentCategoryId.includes('cat-4');
-                            }).length)})
-                          </option>
-                          {categories.filter(c => !isSharedDeptCat(c.id)).map(cat => (
-                            <option key={cat.id} value={cat.id}>
-                              {cat.name} ({toPersianDigits(personnel.filter(p => allocMap[p.employeeCode]?.departmentCategoryId === cat.id).length)})
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setEmpDeptFilter(val || 'all')}
+                          placeholder="همه دپارتمان‌ها"
+                          searchPlaceholder="جستجوی دپارتمان..."
+                          options={[
+                            { value: 'all', label: `همه دپارتمان‌ها (${toPersianDigits(personnel.length)})` },
+                            {
+                              value: 'cat-4',
+                              label: `بخش مشترک / سربار کارگاه (${toPersianDigits(
+                                personnel.filter((p) => {
+                                  const a = allocMap[p.employeeCode];
+                                  return !a || a.departmentCategoryId === 'cat-4' || a.departmentCategoryId.includes('cat-4');
+                                }).length
+                              )})`,
+                            },
+                            ...categories
+                              .filter((c) => !isSharedDeptCat(c.id))
+                              .map((cat) => ({
+                                value: cat.id,
+                                label: `${cat.name} (${toPersianDigits(personnel.filter((p) => allocMap[p.employeeCode]?.departmentCategoryId === cat.id).length)})`,
+                              })),
+                          ]}
+                        />
                       </div>
 
                       {/* Insurance Filter */}
@@ -15813,17 +15823,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <label htmlFor="emp-dept" className="block text-[11px] font-bold text-slate-300 mb-1.5">
                                 دپارتمان تولیدی / بخش
                               </label>
-                              <select
+                              <SearchableSelect
                                 id="emp-dept"
-                                className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
+                                variant="dark"
                                 value={newDeptId}
-                                onChange={(e) => setNewDeptId(e.target.value)}
-                              >
-                                <option value="cat-4">کادر مشترک / سربار کارگاه (خدماتی-مدیریتی)</option>
-                                {categories.filter(c => !isSharedDeptCat(c.id)).map(c => (
-                                  <option key={c.id} value={c.id}>دپارتمان خط تولید {c.name}</option>
-                                ))}
-                              </select>
+                                onChange={(val) => setNewDeptId(val || 'cat-4')}
+                                placeholder="انتخاب دپارتمان تولیدی..."
+                                searchPlaceholder="جستجوی دپارتمان..."
+                                options={[
+                                  { value: 'cat-4', label: 'کادر مشترک / سربار کارگاه (خدماتی-مدیریتی)' },
+                                  ...categories
+                                    .filter((c) => !isSharedDeptCat(c.id))
+                                    .map((c) => ({ value: c.id, label: `دپارتمان خط تولید ${c.name}` })),
+                                ]}
+                              />
                             </div>
                           </div>
 
@@ -15833,17 +15846,21 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <label htmlFor="pers-cat-select" className="block text-[11px] font-bold text-slate-300 mb-1.5">
                                 دسته‌بندی پرسنل
                               </label>
-                              <select
+                              <SearchableSelect
                                 id="pers-cat-select"
-                                className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
+                                variant="dark"
                                 value={personnelCategoryId}
-                                onChange={(e) => setPersonnelCategoryId(e.target.value)}
-                              >
-                                <option value="">بدون دسته‌بندی خاص</option>
-                                {(db.personnelCategories || []).map(cat => (
-                                  <option key={cat.id} value={cat.id}>{cat.name}</option>
-                                ))}
-                              </select>
+                                onChange={setPersonnelCategoryId}
+                                placeholder="بدون دسته‌بندی خاص"
+                                searchPlaceholder="جستجوی دسته‌بندی پرسنل..."
+                                options={[
+                                  { value: '', label: 'بدون دسته‌بندی خاص' },
+                                  ...(db.personnelCategories || []).map((cat) => ({
+                                    value: cat.id,
+                                    label: cat.name,
+                                  })),
+                                ]}
+                              />
                             </div>
                             <div>
                               <label className="block text-[11px] font-bold text-slate-300 mb-1.5">نوع محاسبات دستمزد</label>
@@ -15902,35 +15919,32 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <label htmlFor="fixed-shift-select" className="block text-[11px] font-bold text-slate-300 mb-1.5">
                                 شیفت اختصاصی (در حالت شیفت ثابت)
                               </label>
-                              <select
+                              <SearchableSelect
                                 id="fixed-shift-select"
-                                className={`w-full px-3 py-2 bg-slate-950 border rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer transition-colors ${
-                                  shiftScheduleType === 'fixed' ? 'border-rose-500/40' : 'border-slate-800 opacity-50 cursor-not-allowed'
-                                }`}
+                                variant="dark"
                                 value={fixedShiftId}
-                                onChange={(e) => setFixedShiftId(e.target.value)}
                                 disabled={shiftScheduleType !== 'fixed'}
-                              >
-                                <option value="none">بدون شیفت (پیش‌فرض)</option>
-                                <optgroup label="بخش‌های مجاز خط تولید (ماتریس توانمندی)">
-                                  {(db.productionSections || [])
-                                    .filter(sec => (editingEmp?.capabilities || []).includes(sec.id))
-                                    .map(sec => (
-                                      <option key={sec.id} value={sec.id}>
-                                        {sec.name} ({toPersianDigits(sec.startTime)} الی {toPersianDigits(sec.endTime)})
-                                      </option>
-                                    ))}
-                                </optgroup>
-                                <optgroup label="شیفت‌های مجاز سامانه (ماتریس توانمندی)">
-                                  {(shiftsList || [])
-                                    .filter(sh => (editingEmp?.capabilities || []).includes(sh.id))
-                                    .map(sh => (
-                                      <option key={sh.id} value={sh.id}>
-                                        {sh.name} ({toPersianDigits(sh.startTime)} الی {toPersianDigits(sh.endTime)})
-                                      </option>
-                                    ))}
-                                </optgroup>
-                              </select>
+                                onChange={(val) => setFixedShiftId(val || 'none')}
+                                placeholder="بدون شیفت (پیش‌فرض)"
+                                searchPlaceholder="جستجوی بخش یا شیفت..."
+                                options={[
+                                  { value: 'none', label: 'بدون شیفت (پیش‌فرض)' },
+                                  ...(db.productionSections || [])
+                                    .filter((sec) => (editingEmp?.capabilities || []).includes(sec.id))
+                                    .map((sec) => ({
+                                      value: sec.id,
+                                      label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
+                                      subLabel: 'بخش مجاز خط تولید',
+                                    })),
+                                  ...(shiftsList || [])
+                                    .filter((sh) => (editingEmp?.capabilities || []).includes(sh.id))
+                                    .map((sh) => ({
+                                      value: sh.id,
+                                      label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
+                                      subLabel: 'شیفت مجاز سامانه',
+                                    })),
+                                ]}
+                              />
                               <p className="text-[9.5px] text-slate-400 mt-1">
                                 {shiftScheduleType === 'fixed'
                                   ? 'مبنای محاسبات حقوق و حضور روزانه این پرسنل خواهد بود.'
@@ -16359,16 +16373,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <div>
                                 <label className="block text-[10.5px] font-bold text-slate-400 mb-1">انتخاب بانک</label>
-                                <select
-                                  className="w-full text-xs p-2 border border-slate-800 rounded-xl bg-slate-950 text-slate-200 font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
+                                <SearchableSelect
+                                  variant="dark"
                                   value={bankName}
-                                  onChange={(e) => setBankName(e.target.value)}
-                                >
-                                  <option value="">-- انتخاب بانک --</option>
-                                  {activeBanks.map((bName) => (
-                                    <option key={bName} value={bName}>{bName}</option>
-                                  ))}
-                                </select>
+                                  onChange={setBankName}
+                                  placeholder="-- انتخاب بانک --"
+                                  searchPlaceholder="جستجوی نام بانک..."
+                                  options={[
+                                    { value: '', label: '-- انتخاب بانک --' },
+                                    ...activeBanks.map((bName) => ({ value: bName, label: bName })),
+                                  ]}
+                                />
                               </div>
                               <div>
                                 <label className="block text-[10.5px] font-bold text-slate-400 mb-1">افزودن بانک جدید</label>
@@ -16610,23 +16625,26 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <label htmlFor="departure-reason-sel" className="block text-[10.5px] font-bold text-slate-300 mb-1">
                                 علت ترک کار
                               </label>
-                              <select
+                              <SearchableSelect
                                 id="departure-reason-sel"
-                                className="w-full px-3 py-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-slate-200 font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
+                                variant="dark"
                                 value={departureReason}
-                                onChange={(e) => setDepartureReason(e.target.value)}
-                              >
-                                <option value="استعفا">استعفای کارمند</option>
-                                <option value="اتمام قرارداد">اتمام مدت قرارداد کاری</option>
-                                <option value="ترک کار بدون استعفا">ترک کار بدون استعفا</option>
-                                <option value="اخراج">اخراج</option>
-                                <option value="توافق طرفین">توافق طرفین (تسویه توافقی)</option>
-                                <option value="اخراج / قطع همکاری">اخراج / قطع همکاری توسط کارفرما</option>
-                                <option value="تعدیل نیرو">تعدیل نیرو</option>
-                                <option value="بازنشستگی">بازنشستگی</option>
-                                <option value="ازکارافتادگی">ازکارافتادگی</option>
-                                <option value="سایر">سایر دلایل</option>
-                              </select>
+                                onChange={setDepartureReason}
+                                placeholder="انتخاب علت ترک کار..."
+                                searchPlaceholder="جستجوی علت ترک کار..."
+                                options={[
+                                  { value: 'استعفا', label: 'استعفای کارمند' },
+                                  { value: 'اتمام قرارداد', label: 'اتمام مدت قرارداد کاری' },
+                                  { value: 'ترک کار بدون استعفا', label: 'ترک کار بدون استعفا' },
+                                  { value: 'اخراج', label: 'اخراج' },
+                                  { value: 'توافق طرفین', label: 'توافق طرفین (تسویه توافقی)' },
+                                  { value: 'اخراج / قطع همکاری', label: 'اخراج / قطع همکاری توسط کارفرما' },
+                                  { value: 'تعدیل نیرو', label: 'تعدیل نیرو' },
+                                  { value: 'بازنشستگی', label: 'بازنشستگی' },
+                                  { value: 'ازکارافتادگی', label: 'ازکارافتادگی' },
+                                  { value: 'سایر', label: 'سایر دلایل' },
+                                ]}
+                              />
                             </div>
                           </div>
 
@@ -16974,17 +16992,21 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                         <div>
                           <label htmlFor="section-dept-inp" className="block text-[10.5px] font-bold text-slate-300 mb-1">انتساب به دپارتمان تولید (خط تولید)</label>
-                          <select
+                          <SearchableSelect
                             id="section-dept-inp"
-                            className="w-full px-3 py-2 bg-slate-950 border border-slate-800 text-slate-100 rounded-xl text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
+                            variant="dark"
                             value={sectionDeptId || ''}
-                            onChange={(e) => setSectionDeptId(e.target.value)}
-                          >
-                            <option value="">-- بدون انتساب دپارتمان --</option>
-                            {categories.map(cat => (
-                              <option key={cat.id} value={cat.id}>دپارتمان خط تولید {cat.name}</option>
-                            ))}
-                          </select>
+                            onChange={setSectionDeptId}
+                            placeholder="-- بدون انتساب دپارتمان --"
+                            searchPlaceholder="جستجوی دپارتمان..."
+                            options={[
+                              { value: '', label: '-- بدون انتساب دپارتمان --' },
+                              ...categories.map((cat) => ({
+                                value: cat.id,
+                                label: `دپارتمان خط تولید ${cat.name}`,
+                              })),
+                            ]}
+                          />
                         </div>
 
                         <div>
@@ -17202,8 +17224,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               .filter(p => {
                                 if (!isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth))) return false;
                                 if (!capabilitySearchQuery.trim()) return true;
-                                const term = capabilitySearchQuery.toLowerCase();
-                                return (p.fullName || '').toLowerCase().includes(term) || (p.employeeCode || '').includes(term);
+                                return matchPersianString(p.fullName, capabilitySearchQuery) || matchPersianString(p.employeeCode, capabilitySearchQuery);
                               })
                               .map(p => {
                                 return (
@@ -17340,18 +17361,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               </p>
                             </div>
                             <div className="flex items-center gap-2">
-                              <select
+                              <SearchableSelect
                                 id="proposal-select"
+                                variant="dark"
+                                className="min-w-[240px]"
                                 value={selectedProposalId}
-                                onChange={(e) => handleSelectProposal(e.target.value)}
-                                className="bg-indigo-950 text-indigo-100 border-2 border-indigo-505/30 rounded-xl px-3 py-1.5 text-xs font-extrabold focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer min-w-[240px]"
-                              >
-                                {draftProposals.map((prop) => (
-                                  <option key={prop.id} value={prop.id} className="bg-slate-950 text-slate-200">
-                                    {prop.name}
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={handleSelectProposal}
+                                placeholder="انتخاب پیشنهاد..."
+                                searchPlaceholder="جستجوی عنوان پیشنهاد..."
+                                options={draftProposals.map((prop) => ({
+                                  value: prop.id,
+                                  label: prop.name,
+                                }))}
+                              />
                               <span className="text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 px-2.5 py-1 rounded-xl font-bold">
                                 تعداد گزینه‌ها: {toPersianDigits(draftProposals.length)} مورد
                               </span>
@@ -17431,23 +17453,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                                         </div>
 
                                                         <div className="flex items-center gap-1 text-[9.5px]">
-                                                          <select
+                                                          <SearchableSelect
+                                                            variant="dark"
+                                                            className="min-w-[140px] max-w-[180px]"
                                                             value={assign.isPlaceholder ? '' : assign.employeeCode}
-                                                            onChange={(e) => handleAssignDraftWorker(assign.id, e.target.value)}
-                                                            className="bg-slate-950 text-slate-300 border border-slate-800 rounded px-1 py-0.5 text-[9px] focus:outline-none focus:ring-1 focus:ring-indigo-500 max-w-[120px] cursor-pointer"
-                                                          >
-                                                            <option value="">-- [بدون تخصص / خالی] --</option>
-                                                            {emp && (
-                                                              <option key={emp.employeeCode} value={emp.employeeCode} className="font-bold">
-                                                                {emp.fullName}
-                                                              </option>
-                                                            )}
-                                                            {cands.map(c => (
-                                                              <option key={c.employeeCode} value={c.employeeCode}>
-                                                                {c.fullName} (کد {c.employeeCode})
-                                                              </option>
-                                                            ))}
-                                                          </select>
+                                                            onChange={(val) => handleAssignDraftWorker(assign.id, val)}
+                                                            placeholder="-- خالی --"
+                                                            searchPlaceholder="جستجوی نام یا کد پرسنل..."
+                                                            options={[
+                                                              { value: '', label: '-- [بدون تخصص / خالی] --' },
+                                                              ...(emp
+                                                                ? [{ value: emp.employeeCode, label: emp.fullName, searchText: `${emp.fullName} ${emp.employeeCode}` }]
+                                                                : []),
+                                                              ...cands.map((c) => ({
+                                                                value: c.employeeCode,
+                                                                label: `${c.fullName} (کد ${c.employeeCode})`,
+                                                                searchText: `${c.fullName} ${c.employeeCode}`,
+                                                              })),
+                                                            ]}
+                                                          />
 
                                                           {!assign.isPlaceholder && (
                                                             <>
@@ -17764,25 +17788,22 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                          <div className="pt-2">
                                            {isAdding ? (
                                              <div className="space-y-1.5 bg-slate-955 p-2 rounded-lg border border-slate-800 animate-scaleIn">
-                                               <select
-                                                 className="w-full px-2 py-1 bg-slate-950 border border-slate-800 rounded text-[10px] text-white focus:outline-none focus:ring-1 focus:ring-rose-500"
+                                               <SearchableSelect
+                                                 variant="dark"
                                                  value={addingEmpCode}
-                                                 onChange={(e) => setAddingEmpCode(e.target.value)}
-                                               >
-                                                 <option value="">-- انتخاب پرسنل واجد شرایط --</option>
-                                                 {personnel
+                                                 onChange={(val) => setAddingEmpCode(val)}
+                                                 placeholder="-- انتخاب پرسنل واجد شرایط --"
+                                                 searchPlaceholder="جستجوی نام یا کد پرسنلی..."
+                                                 options={personnel
                                                    .filter(p => isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth)) && isCapable(p, sec.id))
                                                    .filter(p => !shiftAssignmentsList.some(a => a.dayName === selectedDayTab && (a.employeeCode === p.employeeCode || a.substitutedEmployeeCode === p.employeeCode)))
-                                                   .map(p => (
-                                                     <option 
-                                                       key={p.employeeCode} 
-                                                       value={p.employeeCode}
-                                                       className="bg-slate-900"
-                                                     >
-                                                       {p.fullName} (کد: {p.employeeCode})
-                                                     </option>
-                                                   ))}
-                                               </select>
+                                                   .map(p => ({
+                                                     value: p.employeeCode,
+                                                     label: `${p.fullName} (کد: ${p.employeeCode})`,
+                                                     searchText: `${p.fullName} ${p.employeeCode}`,
+                                                   }))}
+                                                 className="text-[10px]"
+                                               />
                                                <div className="flex gap-1">
                                                  <button
                                                    type="button"
@@ -17858,29 +17879,27 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       <form onSubmit={handleRegisterSubstitute} className="space-y-4">
                         <div className="space-y-1.5">
                           <label htmlFor="sub-select-modal" className="block text-[10.5px] font-bold text-slate-300">انتخاب کارگر جانشین (دارای تاییدیه توانمندی در بخش {deptName}):</label>
-                          <select
+                          <SearchableSelect
                             id="sub-select-modal"
-                            className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white focus:outline-none focus:ring-1 focus:ring-rose-500"
+                            variant="dark"
                             value={substituteEmpCode}
-                            onChange={(e) => setSubstituteEmpCode(e.target.value)}
-                            required
-                          >
-                            <option value="">-- انتخاب پرسنل جانشین واجد شرایط --</option>
-                            {capablePersonnel.map(p => {
-                              const status = findStaffStatusInShift(p.employeeCode, assign.dayName, assign.shiftId);
-                              const isBusy = !!status;
-                              return (
-                                <option 
-                                  key={p.employeeCode} 
-                                  value={p.employeeCode}
-                                  disabled={isBusy}
-                                  className="bg-slate-900"
-                                >
-                                  {p.fullName} (کد: {p.employeeCode}) {isBusy ? ` [مشغول در ${catMap[status.deptId] || 'بخش دگر'}]` : ''}
-                                </option>
-                              );
-                            })}
-                          </select>
+                            onChange={setSubstituteEmpCode}
+                            placeholder="-- انتخاب پرسنل جانشین واجد شرایط --"
+                            searchPlaceholder="جستجوی نام یا کد پرسنل..."
+                            options={[
+                              { value: '', label: '-- انتخاب پرسنل جانشین واجد شرایط --' },
+                              ...capablePersonnel.map((p) => {
+                                const status = findStaffStatusInShift(p.employeeCode, assign.dayName, assign.shiftId);
+                                const isBusy = !!status;
+                                return {
+                                  value: p.employeeCode,
+                                  label: `${p.fullName} (کد: ${p.employeeCode})${isBusy ? ` [مشغول در ${catMap[status.deptId] || 'بخش دگر'}]` : ''}`,
+                                  searchText: `${p.fullName} ${p.employeeCode}`,
+                                  disabled: isBusy,
+                                };
+                              }),
+                            ]}
+                          />
                         </div>
 
                         <div className="flex gap-2 justify-end pt-2">
@@ -20233,15 +20252,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 mb-1">نام یا فیلد مرجع دستمزد</label>
-                    <select
+                    <SearchableSelect
+                      variant="light"
                       value={insuredItemKey}
-                      onChange={(e) => setInsuredItemKey(e.target.value)}
-                      className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs bg-slate-50 font-bold focus:bg-white focus:outline-none focus:ring-1 focus:ring-rose-500 cursor-pointer"
-                    >
-                      {INSURED_ITEM_OPTIONS.map(opt => (
-                        <option key={opt.key} value={opt.key}>{opt.defaultLabel}</option>
-                      ))}
-                    </select>
+                      onChange={setInsuredItemKey}
+                      placeholder="انتخاب آیتم دستمزد..."
+                      searchPlaceholder="جستجوی آیتم دستمزد..."
+                      options={INSURED_ITEM_OPTIONS.map((opt) => ({
+                        value: opt.key,
+                        label: opt.defaultLabel,
+                      }))}
+                    />
                   </div>
 
                   <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
@@ -20509,15 +20530,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 mb-1">نام یا فیلد مرجع دستمزد</label>
-                    <select
+                    <SearchableSelect
+                      variant="light"
                       value={leaveBuyoutItemKey}
-                      onChange={(e) => setLeaveBuyoutItemKey(e.target.value)}
-                      className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs bg-slate-50 font-bold focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
-                    >
-                      {INSURED_ITEM_OPTIONS.map(opt => (
-                        <option key={opt.key} value={opt.key}>{opt.defaultLabel}</option>
-                      ))}
-                    </select>
+                      onChange={setLeaveBuyoutItemKey}
+                      placeholder="انتخاب آیتم دستمزد..."
+                      searchPlaceholder="جستجوی آیتم دستمزد..."
+                      options={INSURED_ITEM_OPTIONS.map((opt) => ({
+                        value: opt.key,
+                        label: opt.defaultLabel,
+                      }))}
+                    />
                   </div>
 
                   <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
@@ -20785,15 +20808,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 mb-1">نام یا فیلد مرجع دستمزد</label>
-                    <select
+                    <SearchableSelect
+                      variant="light"
                       value={taxableItemKey}
-                      onChange={(e) => setTaxableItemKey(e.target.value)}
-                      className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs bg-slate-50 font-bold focus:bg-white focus:outline-none focus:ring-1 focus:ring-rose-500 cursor-pointer"
-                    >
-                      {TAXABLE_ITEM_OPTIONS.map(opt => (
-                        <option key={opt.key} value={opt.key}>{opt.defaultLabel}</option>
-                      ))}
-                    </select>
+                      onChange={setTaxableItemKey}
+                      placeholder="انتخاب آیتم مشمول مالیات..."
+                      searchPlaceholder="جستجوی آیتم دستمزد..."
+                      options={TAXABLE_ITEM_OPTIONS.map((opt) => ({
+                        value: opt.key,
+                        label: opt.defaultLabel,
+                      }))}
+                    />
                   </div>
 
                   <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
@@ -22605,10 +22630,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 </button>
                               )}
                             </div>
-                            <select
+                            <SearchableSelect
+                              variant="dark"
                               value={conSalaryBaseRateId}
-                              onChange={(e) => {
-                                const nextId = e.target.value;
+                              onChange={(nextId) => {
                                 setConSalaryBaseRateId(nextId);
                                 const chosen = nextId
                                   ? availableRates.find((r: any) => r.id === nextId)
@@ -22626,21 +22651,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   }
                                 }
                               }}
-                              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-[11px] font-bold text-slate-100 focus:outline-none focus:border-rose-500 cursor-pointer"
-                            >
-                          <option value="">
-                            {autoMatchedRate
-                              ? `تشخیص خودکار بر اساس تاریخ قرارداد (${autoMatchedRate.title ? `${autoMatchedRate.title} — ` : ''}سال ${toPersianDigits(autoMatchedRate.year)}${autoMatchedRate.startDate ? ` | ${toPersianDigits(autoMatchedRate.startDate)} تا ${toPersianDigits(autoMatchedRate.endDate || '')}` : ''})`
-                              : 'تشخیص خودکار بر اساس تاریخ شروع قرارداد'}
-                          </option>
-                          {availableRates.map((r: SalaryBaseRate) => (
-                            <option key={r.id} value={r.id}>
-                              {r.title ? `${r.title} — ` : ''}سال {toPersianDigits(r.year)}
-                              {r.startDate && r.endDate ? ` (${toPersianDigits(r.startDate)} تا ${toPersianDigits(r.endDate)})` : ' (کل سال)'}
-                              {` — پایه روزانه: ${toPersianDigits(formatWithCommas(r.dailyBaseSalary))} ریال`}
-                            </option>
-                          ))}
-                        </select>
+                              placeholder={
+                                autoMatchedRate
+                                  ? `تشخیص خودکار بر اساس تاریخ قرارداد (${autoMatchedRate.title ? `${autoMatchedRate.title} — ` : ''}سال ${toPersianDigits(autoMatchedRate.year)})`
+                                  : 'تشخیص خودکار بر اساس تاریخ شروع قرارداد'
+                              }
+                              searchPlaceholder="جستجوی عنوان یا سال پایه حقوق..."
+                              options={[
+                                {
+                                  value: '',
+                                  label: autoMatchedRate
+                                    ? `تشخیص خودکار بر اساس تاریخ قرارداد (${autoMatchedRate.title ? `${autoMatchedRate.title} — ` : ''}سال ${toPersianDigits(autoMatchedRate.year)}${autoMatchedRate.startDate ? ` | ${toPersianDigits(autoMatchedRate.startDate)} تا ${toPersianDigits(autoMatchedRate.endDate || '')}` : ''})`
+                                    : 'تشخیص خودکار بر اساس تاریخ شروع قرارداد',
+                                },
+                                ...availableRates.map((r: SalaryBaseRate) => ({
+                                  value: r.id,
+                                  label: `${r.title ? `${r.title} — ` : ''}سال ${toPersianDigits(r.year)}${r.startDate && r.endDate ? ` (${toPersianDigits(r.startDate)} تا ${toPersianDigits(r.endDate)})` : ' (کل سال)'} — پایه روزانه: ${toPersianDigits(formatWithCommas(r.dailyBaseSalary))} ریال`,
+                                })),
+                              ]}
+                            />
                         {activeSelectedRate && (
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px] text-slate-400">
                             <span>
@@ -25552,24 +25581,27 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   <label className="block text-[11px] font-bold text-slate-300">
                     علت ترک کار:
                   </label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={departureModalState.reason}
-                    onChange={(e) =>
-                      setDepartureModalState(prev => (prev ? { ...prev, reason: e.target.value } : null))
+                    onChange={(val) =>
+                      setDepartureModalState((prev) => (prev ? { ...prev, reason: val } : null))
                     }
-                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 focus:border-rose-500 rounded-xl text-xs text-slate-100 font-bold focus:outline-none cursor-pointer"
-                  >
-                    <option value="استعفا">استعفای کارمند</option>
-                    <option value="اتمام قرارداد">اتمام مدت قرارداد کاری</option>
-                    <option value="ترک کار بدون استعفا">ترک کار بدون استعفا</option>
-                    <option value="اخراج">اخراج</option>
-                    <option value="توافق طرفین">توافق طرفین (تسویه توافقی)</option>
-                    <option value="اخراج / قطع همکاری">اخراج / قطع همکاری توسط کارفرما</option>
-                    <option value="تعدیل نیرو">تعدیل نیرو</option>
-                    <option value="بازنشستگی">بازنشستگی</option>
-                    <option value="ازکارافتادگی">ازکارافتادگی</option>
-                    <option value="سایر">سایر دلایل</option>
-                  </select>
+                    placeholder="انتخاب علت ترک کار..."
+                    searchPlaceholder="جستجوی علت ترک کار..."
+                    options={[
+                      { value: 'استعفا', label: 'استعفای کارمند' },
+                      { value: 'اتمام قرارداد', label: 'اتمام مدت قرارداد کاری' },
+                      { value: 'ترک کار بدون استعفا', label: 'ترک کار بدون استعفا' },
+                      { value: 'اخراج', label: 'اخراج' },
+                      { value: 'توافق طرفین', label: 'توافق طرفین (تسویه توافقی)' },
+                      { value: 'اخراج / قطع همکاری', label: 'اخراج / قطع همکاری توسط کارفرما' },
+                      { value: 'تعدیل نیرو', label: 'تعدیل نیرو' },
+                      { value: 'بازنشستگی', label: 'بازنشستگی' },
+                      { value: 'ازکارافتادگی', label: 'ازکارافتادگی' },
+                      { value: 'سایر', label: 'سایر دلایل' },
+                    ]}
+                  />
                 </div>
               </div>
 

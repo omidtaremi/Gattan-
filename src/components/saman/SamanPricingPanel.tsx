@@ -26,7 +26,7 @@ import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 import { SearchableSelect, type SearchableSelectOption } from '../SearchableSelect';
 import { SamanPriceTrendPanel } from '../SamanPriceTrendPanel';
-import { toPersianDigits } from '../../utils/persianUtils';
+import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 import {
   approveSamanLedgerPricesApi,
   deleteSamanEntityMappingApi,
@@ -286,7 +286,7 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
   };
 
   const filteredCandidates = useMemo(() => {
-    const q = matchSearch.trim().toLowerCase();
+    const q = matchSearch.trim();
     return (workspace?.candidates || []).filter((c) => {
       if (matchFilter === 'unmatched' && c.mappedErpId) return false;
       if (matchFilter === 'matched' && !c.mappedErpId) return false;
@@ -294,25 +294,25 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
       if (matchFilter === 'suggested' && !(!c.mappedErpId && c.suggestedErpId)) return false;
       if (!q) return true;
       return (
-        c.samanTafsiliName.toLowerCase().includes(q) ||
-        c.samanTafsiliCode.toLowerCase().includes(q) ||
-        (c.mappedErpName || '').toLowerCase().includes(q) ||
-        (c.mappedErpCode || '').toLowerCase().includes(q) ||
-        (c.suggestedErpName || '').toLowerCase().includes(q)
+        matchPersianString(c.samanTafsiliName, q) ||
+        matchPersianString(c.samanTafsiliCode, q) ||
+        matchPersianString(c.mappedErpName, q) ||
+        matchPersianString(c.mappedErpCode, q) ||
+        matchPersianString(c.suggestedErpName, q)
       );
     });
   }, [workspace, matchFilter, matchSearch]);
 
   const filteredProposals = useMemo(() => {
-    const q = proposalSearch.trim().toLowerCase();
+    const q = proposalSearch.trim();
     return (workspace?.proposals || []).filter((p) => {
       if (!showAlreadyApproved && p.alreadyApproved) return false;
       if (!q) return true;
       return (
-        p.erpTargetName.toLowerCase().includes(q) ||
-        p.sanadCode.toLowerCase().includes(q) ||
-        (p.sanadRef || '').toLowerCase().includes(q) ||
-        (p.counterpartyTitle || '').toLowerCase().includes(q)
+        matchPersianString(p.erpTargetName, q) ||
+        matchPersianString(p.sanadCode, q) ||
+        matchPersianString(p.sanadRef, q) ||
+        matchPersianString(p.counterpartyTitle, q)
       );
     });
   }, [workspace, showAlreadyApproved, proposalSearch]);
@@ -386,7 +386,7 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
   };
 
   const filteredHistory = useMemo(() => {
-    const q = historySearch.trim().toLowerCase();
+    const q = historySearch.trim();
     if (!q) return history;
     return history.filter((h) =>
       [
@@ -400,7 +400,7 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
         h.approvedBy,
       ]
         .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(q))
+        .some((v) => matchPersianString(v, q))
     );
   }, [history, historySearch]);
 

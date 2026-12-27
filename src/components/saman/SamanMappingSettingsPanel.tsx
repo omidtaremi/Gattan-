@@ -19,7 +19,8 @@ import {
 } from 'lucide-react';
 import { ErpButton } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
-import { toPersianDigits } from '../../utils/persianUtils';
+import SearchableSelect from '../SearchableSelect';
+import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 import {
   fetchSamanKolRoleMappings,
   fetchSamanRefMappings,
@@ -518,13 +519,13 @@ export const SamanMappingSettingsPanel: React.FC<SamanMappingSettingsPanelProps>
                   {grp.roles.map((role) => {
                     const meta = SAMAN_KOL_ROLE_META[role];
                     const selectedCodes = draftKolMap[role] || [];
-                    const q = (kolSearchByRole[role] || '').trim().toLowerCase();
+                    const q = (kolSearchByRole[role] || '').trim();
                     const filteredOptions = (kolData?.availableKols || []).filter((k) => {
                       if (selectedCodes.includes(k.kolCode)) return false;
                       if (!q) return true;
                       return (
-                        k.kolCode.toLowerCase().includes(q) ||
-                        k.title.toLowerCase().includes(q)
+                        matchPersianString(k.kolCode, q) ||
+                        matchPersianString(k.title, q)
                       );
                     });
 
@@ -592,27 +593,27 @@ export const SamanMappingSettingsPanel: React.FC<SamanMappingSettingsPanelProps>
                               className="w-full pr-8 pl-2.5 py-1.5 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                             />
                           </div>
-                          <select
+                          <SearchableSelect
                             value=""
-                            onChange={(e) => {
-                              if (e.target.value) {
-                                handleAddKolToRole(role, e.target.value);
+                            onChange={(val) => {
+                              if (val) {
+                                handleAddKolToRole(role, val);
                               }
                             }}
                             disabled={filteredOptions.length === 0}
-                            className="sm:w-64 px-2.5 py-1.5 text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          >
-                            <option value="">
-                              {filteredOptions.length === 0
+                            placeholder={
+                              filteredOptions.length === 0
                                 ? '-- مورد دیگری یافت نشد --'
-                                : `+ افزودن حساب کل (${toPersianDigits(String(filteredOptions.length))})`}
-                            </option>
-                            {filteredOptions.map((opt) => (
-                              <option key={opt.kolCode} value={opt.kolCode}>
-                                {toPersianDigits(opt.kolCode)} — {opt.title}
-                              </option>
-                            ))}
-                          </select>
+                                : `+ افزودن حساب کل (${toPersianDigits(String(filteredOptions.length))})`
+                            }
+                            searchPlaceholder="جستجوی کد یا عنوان کل..."
+                            className="sm:w-64"
+                            options={filteredOptions.map((opt) => ({
+                              value: opt.kolCode,
+                              label: `${toPersianDigits(opt.kolCode)} — ${opt.title}`,
+                              searchText: `${opt.kolCode} ${opt.title}`,
+                            }))}
+                          />
                         </div>
                       </div>
                     );

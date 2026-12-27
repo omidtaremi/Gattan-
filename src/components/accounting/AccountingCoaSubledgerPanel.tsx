@@ -1425,20 +1425,20 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
               </div>
               <div className="lg:col-span-2">
                 <label className="block text-[11px] text-slate-400 mb-1">حساب معین کنترلی *</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={polControlAccId}
-                  onChange={(e) => setPolControlAccId(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  <option value="">-- انتخاب معین کنترلی --</option>
-                  {accounts
+                  onChange={(val) => setPolControlAccId(val)}
+                  placeholder="-- انتخاب معین کنترلی --"
+                  searchPlaceholder="جستجوی کد یا عنوان حساب..."
+                  options={accounts
                     .filter((a) => a.isActive && a.isPostable)
-                    .map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.code} — {a.title}
-                      </option>
-                    ))}
-                </select>
+                    .map((a) => ({
+                      value: a.id,
+                      label: `${a.code} — ${a.title}`,
+                      searchText: `${a.code} ${a.title}`,
+                    }))}
+                />
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">پیشوند کد تفصیلی</label>

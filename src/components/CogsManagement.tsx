@@ -5912,18 +5912,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               {/* Product Category Filter */}
               <div className="space-y-1">
                 <label className="text-[10px] text-slate-400 font-extrabold pr-1">دسته‌بندی محصولات:</label>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={formulaCategoryFilter}
-                  onChange={(e) => setFormulaCategoryFilter(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 text-xs text-slate-200 rounded-xl py-2 px-3 outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-sans font-medium"
-                >
-                  <option value="all" className="bg-slate-950 text-white font-bold">همه دسته‌بندی‌ها</option>
-                  {productCategories.map(cat => (
-                    <option key={cat.id} value={cat.id} className="bg-slate-950 text-white font-bold">
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setFormulaCategoryFilter(val || 'all')}
+                  placeholder="همه دسته‌بندی‌ها"
+                  searchPlaceholder="جستجوی دسته‌بندی..."
+                  options={[
+                    { value: 'all', label: 'همه دسته‌بندی‌ها' },
+                    ...productCategories.map(cat => ({ value: cat.id, label: cat.name })),
+                  ]}
+                />
               </div>
 
               {/* Filter Toggles (O(1) precomputed counts) */}
@@ -8294,40 +8293,44 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="conv-punit-premium" className="block text-[10px] font-semibold text-slate-400 mb-1">واحد خرید</label>
-                    <select
+                    <SearchableSelect
                       id="conv-punit-premium"
-                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer"
+                      variant="dark"
                       value={newConvPUnit}
-                      onChange={(e) => setNewConvPUnit(e.target.value)}
-                      required
-                    >
-                      <option value="بسته">بسته</option>
-                      <option value="کارتن">کارتن</option>
-                      <option value="جعبه">جعبه</option>
-                      <option value="شیشه">شیشه</option>
-                      <option value="قوطی">قوطی</option>
-                      <option value="شل">شل</option>
-                      <option value="گالن">گالن</option>
-                      <option value="کیلوگرم">کیلوگرم</option>
-                      <option value="عدد">عدد</option>
-                    </select>
+                      onChange={(val) => { if (val) setNewConvPUnit(val); }}
+                      placeholder="انتخاب واحد خرید..."
+                      searchPlaceholder="جستجوی واحد..."
+                      options={[
+                        { value: 'بسته', label: 'بسته' },
+                        { value: 'کارتن', label: 'کارتن' },
+                        { value: 'جعبه', label: 'جعبه' },
+                        { value: 'شیشه', label: 'شیشه' },
+                        { value: 'قوطی', label: 'قوطی' },
+                        { value: 'شل', label: 'شل' },
+                        { value: 'گالن', label: 'گالن' },
+                        { value: 'کیلوگرم', label: 'کیلوگرم' },
+                        { value: 'عدد', label: 'عدد' },
+                      ]}
+                    />
                   </div>
                   <div>
                     <label htmlFor="conv-cunit-premium" className="block text-[10px] font-semibold text-slate-400 mb-1">واحد فرمول مصرفی</label>
-                    <select
+                    <SearchableSelect
                       id="conv-cunit-premium"
-                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer"
+                      variant="dark"
                       value={newConvCUnit}
-                      onChange={(e) => setNewConvCUnit(e.target.value)}
-                      required
-                    >
-                      <option value="عدد">عدد</option>
-                      <option value="گرم">گرم</option>
-                      <option value="سی سی">سی سی</option>
-                      <option value="میلی‌لیتر">میلی‌لیتر</option>
-                      <option value="برگ">برگ</option>
-                      <option value="سانتی‌متر">سانتی‌متر</option>
-                    </select>
+                      onChange={(val) => { if (val) setNewConvCUnit(val); }}
+                      placeholder="انتخاب واحد مصرف..."
+                      searchPlaceholder="جستجوی واحد..."
+                      options={[
+                        { value: 'عدد', label: 'عدد' },
+                        { value: 'گرم', label: 'گرم' },
+                        { value: 'سی سی', label: 'سی سی' },
+                        { value: 'میلی‌لیتر', label: 'میلی‌لیتر' },
+                        { value: 'برگ', label: 'برگ' },
+                        { value: 'سانتی‌متر', label: 'سانتی‌متر' },
+                      ]}
+                    />
                   </div>
                 </div>
 
@@ -8802,16 +8805,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               {/* Department filter */}
               <div className="flex items-center gap-2">
                 <span className="text-xs text-slate-400 font-bold whitespace-nowrap">دپارتمان / گروه:</span>
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={analyticsCategoryFilter}
-                  onChange={(e) => setAnalyticsCategoryFilter(e.target.value)}
-                  className="p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 font-bold cursor-pointer transition-all"
-                >
-                  <option value="all">همه دپارتمان‌ها</option>
-                  {departmentFilterOptions.map(dept => (
-                    <option key={dept.id} value={dept.id}>{dept.name}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setAnalyticsCategoryFilter(val || 'all')}
+                  placeholder="همه دپارتمان‌ها"
+                  searchPlaceholder="جستجوی دپارتمان..."
+                  className="min-w-[180px]"
+                  options={[
+                    { value: 'all', label: 'همه دپارتمان‌ها' },
+                    ...departmentFilterOptions.map(dept => ({ value: dept.id, label: dept.name })),
+                  ]}
+                />
               </div>
 
               {/* Formula status split filter */}
@@ -9326,16 +9331,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   />
                 </div>
 
-                <select
+                <SearchableSelect
+                  variant="dark"
                   value={comparisonCategoryFilter}
-                  onChange={(e) => setComparisonCategoryFilter(e.target.value)}
-                  className="w-full sm:w-64 bg-slate-900 border border-slate-750 text-slate-100 font-bold px-4 py-2 rounded-xl text-xs sm:text-sm focus:outline-none focus:border-indigo-500 cursor-pointer shadow-sm transition-all"
-                >
-                  <option value="all">همه دپارتمان‌ها (کل فرآورده‌ها)</option>
-                  {departmentFilterOptions.map(dept => (
-                    <option key={dept.id} value={dept.id}>{dept.name}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setComparisonCategoryFilter(val || 'all')}
+                  placeholder="همه دپارتمان‌ها (کل فرآورده‌ها)"
+                  searchPlaceholder="جستجوی دپارتمان..."
+                  className="w-full sm:w-64"
+                  options={[
+                    { value: 'all', label: 'همه دپارتمان‌ها (کل فرآورده‌ها)' },
+                    ...departmentFilterOptions.map(dept => ({ value: dept.id, label: dept.name })),
+                  ]}
+                />
 
                 <select
                   value={comparisonSortMode}
@@ -10097,17 +10104,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label htmlFor="wip-category-id" className="block text-[10px] font-bold text-slate-400 mb-1">دپارتمان تولیدی</label>
-                    <select
+                    <SearchableSelect
                       id="wip-category-id"
-                      className="w-full p-2 border border-slate-850 rounded-xl text-xs bg-slate-900 text-white outline-none font-sans focus:border-indigo-500"
+                      variant="dark"
                       value={wipCategoryId}
-                      onChange={(e) => setWipCategoryId(e.target.value)}
-                    >
-                      <option value="">-- انتخاب دپارتمان --</option>
-                      {productCategories.map(cat => (
-                        <option key={cat.id} value={cat.id}>{cat.name}</option>
-                      ))}
-                    </select>
+                      onChange={(val) => setWipCategoryId(val)}
+                      placeholder="-- انتخاب دپارتمان --"
+                      searchPlaceholder="جستجوی دپارتمان..."
+                      options={productCategories.map(cat => ({ value: cat.id, label: cat.name }))}
+                    />
                   </div>
 
                   <div>
@@ -10974,12 +10979,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       <label htmlFor="inline-item-recipe-unit" className="block text-[10.5px] font-semibold text-slate-400 mb-1">
                         واحد مصرف فرمول
                       </label>
-                      <select
+                      <SearchableSelect
                         id="inline-item-recipe-unit"
-                        className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none font-bold focus:border-amber-500"
+                        variant="dark"
                         value={modalRecipeUnit}
-                        onChange={(e) => {
-                          const nextRecipeUnit = e.target.value as ItemRecipeConsumptionUnit;
+                        onChange={(val) => {
+                          if (!val) return;
+                          const nextRecipeUnit = val as ItemRecipeConsumptionUnit;
                           const autoFactor = calculateAutoRecipeConsumptionFactor(editingItemInline.unit, nextRecipeUnit);
                           setEditingItemInline({
                             ...editingItemInline,
@@ -10987,11 +10993,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             recipeConsumptionFactor: autoFactor,
                           });
                         }}
-                      >
-                        {ITEM_RECIPE_UNIT_OPTIONS.map(u => (
-                          <option key={u} value={u}>{u}</option>
-                        ))}
-                      </select>
+                        placeholder="انتخاب واحد مصرف..."
+                        searchPlaceholder="جستجوی واحد..."
+                        options={ITEM_RECIPE_UNIT_OPTIONS.map(u => ({ value: u, label: u }))}
+                      />
                     </div>
 
                     <div>
@@ -11119,16 +11124,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               {allocationModalTab === 'departmental' && (
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Category Filter */}
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={selectedAllocationCatId}
-                    onChange={(e) => setSelectedAllocationCatId(e.target.value)}
-                    className="p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none focus:ring-1 focus:ring-rose-500 font-bold"
-                  >
-                    <option value="all">همه دپارتمان‌ها</option>
-                    {departmentFilterOptions.map(dept => (
-                      <option key={dept.id} value={dept.id}>{dept.name}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => setSelectedAllocationCatId(val || 'all')}
+                    placeholder="همه دپارتمان‌ها"
+                    searchPlaceholder="جستجوی دپارتمان..."
+                    className="min-w-[180px]"
+                    options={[
+                      { value: 'all', label: 'همه دپارتمان‌ها' },
+                      ...departmentFilterOptions.map(dept => ({ value: dept.id, label: dept.name })),
+                    ]}
+                  />
 
                   {/* Search Bar */}
                   <div className="relative">
@@ -11155,9 +11162,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                     .map(cat => {
                       // Filter products inside this category
                       const filteredProducts = cat.products.filter(p => {
-                        if (!allocationSearchQuery) return true;
-                        const q = allocationSearchQuery.toLowerCase();
-                        return p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q);
+                        if (!allocationSearchQuery.trim()) return true;
+                        return matchPersianString(p.name, allocationSearchQuery) || matchPersianString(p.code, allocationSearchQuery);
                       });
 
                       if (filteredProducts.length === 0 && allocationSearchQuery) return null;
