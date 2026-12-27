@@ -183,7 +183,11 @@ export default function PosManagement({
   const [invoicePage, setInvoicePage] = useState<number>(1);
   const INVOICE_PAGE_SIZE = 25;
   const [invoicesLoading, setInvoicesLoading] = useState(false);
+  const [reportsLoading, setReportsLoading] = useState(false);
   const invoiceListAbortRef = useRef<AbortController | null>(null);
+  const reportsAbortRef = useRef<AbortController | null>(null);
+  const baseAbortRef = useRef<AbortController | null>(null);
+  const checkoutExtrasAbortRef = useRef<AbortController | null>(null);
   const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | 'erp' | PosInvoiceSourceSystem>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [invoiceDateFilterMode, setInvoiceDateFilterMode] = useState<InvoiceDateFilterMode>('today');
@@ -349,18 +353,33 @@ export default function PosManagement({
   const loadReports = useCallback(
     async (opts?: { fromDate?: string; toDate?: string; month?: number }) => {
       if (!activePeriodId || activePeriodId === 'p-default') return;
+      reportsAbortRef.current?.abort();
+      const controller = new AbortController();
+      reportsAbortRef.current = controller;
+      setReportsLoading(true);
       try {
         const fDate = opts?.fromDate ?? reportFromDate;
         const tDate = opts?.toDate ?? reportToDate;
         const m = opts?.month ?? reportMonth;
-        const repRes = await fetchPosReports(activePeriodId, activeBranchId, {
-          fromDate: fDate || undefined,
-          toDate: tDate || undefined,
-          month: m > 0 ? String(m).padStart(2, '0') : undefined,
-        });
+        const repRes = await fetchPosReports(
+          activePeriodId,
+          activeBranchId,
+          {
+            fromDate: fDate || undefined,
+            toDate: tDate || undefined,
+            month: m > 0 ? String(m).padStart(2, '0') : undefined,
+          },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted || reportsAbortRef.current !== controller) return;
         setPosReport(repRes.report);
       } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
         feedback.error(err?.message || 'خطا در دریافت گزارش فروش صندوق');
+      } finally {
+        if (reportsAbortRef.current === controller) {
+          setReportsLoading(false);
+        }
       }
     },
     [activeBranchId, activePeriodId, feedback, reportFromDate, reportMonth, reportToDate]
@@ -428,93 +447,120 @@ export default function PosManagement({
     };
   }, [invoiceDateFilterMode, invoiceSingleJalali, invoiceRangeFrom, invoiceRangeTo]);
 
-  const loadAll = useCallback(async () => {
+  const loadBaseData = useCallback(async () => {
+    if (!activePeriodId || activePeriodId === 'p-default') return;
+    baseAbortRef.current?.abort();
+    const controller = new AbortController();
+    baseAbortRef.current = controller;
+    setLoading(true);
+    try {
+      const [shRes, qiRes, vrRes, setRes] = await Promise.all([
+        fetchPosShifts(activePeriodId, activeBranchId),
+        fetchPosQuickItems(activeBranchId),
+        fetchVatItemRules(activePeriodId, activeBranchId),
+        fetchInventorySettings(activePeriodId, activeBranchId),
+      ]);
+      if (controller.signal.aborted || baseAbortRef.current !== controller) return;
+      setShifts(shRes.shifts);
+      setQuickItems(qiRes.items);
+      setVatRules(vrRes.rules);
+      setInvSettings(setRes.settings);
+    } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError') return;
+      feedback.error(err?.message || 'خطا در بارگذاری تنظیمات و شیفت‌های صندوق فروش');
+    } finally {
+      if (baseAbortRef.current === controller) {
+        setLoading(false);
+      }
+    }
+  }, [activeBranchId, activePeriodId, feedback]);
+
+  const loadCheckoutExtras = useCallback(async () => {
+    if (!activePeriodId || activePeriodId === 'p-default') return;
+    checkoutExtrasAbortRef.current?.abort();
+    const controller = new AbortController();
+    checkoutExtrasAbortRef.current = controller;
+    const whId = invSettings?.posWarehouseId;
+
+    await Promise.all([
+      (async () => {
+        if (!whId) {
+          if (!controller.signal.aborted) {
+            setStockMap(new Map());
+            setCostMap(new Map());
+          }
+          return;
+        }
+        try {
+          const balRes = await fetchInventoryBalances(activePeriodId, activeBranchId, {
+            warehouseId: whId,
+            itemKind: 'product',
+          });
+          if (controller.signal.aborted || checkoutExtrasAbortRef.current !== controller) return;
+          const sm = new Map<string, number>();
+          const cm = new Map<string, number>();
+          for (const r of balRes.rows) {
+            if (r.warehouseId === whId) {
+              sm.set(r.itemId, r.endingQty);
+              cm.set(r.itemId, roundRial(r.weightedAvgUnitCostRial || 0));
+            }
+          }
+          setStockMap(sm);
+          setCostMap(cm);
+        } catch {
+          // Keep existing stock map on transient failure
+        }
+      })(),
+      (async () => {
+        try {
+          const txRes = await fetchTaxSummary(activePeriodId, activeBranchId);
+          if (controller.signal.aborted || checkoutExtrasAbortRef.current !== controller) return;
+          setTaxSettings({
+            isApproved: Boolean(txRes.settings?.isApproved),
+            vatRatePercent: txRes.settings?.vatRatePercent ?? null,
+            vatOutputAccountId: txRes.settings?.vatOutputAccountId ?? null,
+          });
+        } catch {
+          // Cashier role may not have accounting_core read access; server enforces tax settings strictly
+        }
+      })(),
+    ]);
+  }, [activeBranchId, activePeriodId, invSettings?.posWarehouseId]);
+
+  const loadInvoices = useCallback(async () => {
     if (!activePeriodId || activePeriodId === 'p-default') return;
     invoiceListAbortRef.current?.abort();
     const controller = new AbortController();
     invoiceListAbortRef.current = controller;
 
-    setLoading(true);
     setInvoicesLoading(true);
     try {
       const applyInvoiceDateFilters = tab === 'invoices';
-      const [shRes, invRes, qiRes, vrRes, setRes, repRes] = await Promise.all([
-        fetchPosShifts(activePeriodId, activeBranchId),
-        fetchPosInvoices(
-          activePeriodId,
-          activeBranchId,
-          {
-            sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
-            status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
-            saleDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.saleDate : undefined,
-            fromDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.fromDate : undefined,
-            toDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.toDate : undefined,
-            month: applyInvoiceDateFilters ? activeInvoiceDateFilter.month : undefined,
-            search: debouncedInvoiceSearchQuery.trim() || undefined,
-            page: invoicePage,
-            pageSize: INVOICE_PAGE_SIZE,
-            summaryOnly: tab === 'invoices',
-          },
-          { signal: controller.signal }
-        ),
-        fetchPosQuickItems(activeBranchId),
-        fetchVatItemRules(activePeriodId, activeBranchId),
-        fetchInventorySettings(activePeriodId, activeBranchId),
-        fetchPosReports(activePeriodId, activeBranchId, {
-          fromDate: reportFromDate || undefined,
-          toDate: reportToDate || undefined,
-          month: reportMonth > 0 ? String(reportMonth).padStart(2, '0') : undefined,
-        }),
-      ]);
+      const invRes = await fetchPosInvoices(
+        activePeriodId,
+        activeBranchId,
+        {
+          sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
+          status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
+          saleDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.saleDate : undefined,
+          fromDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.fromDate : undefined,
+          toDate: applyInvoiceDateFilters ? activeInvoiceDateFilter.toDate : undefined,
+          month: applyInvoiceDateFilters ? activeInvoiceDateFilter.month : undefined,
+          search: debouncedInvoiceSearchQuery.trim() || undefined,
+          page: invoicePage,
+          pageSize: INVOICE_PAGE_SIZE,
+          summaryOnly: tab === 'invoices',
+        },
+        { signal: controller.signal }
+      );
       if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
-      setShifts(shRes.shifts);
       setInvoices(invRes.invoices);
       setInvoiceTotalCount(invRes.totalCount ?? invRes.invoices.length);
-      setQuickItems(qiRes.items);
-      setVatRules(vrRes.rules);
-      setInvSettings(setRes.settings);
-      setPosReport(repRes.report);
-
-      // Fetch stock strictly for the configured POS warehouse (single branch + single warehouse)
-      const whId = setRes.settings?.posWarehouseId;
-      if (whId) {
-        const balRes = await fetchInventoryBalances(activePeriodId, activeBranchId, {
-          warehouseId: whId,
-          itemKind: 'product',
-        });
-        if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
-        const sm = new Map<string, number>();
-        const cm = new Map<string, number>();
-        for (const r of balRes.rows) {
-          if (r.warehouseId === whId) {
-            sm.set(r.itemId, r.endingQty);
-            cm.set(r.itemId, roundRial(r.weightedAvgUnitCostRial || 0));
-          }
-        }
-        setStockMap(sm);
-        setCostMap(cm);
-      } else {
-        setStockMap(new Map());
-        setCostMap(new Map());
-      }
-
-      try {
-        const txRes = await fetchTaxSummary(activePeriodId, activeBranchId);
-        if (controller.signal.aborted || invoiceListAbortRef.current !== controller) return;
-        setTaxSettings({
-          isApproved: Boolean(txRes.settings?.isApproved),
-          vatRatePercent: txRes.settings?.vatRatePercent ?? null,
-          vatOutputAccountId: txRes.settings?.vatOutputAccountId ?? null,
-        });
-      } catch {
-        // Cashier role may not have accounting_core read access; server enforces tax settings strictly
-      }
     } catch (err: any) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      feedback.error(err?.message || 'خطا در بارگذاری اطلاعات صندوق فروش');
+      feedback.error(err?.message || 'خطا در بارگذاری فاکتورهای فروش');
     } finally {
       if (invoiceListAbortRef.current === controller) {
-        setLoading(false);
         setInvoicesLoading(false);
       }
     }
@@ -530,18 +576,57 @@ export default function PosManagement({
     invoicePage,
     invoiceSourceFilter,
     invoiceStatusFilter,
-    reportFromDate,
-    reportMonth,
-    reportToDate,
     tab,
   ]);
 
+  const loadAll = useCallback(async () => {
+    const tasks: Array<Promise<unknown>> = [loadBaseData()];
+    if (tab === 'checkout' || tab === 'invoices') {
+      tasks.push(loadInvoices());
+    }
+    if (tab === 'checkout') {
+      tasks.push(loadCheckoutExtras());
+    }
+    if (tab === 'reports') {
+      tasks.push(loadReports());
+    }
+    await Promise.all(tasks);
+  }, [loadBaseData, loadCheckoutExtras, loadInvoices, loadReports, tab]);
+
+  // 1) Base metadata (shifts, quick items, VAT rules, inventory settings) only on branch/period change
   useEffect(() => {
-    void loadAll();
+    void loadBaseData();
+    return () => {
+      baseAbortRef.current?.abort();
+    };
+  }, [loadBaseData]);
+
+  // 2) Invoice list independently on tab/filter/search/page change (never blocked by reports or base calls)
+  useEffect(() => {
+    if (tab !== 'checkout' && tab !== 'invoices') return;
+    void loadInvoices();
     return () => {
       invoiceListAbortRef.current?.abort();
     };
-  }, [loadAll]);
+  }, [loadInvoices, tab]);
+
+  // 3) Stock balances & tax summary only needed on checkout tab
+  useEffect(() => {
+    if (tab !== 'checkout') return;
+    void loadCheckoutExtras();
+    return () => {
+      checkoutExtrasAbortRef.current?.abort();
+    };
+  }, [loadCheckoutExtras, tab]);
+
+  // 4) Heavy POS report fetched ONLY when the reports tab is active
+  useEffect(() => {
+    if (tab !== 'reports') return;
+    void loadReports();
+    return () => {
+      reportsAbortRef.current?.abort();
+    };
+  }, [loadReports, tab]);
 
   // Suggest carry-forward opening cash from last closed shift on selected drawer
   const lastClosedShiftOnDrawer = useMemo(() => {
@@ -1526,8 +1611,8 @@ export default function PosManagement({
           title="صندوق فروش سریع (POS) و مدیریت شیفت"
           subtitle="صدور فاکتور با تاریخ قابل انتخاب در دوره فعال، پرداخت ترکیبی دقیق، انبار مشخص، مرجوعی کامل/جزئی و ثبت هم‌زمان دفترکل"
           periodName={activePeriodObj?.name || activePeriodId}
-          recordCount={posReport?.totals?.finalizedCount || 0}
-          recordLabel="فاکتور نهایی"
+          recordCount={invoiceTotalCount || posReport?.totals?.finalizedCount || 0}
+          recordLabel="فاکتور"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               {openShift ? (
@@ -2894,6 +2979,12 @@ export default function PosManagement({
             </ErpButton>
           </div>
 
+          {reportsLoading && !posReport && (
+            <div className="p-8 text-center text-xs text-slate-400 bg-slate-900 border border-slate-800 rounded-2xl inline-flex w-full items-center justify-center gap-2">
+              <RefreshCw className="w-4 h-4 text-sky-400 animate-spin" />
+              در حال محاسبه گزارش فروش صندوق...
+            </div>
+          )}
           {posReport && (
             <>
               <KpiStrip

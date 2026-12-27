@@ -10118,7 +10118,7 @@ export async function getPosReports(
     for (const inv of invoices) foldInvoice(inv);
   } else {
     const params: any[] = [branchId, periodId];
-    const where: string[] = ['branch_id = $1', 'period_id = $2'];
+    const where: string[] = ['branch_id = $1', 'period_id = $2', `status <> 'suspended'`];
     if (filters?.fromDate) {
       const fd = normalizeAccountingJalaliDate(filters.fromDate) || filters.fromDate;
       params.push(fd);
@@ -10129,33 +10129,221 @@ export async function getPosReports(
       params.push(td);
       where.push(`sale_date <= $${params.length}`);
     }
-    if (filters?.month) {
-      params.push(`${filters.month}%`);
-      where.push(`sale_date LIKE $${params.length}`);
+    if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
+      const mStr = String(filters.month).trim();
+      const range = getJalaliMonthRange(periodId, mStr);
+      if (range) {
+        params.push(range.start);
+        const startIdx = params.length;
+        params.push(range.end);
+        const endIdx = params.length;
+        where.push(`sale_date >= $${startIdx} AND sale_date <= $${endIdx}`);
+      } else if (mStr.includes('/')) {
+        params.push(`${mStr}%`);
+        where.push(`sale_date LIKE $${params.length}`);
+      } else {
+        const mNum = Number(mStr);
+        if (Number.isFinite(mNum) && mNum >= 1 && mNum <= 12) {
+          params.push(`%/${String(mNum).padStart(2, '0')}/%`);
+          where.push(`sale_date LIKE $${params.length}`);
+        }
+      }
     }
 
-    const REPORT_BATCH = 2000;
-    let lastId = '';
-    while (true) {
-      const batchParams = [...params, lastId, REPORT_BATCH];
-      const cursorIdx = params.length + 1;
-      const limitIdx = params.length + 2;
-      const res = await pool.query(
-        `SELECT *
+    const whereClause = where.join(' AND ');
+    const isReturnExpr = `(COALESCE(original_invoice_id, '') <> '' OR COALESCE(is_return_doc, FALSE) = TRUE)`;
+    const isFullRevExpr = `(status = 'voided' OR (status = 'returned' AND NOT ${isReturnExpr}))`;
+    const isActiveSaleExpr = `(NOT ${isReturnExpr} AND status IN ('finalized', 'partially_returned'))`;
+    const signExpr = `CASE WHEN ${isReturnExpr} THEN -1 ELSE 1 END`;
+
+    const [totalsRes, byDayRes, byCashierRes, creditRes, byProductRes, byPayRes, byTermRes] = await Promise.all([
+      pool.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS finalized_count,
+           COUNT(*) FILTER (WHERE ${isFullRevExpr})::int AS full_reversed_count,
+           COUNT(*) FILTER (WHERE ${isReturnExpr})::int AS partial_returns_count,
+           COALESCE(SUM(net_total) FILTER (WHERE ${isFullRevExpr}), 0)::float8 AS full_reversed_amount,
+           COALESCE(SUM(gross_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS gross_sales_rial,
+           COALESCE(SUM(discount_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS discount_total_rial,
+           COALESCE(SUM(taxable_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_taxable,
+           COALESCE(SUM(exempt_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_exempt,
+           COALESCE(SUM(vat_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_vat,
+           COALESCE(SUM(net_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_net,
+           COALESCE(SUM(paid_total) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_paid,
+           COALESCE(SUM(total_cogs_rial) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_cogs,
+           COALESCE(SUM(credit_balance_rial) FILTER (WHERE ${isActiveSaleExpr}), 0)::float8 AS finalized_credit,
+           COALESCE(SUM(taxable_total) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_taxable,
+           COALESCE(SUM(exempt_total) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_exempt,
+           COALESCE(SUM(vat_total) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_vat,
+           COALESCE(SUM(net_total) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_net,
+           COALESCE(SUM(paid_total) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_paid,
+           COALESCE(SUM(total_cogs_rial) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_cogs,
+           COALESCE(SUM(credit_balance_rial) FILTER (WHERE ${isReturnExpr}), 0)::float8 AS partial_credit
          FROM pos_invoices
-         WHERE ${where.join(' AND ')}
-           AND ($${cursorIdx} = '' OR id > $${cursorIdx})
-         ORDER BY id ASC
-         LIMIT $${limitIdx}`,
-        batchParams
-      );
-      if (res.rows.length === 0) break;
-      lastId = String(res.rows[res.rows.length - 1].id);
-      for (const row of res.rows) {
-        foldInvoice(mapPosInvoiceRow(row));
-      }
-      if (res.rows.length < REPORT_BATCH) break;
-      await new Promise((resolve) => setImmediate(resolve));
+         WHERE ${whereClause}`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           sale_date AS date,
+           COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS count,
+           COALESCE(SUM(${signExpr} * COALESCE(net_total, 0)), 0)::float8 AS net_total,
+           COALESCE(SUM(${signExpr} * COALESCE(vat_total, 0)), 0)::float8 AS vat_total,
+           COALESCE(SUM(${signExpr} * COALESCE(total_cogs_rial, 0)), 0)::float8 AS cogs_total
+         FROM pos_invoices
+         WHERE ${whereClause} AND (${isActiveSaleExpr} OR ${isReturnExpr})
+         GROUP BY sale_date
+         ORDER BY sale_date DESC`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           COALESCE(cashier_name, '') AS cashier_name,
+           COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS count,
+           COALESCE(SUM(${signExpr} * COALESCE(net_total, 0)), 0)::float8 AS net_total
+         FROM pos_invoices
+         WHERE ${whereClause} AND (${isActiveSaleExpr} OR ${isReturnExpr})
+         GROUP BY COALESCE(cashier_name, '')
+         ORDER BY net_total DESC`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           customer_id,
+           MAX(COALESCE(customer_name, 'مشتری عمومی')) AS customer_name,
+           COUNT(*) FILTER (WHERE ${isActiveSaleExpr})::int AS count,
+           COALESCE(SUM(${signExpr} * COALESCE(credit_balance_rial, 0)), 0)::float8 AS credit_rial
+         FROM pos_invoices
+         WHERE ${whereClause}
+           AND (${isActiveSaleExpr} OR ${isReturnExpr})
+           AND COALESCE(credit_balance_rial, 0) > 0
+           AND COALESCE(customer_id, '') <> ''
+         GROUP BY customer_id
+         ORDER BY credit_rial DESC`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           COALESCE(ln->>'productId', '') AS product_id,
+           MAX(COALESCE(ln->>'productName', '')) AS product_name,
+           COALESCE(SUM(s.sign * (CASE WHEN (ln->>'qty') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (ln->>'qty')::float8 ELSE 0 END)), 0)::float8 AS qty,
+           COALESCE(SUM(s.sign * (CASE WHEN (ln->>'lineNet') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (ln->>'lineNet')::float8 ELSE 0 END)), 0)::float8 AS net_total,
+           COALESCE(SUM(s.sign * (CASE WHEN (ln->>'lineCogsRial') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (ln->>'lineCogsRial')::float8 ELSE 0 END)), 0)::float8 AS cogs_total
+         FROM (
+           SELECT ${signExpr} AS sign,
+                  CASE WHEN jsonb_typeof(lines_json) = 'array' THEN lines_json ELSE '[]'::jsonb END AS lines_arr
+           FROM pos_invoices
+           WHERE ${whereClause} AND (${isActiveSaleExpr} OR ${isReturnExpr})
+         ) s
+         CROSS JOIN LATERAL jsonb_array_elements(s.lines_arr) AS ln
+         GROUP BY COALESCE(ln->>'productId', '')
+         ORDER BY net_total DESC
+         LIMIT 500`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           COALESCE(pay->>'method', '') AS method,
+           COALESCE(SUM(s.sign * (CASE WHEN (pay->>'amountRial') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (pay->>'amountRial')::float8 ELSE 0 END)), 0)::float8 AS amount_rial,
+           COUNT(*) FILTER (WHERE s.sign > 0)::int AS count
+         FROM (
+           SELECT ${signExpr} AS sign,
+                  CASE WHEN jsonb_typeof(payments_json) = 'array' THEN payments_json ELSE '[]'::jsonb END AS pays_arr
+           FROM pos_invoices
+           WHERE ${whereClause} AND (${isActiveSaleExpr} OR ${isReturnExpr})
+         ) s
+         CROSS JOIN LATERAL jsonb_array_elements(s.pays_arr) AS pay
+         GROUP BY COALESCE(pay->>'method', '')`,
+        params
+      ),
+      pool.query(
+        `SELECT
+           COALESCE(pay->>'posTerminalId', '') AS terminal_id,
+           MAX(COALESCE(NULLIF(pay->>'posTerminalName', ''), pay->>'posTerminalId', '')) AS terminal_name,
+           COALESCE(SUM(s.sign * (CASE WHEN (pay->>'amountRial') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (pay->>'amountRial')::float8 ELSE 0 END)), 0)::float8 AS amount_rial,
+           COUNT(*) FILTER (WHERE s.sign > 0)::int AS count
+         FROM (
+           SELECT ${signExpr} AS sign,
+                  CASE WHEN jsonb_typeof(payments_json) = 'array' THEN payments_json ELSE '[]'::jsonb END AS pays_arr
+           FROM pos_invoices
+           WHERE ${whereClause} AND (${isActiveSaleExpr} OR ${isReturnExpr})
+         ) s
+         CROSS JOIN LATERAL jsonb_array_elements(s.pays_arr) AS pay
+         WHERE pay->>'method' = 'pos' AND COALESCE(pay->>'posTerminalId', '') <> ''
+         GROUP BY COALESCE(pay->>'posTerminalId', '')`,
+        params
+      ),
+    ]);
+
+    const t = totalsRes.rows[0] || {};
+    finalizedCount = Number(t.finalized_count || 0);
+    fullReversedCount = Number(t.full_reversed_count || 0);
+    partialReturnsCount = Number(t.partial_returns_count || 0);
+    fullReversedAmount = Number(t.full_reversed_amount || 0);
+    grossSalesRial = Number(t.gross_sales_rial || 0);
+    discountTotalRial = Number(t.discount_total_rial || 0);
+    finalizedTaxable = Number(t.finalized_taxable || 0);
+    finalizedExempt = Number(t.finalized_exempt || 0);
+    finalizedVat = Number(t.finalized_vat || 0);
+    finalizedNet = Number(t.finalized_net || 0);
+    finalizedPaid = Number(t.finalized_paid || 0);
+    finalizedCogs = Number(t.finalized_cogs || 0);
+    finalizedCredit = Number(t.finalized_credit || 0);
+    partialTaxable = Number(t.partial_taxable || 0);
+    partialExempt = Number(t.partial_exempt || 0);
+    partialVat = Number(t.partial_vat || 0);
+    partialNet = Number(t.partial_net || 0);
+    partialPaid = Number(t.partial_paid || 0);
+    partialCogs = Number(t.partial_cogs || 0);
+    partialCredit = Number(t.partial_credit || 0);
+
+    for (const r of byDayRes.rows) {
+      byDay.set(String(r.date || ''), {
+        date: String(r.date || ''),
+        count: Number(r.count || 0),
+        netTotal: Number(r.net_total || 0),
+        vatTotal: Number(r.vat_total || 0),
+        cogsTotal: Number(r.cogs_total || 0),
+      });
+    }
+    for (const r of byCashierRes.rows) {
+      byCashier.set(String(r.cashier_name || ''), {
+        cashierName: String(r.cashier_name || ''),
+        count: Number(r.count || 0),
+        netTotal: Number(r.net_total || 0),
+      });
+    }
+    for (const r of creditRes.rows) {
+      openCreditByCustomer.set(String(r.customer_id), {
+        customerId: String(r.customer_id),
+        customerName: String(r.customer_name || 'مشتری عمومی'),
+        creditRial: Number(r.credit_rial || 0),
+        count: Number(r.count || 0),
+      });
+    }
+    for (const r of byProductRes.rows) {
+      byProduct.set(String(r.product_id || ''), {
+        productId: String(r.product_id || ''),
+        productName: String(r.product_name || ''),
+        qty: Number(r.qty || 0),
+        netTotal: Number(r.net_total || 0),
+        cogsTotal: Number(r.cogs_total || 0),
+      });
+    }
+    for (const r of byPayRes.rows) {
+      byPaymentMethod.set(String(r.method || ''), {
+        method: String(r.method || ''),
+        amountRial: Number(r.amount_rial || 0),
+        count: Number(r.count || 0),
+      });
+    }
+    for (const r of byTermRes.rows) {
+      byTerminal.set(String(r.terminal_id), {
+        terminalId: String(r.terminal_id),
+        terminalName: String(r.terminal_name || r.terminal_id),
+        amountRial: Number(r.amount_rial || 0),
+        count: Number(r.count || 0),
+      });
     }
   }
 

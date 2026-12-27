@@ -982,11 +982,11 @@ export async function loadDatabaseBatchedFromPostgres(
       continue;
     }
     const estBytes = Math.max(0, Number(item.inlineBytes || 0));
-    if (estBytes > 1_200_000) {
+    if (estBytes > 2_000_000) {
       smallBatches.push([item.key]);
       continue;
     }
-    if (currentBatch.length >= 6 || currentBatchBytes + estBytes > 1_200_000) {
+    if (currentBatch.length >= 10 || currentBatchBytes + estBytes > 2_000_000) {
       if (currentBatch.length > 0) smallBatches.push(currentBatch);
       currentBatch = [item.key];
       currentBatchBytes = estBytes;
@@ -1097,8 +1097,8 @@ export async function loadDatabaseBatchedFromPostgres(
 
   const maxConcurrency =
     typeof options?.concurrency === 'number' && options.concurrency >= 1
-      ? Math.min(3, Math.floor(options.concurrency))
-      : 2;
+      ? Math.min(6, Math.floor(options.concurrency))
+      : 4;
   const workerCount = Math.min(maxConcurrency, Math.max(1, tasks.length));
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 

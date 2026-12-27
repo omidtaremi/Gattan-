@@ -1056,11 +1056,12 @@ export const fetchPosSalesTransactionsProjection = (
 export const fetchPosReports = (
   periodId: string,
   branchId?: string,
-  filters?: { fromDate?: string; toDate?: string; month?: string }
+  filters?: { fromDate?: string; toDate?: string; month?: string },
+  options?: { signal?: AbortSignal }
 ) =>
   opsFetch<{ ok: true; report: any }>(
     `/api/erp-ops/pos/reports${qs({ periodId, ...filters })}`,
-    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
     branchId
   );
 

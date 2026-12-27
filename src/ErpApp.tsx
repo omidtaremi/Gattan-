@@ -1035,7 +1035,7 @@ function ErpApplication({
         const bgRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
           keysToLoad: [item],
           includeUsersAndRoles: false,
-          concurrency: 1,
+          concurrency: 2,
         });
         if (isStaleHydration()) return;
 
@@ -1186,39 +1186,54 @@ function ErpApplication({
           };
 
           let deferredOk = true;
+          let bgDeferredFromDelta: DbCollectionManifestItem[] = [];
           if (deltaRes.deferredFullKeys && deltaRes.deferredFullKeys.length > 0) {
-            options?.onStage?.(
-              'load_data',
-              `دریافت ${toPersianDigits(deltaRes.deferredFullKeys.length)} بخش به‌روزرسانی‌شده از PostgreSQL...`,
-              78
-            );
-            const deferredRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
-              keysToLoad: deltaRes.deferredFullKeys,
-              includeUsersAndRoles: false,
-              onProgress: (done, total) => {
-                const pct = 78 + Math.round((done / Math.max(1, total)) * 11);
-                options?.onStage?.(
-                  'load_data',
-                  `دریافت بخش‌های تغییریافته (${toPersianDigits(done)} از ${toPersianDigits(total)})...`,
-                  pct
-                );
-              },
-            });
-            if (isStaleHydration()) {
-              return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+            const blockingDeferred: DbCollectionManifestItem[] = [];
+            for (const item of deltaRes.deferredFullKeys) {
+              if (item.isChunked || (item.isRecordStore && item.itemCount >= 2_000)) {
+                bgDeferredFromDelta.push(item);
+                deferredLoadingKeysRef.current.add(item.key);
+                // Keep unfinished mega-collections out of saved versions so they resume safely
+                delete combinedVersions[item.key];
+              } else {
+                blockingDeferred.push(item);
+              }
             }
-            if (deferredRes.status === 401) {
-              return {
-                ok: false,
-                status: 401,
-                error: deferredRes.error || 'نشست کاربری منقضی شده است. لطفاً مجدداً وارد شوید.',
-              };
-            }
-            if (deferredRes.ok) {
-              Object.assign(combinedFullCollections, deferredRes.collections);
-              Object.assign(combinedVersions, deferredRes.versions);
-            } else {
-              deferredOk = false;
+
+            if (blockingDeferred.length > 0) {
+              options?.onStage?.(
+                'load_data',
+                `دریافت ${toPersianDigits(blockingDeferred.length)} بخش به‌روزرسانی‌شده از PostgreSQL...`,
+                78
+              );
+              const deferredRes = await loadDatabaseBatchedFromPostgres(targetBranchId, {
+                keysToLoad: blockingDeferred,
+                includeUsersAndRoles: false,
+                onProgress: (done, total) => {
+                  const pct = 78 + Math.round((done / Math.max(1, total)) * 11);
+                  options?.onStage?.(
+                    'load_data',
+                    `دریافت بخش‌های تغییریافته (${toPersianDigits(done)} از ${toPersianDigits(total)})...`,
+                    pct
+                  );
+                },
+              });
+              if (isStaleHydration()) {
+                return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+              }
+              if (deferredRes.status === 401) {
+                return {
+                  ok: false,
+                  status: 401,
+                  error: deferredRes.error || 'نشست کاربری منقضی شده است. لطفاً مجدداً وارد شوید.',
+                };
+              }
+              if (deferredRes.ok) {
+                Object.assign(combinedFullCollections, deferredRes.collections);
+                Object.assign(combinedVersions, deferredRes.versions);
+              } else {
+                deferredOk = false;
+              }
             }
           }
 
@@ -1257,6 +1272,9 @@ function ErpApplication({
 
             if (merged.periods && merged.periods.length > 0) {
               selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
+            }
+            if (bgDeferredFromDelta.length > 0) {
+              void startBackgroundDeferredHydration(bgDeferredFromDelta, 1);
             }
             const statsDetail = formatDbSummary(merged);
             options?.onStage?.('workspace', statsDetail, 96);
@@ -1374,11 +1392,13 @@ function ErpApplication({
       latestDbRef.current = merged;
       collectionVersionsRef.current = res.versions || {};
       setDb(merged);
+      // Mark core tables as hydratedFull=true immediately (res.versions omits unfinished deferred mega-collections)
+      // so subsequent logins always use the fast delta path even if background mega-streaming was interrupted.
       void persistBranchDbAndMetaAtomically(
         targetBranchId,
         merged,
         res.versions || {},
-        !hasDeferredMegaCollections
+        true
       );
       setShowLocalMigrationBanner(false);
       setPgSyncState('synced');
