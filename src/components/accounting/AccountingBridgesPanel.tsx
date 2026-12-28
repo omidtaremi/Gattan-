@@ -55,6 +55,7 @@ interface Props {
   activePeriodId: string;
   accounts: AccAccount[];
   canApprove: boolean;
+  refreshKey?: number;
   onRefreshAccounting: () => Promise<void>;
 }
 
@@ -75,6 +76,7 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
   activePeriodId,
   accounts,
   canApprove,
+  refreshKey,
   onRefreshAccounting,
 }) => {
   const feedback = useErpFeedback();
@@ -269,7 +271,7 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
 
   useEffect(() => {
     void loadCurrentSection();
-  }, [loadCurrentSection]);
+  }, [loadCurrentSection, refreshKey]);
 
   const handleSaveConfig = async () => {
     if (!editingCfg) return;
@@ -376,14 +378,16 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
           ))}
         </div>
 
-        <ErpButton
-          variant="secondary"
-          size="sm"
-          icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-          onClick={() => void loadCurrentSection()}
-        >
-          بروزرسانی
-        </ErpButton>
+        {refreshKey === undefined && (
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadCurrentSection()}
+          >
+            بروزرسانی
+          </ErpButton>
+        )}
       </div>
 
       {/* SECTION 1: BRIDGE CONFIGS */}

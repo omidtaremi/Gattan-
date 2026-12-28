@@ -57,7 +57,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     id: 'customers',
     label: 'مشتریان',
     subTabs: [
-      { id: 'orders', label: 'ثبت سفارش تولید' },
+      { id: 'orders', label: 'سفارش اختصاصی مشتریان' },
       { id: 'list', label: 'مشتریان' },
       { id: 'categories', label: 'گروه‌های مشتریان' },
       { id: 'crm', label: 'CRM و گزارش مشتریان' },
@@ -72,7 +72,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'checkout', label: 'ثبت فروش سریع (صندوق POS)' },
       { id: 'invoices', label: 'فاکتورها، مرجوعی و ابطال (یکپارچه)' },
-      { id: 'shifts', label: 'شیفت صندوق و تحویل نقدی' },
+      { id: 'shifts', label: 'شیفت و بستن صندوق (صندوقدار)' },
       { id: 'reports', label: 'گزارشات فروش و بهای تمام‌شده' },
       { id: 'products', label: 'تعریف محصولات نهایی' },
       { id: 'categories', label: 'دسته‌بندی و دپارتمان‌ها' },
@@ -97,7 +97,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'برنامه‌ریزی تولید و سفارشات',
     subTabs: [
       { id: 'daily_orders', label: 'سفارش روزانه' },
-      { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید' },
+      { id: 'execution', label: 'اجرای تولید کارگاه و ثبت واقعی' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
       { id: 'optimization', label: 'بهینه‌سازی تولید' },
       { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
@@ -132,7 +132,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'payments', label: 'پرداخت وجه' },
       { id: 'barter', label: 'تهاتر کالا و خدمات' },
       { id: 'settlement', label: 'تسویه طرف مقابل' },
-      { id: 'closeout', label: 'بستن حساب صندوق‌دار' },
+      { id: 'closeout', label: 'تأیید و تحویل وجوه شیفت (خزانه‌دار)' },
       { id: 'bank_accounts', label: 'حساب‌های بانکی' },
       { id: 'cheque_books', label: 'دسته‌چک و برگه‌ها' },
       { id: 'cash_drawers', label: 'صندوق‌ها' },
@@ -170,6 +170,8 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'vouchers', label: 'اسناد حسابداری (ثبت و پیش‌نویس)' },
       { id: 'approve', label: 'تأیید، قطعی‌سازی و برگشت اسناد (Checker)' },
       { id: 'reports', label: 'دفتر روزنامه، دفترکل، تراز و صورت‌های مالی' },
+      { id: 'fixed_assets', label: 'دارایی‌های ثابت و استهلاک' },
+      { id: 'payroll_settlement', label: 'تسویه حقوق و دستمزد' },
       { id: 'mapping', label: 'ماتریس نگاشت داده، منبع مرجع و نگاشت خارجی' },
       { id: 'inventory_waste_cogs', label: 'FIFO، ضایعات و بهای تمام‌شده' },
       { id: 'numbering', label: 'تنظیمات شماره‌گذاری اسناد' },
@@ -500,6 +502,31 @@ export function canAccessSubTab(
       perms.includes('sepidar_pos:account_review'))
   ) {
     return true;
+  }
+  if (tabId === 'treasury' && subTabId === 'master_setup') {
+    return ['bank_accounts', 'cheque_books', 'cash_drawers', 'pos_terminals', 'cashiers'].some((st) =>
+      perms.includes(`treasury:${st}`)
+    );
+  }
+  if (tabId === 'accounting') {
+    if (subTabId === 'fixed_assets' && (perms.includes('accounting:vouchers') || perms.includes('accounting:approve'))) {
+      return true;
+    }
+    if (subTabId === 'payroll_settlement' && (perms.includes('accounting:vouchers') || perms.includes('accounting:approve'))) {
+      return true;
+    }
+    if (subTabId === 'reconciliation' && (perms.includes('accounting:reports') || perms.includes('accounting:dashboard'))) {
+      return true;
+    }
+    if (
+      subTabId === 'settings' &&
+      (perms.includes('accounting:period_close') ||
+        perms.includes('accounting:numbering') ||
+        perms.includes('accounting:mapping') ||
+        perms.includes('accounting:approve'))
+    ) {
+      return true;
+    }
   }
   return false;
 }

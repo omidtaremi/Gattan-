@@ -3126,6 +3126,21 @@ function ErpApplication({
   ];
 
   const accessibleNavItems = navItems.filter((item) => canAccessTab(currentUser, item.id));
+  const navGroups: Array<{ id: string; title: string; items: typeof navItems }> = [
+    { id: 'sales_customers', title: 'فروش و مشتریان', ids: ['sales', 'customers', 'online_store', 'dibal_scale'] as SystemTabId[] },
+    { id: 'inventory_production', title: 'انبار و تولید', ids: ['items', 'production_planning', 'daily_waste_surplus', 'cogs'] as SystemTabId[] },
+    { id: 'finance', title: 'مالی و حسابداری', ids: ['accounting', 'treasury', 'expenses'] as SystemTabId[] },
+    { id: 'hr_procurement', title: 'منابع انسانی و تدارکات', ids: ['payroll', 'procurement', 'suppliers'] as SystemTabId[] },
+    { id: 'system', title: 'یکپارچه‌سازی و سیستم', ids: ['sepidar_pos', 'saman_accounting', 'cloud_sync'] as SystemTabId[] },
+  ]
+    .map((group) => ({
+      id: group.id,
+      title: group.title,
+      items: group.ids
+        .map((id) => accessibleNavItems.find((item) => item.id === id))
+        .filter((item): item is (typeof navItems)[number] => Boolean(item)),
+    }))
+    .filter((group) => group.items.length > 0);
   const activeNavItem = navItems.find((item) => item.id === activeTab);
 
   const handleSelectNavTab = (tabId: SystemTabId) => {
@@ -3246,56 +3261,56 @@ function ErpApplication({
           </div>
 
           {/* Slim Secondary Meta Row: Branch Switcher + Period Selector + User Name + Logout */}
-          <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-zinc-800/70 text-[11px]">
+          <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-200 dark:border-zinc-800/70 text-[11px]">
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
               <div className="flex items-center gap-1 min-w-0 shrink">
-                <Building2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <Building2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
                 {allowedBranchesForUser.length > 1 ? (
                   <select
                     aria-label="شعبه فعال"
                     disabled={isSwitchingBranch}
-                    className="mobile-compact-select bg-zinc-900 text-zinc-100 font-bold max-w-[115px] truncate outline-none"
+                    className="mobile-compact-select bg-slate-100 dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 font-bold max-w-[115px] truncate outline-none"
                     value={activeBranchId}
                     onChange={(e) => handleSwitchBranch(e.target.value)}
                   >
                     {allowedBranchesForUser.map((b) => (
-                      <option key={b.id} value={b.id} className="bg-zinc-950 text-zinc-100">
+                      <option key={b.id} value={b.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
                         {b.name}
                       </option>
                     ))}
                   </select>
                 ) : (
-                  <span className="font-bold text-zinc-200 truncate max-w-[100px]">
+                  <span className="font-bold text-slate-800 dark:text-zinc-200 truncate max-w-[100px]">
                     {activeBranch?.name}
                   </span>
                 )}
               </div>
 
-              <span className="text-zinc-700 select-none shrink-0" aria-hidden="true">·</span>
+              <span className="text-slate-300 dark:text-zinc-700 select-none shrink-0" aria-hidden="true">·</span>
 
               <div className="flex items-center gap-1 min-w-0 shrink">
-                <Calendar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <Calendar className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <select
                   aria-label="دوره کاری"
-                  className="mobile-compact-select bg-zinc-900 text-zinc-100 font-bold max-w-[125px] truncate outline-none"
+                  className="mobile-compact-select bg-slate-100 dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 font-bold max-w-[125px] truncate outline-none"
                   value={activePeriodId}
                   onChange={(e) => selectActivePeriod(e.target.value, activeBranchIdRef.current)}
                 >
                   {db.periods.map(p => (
-                    <option key={p.id} value={p.id} className="bg-zinc-950 text-zinc-100">{p.name}</option>
+                    <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">{p.name}</option>
                   ))}
                 </select>
               </div>
             </div>
 
             <div className="flex items-center gap-1 min-w-0 shrink-0">
-              <span className="text-[11px] font-bold text-emerald-400 truncate max-w-[78px]">
+              <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate max-w-[78px]">
                 {currentUser.fullName || currentUser.name || currentUser.username}
               </span>
               <button
                 type="button"
                 onClick={handleLogoutClick}
-                className="h-7 w-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-rose-400 hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
                 title="خروج از حساب"
                 aria-label="خروج از حساب"
               >
@@ -3369,14 +3384,16 @@ function ErpApplication({
               )}
             </button>
 
-            {/* General Backup trigger */}
+            {/* Quick Backup shortcut (icon-compact to stay distinct from Database panel's full manager button) */}
             <button
+              type="button"
               onClick={() => setShowBackupPanel(true)}
-              className="p-2 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-300 flex items-center gap-1.5 cursor-pointer transition-colors relative"
-              title="پشتیبان‌گیری روزانه، خروجی و بازیابی کامل دیتابیس"
+              className="p-2 px-2.5 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-300 flex items-center gap-1.5 cursor-pointer transition-colors relative whitespace-nowrap shrink-0"
+              title="پشتیبان‌گیری سریع و بازیابی دیتابیس"
+              aria-label="پشتیبان‌گیری سریع و بازیابی دیتابیس"
             >
               <Database className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              <span>پشتیبان و بازیابی</span>
+              <span className="hidden xl:inline">پشتیبان سریع</span>
             </button>
 
             {/* Active Branch & Period Switchers */}
@@ -3493,26 +3510,35 @@ function ErpApplication({
               </button>
             </div>
 
-            {/* Scrollable Module List */}
-            <div className="flex-1 overflow-y-auto p-3 space-y-1 text-xs font-extrabold">
-              {accessibleNavItems.map((item) => {
-                const isActive = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleSelectNavTab(item.id)}
-                    className={`w-full text-right px-3 py-2.5 min-h-[44px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
-                      isActive
-                        ? 'bg-emerald-50 dark:bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-200 dark:border-emerald-500/25'
-                        : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800/50 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {item.icon}
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
+            {/* Scrollable Grouped Module List */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs font-extrabold">
+              {navGroups.map((group, groupIdx) => (
+                <div key={group.id} className={groupIdx > 0 ? 'pt-2.5 border-t border-slate-200/80 dark:border-zinc-800/70' : ''}>
+                  <div className="px-2.5 pb-1.5 text-[10px] font-bold text-slate-500 dark:text-zinc-500 tracking-wide">
+                    {group.title}
+                  </div>
+                  <div className="space-y-1">
+                    {group.items.map((item) => {
+                      const isActive = activeTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleSelectNavTab(item.id)}
+                          className={`w-full text-right px-3 py-2.5 min-h-[42px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
+                            isActive
+                              ? 'bg-emerald-50 dark:bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-200 dark:border-emerald-500/25'
+                              : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800/50 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {item.icon}
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
 
             {/* Drawer Footer Utilities */}
@@ -3592,18 +3618,18 @@ function ErpApplication({
             <div
               className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs ${
                 !browserOnline
-                  ? 'bg-amber-950/40 border-amber-700/50 text-amber-100'
-                  : 'bg-sky-950/35 border-sky-700/45 text-sky-100'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/50 text-amber-950 dark:text-amber-100'
+                  : 'bg-sky-50 dark:bg-sky-950/35 border-sky-300 dark:border-sky-700/45 text-sky-950 dark:text-sky-100'
               }`}
             >
               <div className="flex items-center gap-2.5 leading-relaxed">
                 {!browserOnline ? (
-                  <WifiOff className="h-4 w-4 text-amber-400 shrink-0" />
+                  <WifiOff className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 ) : (
-                  <RefreshCw className={`h-4 w-4 text-sky-400 shrink-0 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
                 )}
                 <div>
-                  <strong className={!browserOnline ? 'text-amber-300' : 'text-sky-300'}>
+                  <strong className={!browserOnline ? 'text-amber-900 dark:text-amber-300' : 'text-sky-900 dark:text-sky-300'}>
                     {!browserOnline
                       ? 'اتصال اینترنت یا سرور قطع است — حالت کار آفلاین فعال می‌باشد'
                       : `صف همگام‌سازی آفلاین: ${toPersianDigits(pendingOutboxCount)} تغییر در انتظار ارسال به سرور`}
@@ -3629,7 +3655,7 @@ function ErpApplication({
                   <button
                     type="button"
                     onClick={handleDownloadEmergencyOutbox}
-                    className="bg-zinc-900 hover:bg-zinc-800 text-amber-200 border border-amber-700/50 font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
+                    className="bg-white dark:bg-zinc-900 hover:bg-amber-100 dark:hover:bg-zinc-800 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700/50 font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
                   >
                     <FileJson className="h-3.5 w-3.5" />
                     <span>دانلود پشتیبان صف (JSON)</span>
@@ -3639,9 +3665,9 @@ function ErpApplication({
             </div>
           )}
           {showLocalMigrationBanner && serverMode === 'postgres' && isAdminUser(currentUser) && (
-            <div className="p-4 rounded-2xl bg-blue-950/30 border border-blue-700/40 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-              <div className="text-blue-200 leading-relaxed">
-                <strong className="text-white block mb-0.5">پایگاه داده PostgreSQL هنوز خالی است!</strong>
+            <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-700/40 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="text-blue-900 dark:text-blue-200 leading-relaxed">
+                <strong className="text-blue-950 dark:text-white block mb-0.5">پایگاه داده PostgreSQL هنوز خالی است!</strong>
                 <span>آیا مایلید داده‌های فعلی ذخیره شده در مرورگر (دوره‌ها، کالاها، فرمول‌ها و سوابق) را به عنوان اطلاعات اولیه مشترک به PostgreSQL منتقل کنید؟</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -3655,7 +3681,7 @@ function ErpApplication({
                 <button
                   type="button"
                   onClick={() => setShowLocalMigrationBanner(false)}
-                  className="bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold px-3 py-2 rounded-xl cursor-pointer"
+                  className="bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-300 border border-slate-300 dark:border-zinc-700 font-bold px-3 py-2 rounded-xl cursor-pointer"
                 >
                   بعداً
                 </button>
@@ -3663,12 +3689,12 @@ function ErpApplication({
             </div>
           )}
           {syncNotice && (
-            <div className="p-3 rounded-2xl bg-amber-950/30 border border-amber-700/40 flex items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/40 flex items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-200">
               <span>{syncNotice}</span>
               <button
                 type="button"
                 onClick={() => setSyncNotice(null)}
-                className="text-amber-400 hover:text-white font-bold cursor-pointer"
+                className="text-amber-700 dark:text-amber-400 hover:text-amber-950 dark:hover:text-white font-bold cursor-pointer"
               >
                 بستن
               </button>
@@ -3693,20 +3719,30 @@ function ErpApplication({
               <span className="lg:hidden text-[10px] text-slate-500 dark:text-zinc-500 font-medium">یک بخش را انتخاب کنید</span>
             </div>
 
-            <div className="space-y-1.5 text-xs font-extrabold font-sans">
-              {accessibleNavItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectNavTab(item.id)}
-                  className={`w-full text-right p-3 min-h-[44px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
-                    activeTab === item.id
-                      ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-400 font-black border-r-[3px] border-emerald-600 dark:border-emerald-500 shadow-xs'
-                      : 'text-slate-700 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800/40 hover:text-slate-950 dark:hover:text-zinc-200'
-                  }`}
-                >
-                  {item.icon} {item.label}
-                </button>
+            <div className="space-y-3.5 text-xs font-extrabold font-sans">
+              {navGroups.map((group, groupIdx) => (
+                <div key={group.id} className={groupIdx > 0 ? 'pt-3 border-t border-slate-200/80 dark:border-zinc-800/70' : ''}>
+                  <div className="px-2.5 pb-1.5 text-[10px] font-bold text-slate-500 dark:text-zinc-500 tracking-wide">
+                    {group.title}
+                  </div>
+                  <div className="space-y-1">
+                    {group.items.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectNavTab(item.id)}
+                        className={`w-full text-right px-3 py-2.5 min-h-[42px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
+                          activeTab === item.id
+                            ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-400 font-black border-r-[3px] border-emerald-600 dark:border-emerald-500 shadow-xs'
+                            : 'text-slate-700 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800/40 hover:text-slate-950 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        {item.icon}
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
           </div>

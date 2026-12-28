@@ -27,12 +27,14 @@ interface Props {
   activeBranchId: string;
   activePeriodId: string;
   departments: Department[];
+  refreshKey?: number;
 }
 
 export const FixedAssetReportsTab: React.FC<Props> = ({
   activeBranchId,
   activePeriodId,
   departments,
+  refreshKey,
 }) => {
   const feedback = useErpFeedback();
   const [year, setYear] = useState<number>(() => inferCurrentJalaliYear(activePeriodId));
@@ -81,7 +83,7 @@ export const FixedAssetReportsTab: React.FC<Props> = ({
 
   useEffect(() => {
     void loadReport();
-  }, [loadReport]);
+  }, [loadReport, refreshKey]);
 
   const handleExportRegisterExcel = async () => {
     if (!report || report.assets.length === 0) {
@@ -161,14 +163,16 @@ export const FixedAssetReportsTab: React.FC<Props> = ({
             }}
             className="w-24 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-mono focus:border-emerald-500 focus:outline-none"
           />
-          <ErpButton
-            variant="secondary"
-            size="sm"
-            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-            onClick={() => void loadReport()}
-          >
-            بروزرسانی
-          </ErpButton>
+          {refreshKey === undefined && (
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+              onClick={() => void loadReport()}
+            >
+              بروزرسانی
+            </ErpButton>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

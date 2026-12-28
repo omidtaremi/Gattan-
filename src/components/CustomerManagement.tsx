@@ -1230,7 +1230,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, act
             setActiveSubTab(id as typeof activeSubTab);
           }}
           tabs={[
-            { id: 'orders', label: 'ثبت سفارش تولید', icon: <ChefHat className="h-4 w-4" />, count: activeCustomerOrdersCount },
+            { id: 'orders', label: 'سفارش اختصاصی مشتریان', icon: <ChefHat className="h-4 w-4" />, count: activeCustomerOrdersCount },
             { id: 'list', label: 'مشتریان', icon: <Users className="h-4 w-4" />, count: customers.length },
             { id: 'categories', label: 'گروه‌های مشتریان', icon: <Layers className="h-4 w-4" />, count: categories.length },
             { id: 'crm', label: 'CRM و گزارش مشتریان', icon: <TrendingUp className="h-4 w-4" /> },

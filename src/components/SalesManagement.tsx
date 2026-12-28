@@ -4205,7 +4205,7 @@ export default function SalesManagement({
   const visiblePrimaryTabs = [
     { id: 'checkout' as SalesTabId, label: 'صندوق فروش سریع', icon: <ShoppingCart className="h-4 w-4" /> },
     { id: 'invoices' as SalesTabId, label: 'فاکتورها، مرجوعی و ابطال', icon: <Receipt className="h-4 w-4" /> },
-    { id: 'shifts' as SalesTabId, label: 'شیفت‌های صندوق', icon: <Wallet className="h-4 w-4" /> },
+    { id: 'shifts' as SalesTabId, label: 'شیفت و بستن صندوق (صندوقدار)', icon: <Wallet className="h-4 w-4" /> },
     { id: 'reports' as SalesTabId, label: 'گزارشات فروش', icon: <BarChart3 className="h-4 w-4" /> },
     { id: 'products' as SalesTabId, label: 'محصولات نهایی', count: products.length },
     {
@@ -4253,7 +4253,7 @@ export default function SalesManagement({
         <Suspense
           fallback={
             <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium" dir="rtl">
-              <span className="h-5 w-5 rounded-full border-2 border-indigo-500/30 border-t-indigo-500 animate-spin" />
+              <span className="h-5 w-5 rounded-full border-2 border-emerald-500/30 border-t-emerald-500 animate-spin" />
               <span>در حال بارگذاری صندوق و فاکتورهای یکپارچه...</span>
             </div>
           }
@@ -4278,7 +4278,7 @@ export default function SalesManagement({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <BarChart3 className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                  <BarChart3 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                   <span>گزارشات فروش (یکپارچه فروش، صندوق و بهای تمام‌شده)</span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -4304,7 +4304,7 @@ export default function SalesManagement({
                     onClick={() => setReportsSubTab(sub.id)}
                     className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                       active
-                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
                         : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
@@ -4321,7 +4321,7 @@ export default function SalesManagement({
               <Suspense
                 fallback={
                   <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
-                    <span className="h-5 w-5 rounded-full border-2 border-indigo-400/30 border-t-indigo-400 animate-spin" />
+                    <span className="h-5 w-5 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin" />
                     <span>در حال بارگذاری داشبورد تحلیل فروش...</span>
                   </div>
                 }

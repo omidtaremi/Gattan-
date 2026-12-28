@@ -49,6 +49,7 @@ interface Props {
   activePeriodId: string;
   accounts: AccAccount[];
   canApprove: boolean;
+  refreshKey?: number;
   onRefreshAccounting: () => Promise<void>;
 }
 
@@ -58,6 +59,7 @@ export const FixedAssetsWorkspace: React.FC<Props> = ({
   activePeriodId,
   accounts,
   canApprove,
+  refreshKey,
   onRefreshAccounting,
 }) => {
   const feedback = useErpFeedback();
@@ -100,7 +102,7 @@ export const FixedAssetsWorkspace: React.FC<Props> = ({
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+  }, [loadData, refreshKey]);
 
   const handleRefreshAll = useCallback(async () => {
     await loadData();
@@ -151,14 +153,16 @@ export const FixedAssetsWorkspace: React.FC<Props> = ({
           </p>
         </div>
 
-        <ErpButton
-          variant="secondary"
-          size="sm"
-          icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-          onClick={() => void loadData()}
-        >
-          بروزرسانی
-        </ErpButton>
+        {refreshKey === undefined && (
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadData()}
+          >
+            بروزرسانی
+          </ErpButton>
+        )}
       </div>
 
       {/* KPI Strip (dir="ltr" handled automatically inside KpiStrip) */}
@@ -256,6 +260,7 @@ export const FixedAssetsWorkspace: React.FC<Props> = ({
           activeBranchId={activeBranchId}
           activePeriodId={activePeriodId}
           departments={departments}
+          refreshKey={refreshKey}
         />
       )}
 

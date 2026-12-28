@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppDatabase } from '../types';
-import { 
-  Landmark, Vault, CreditCard, UserCheck, ArrowDownLeft, 
-  ArrowUpRight, Repeat, Receipt, Lock, Coins, Copy
+import {
+  Landmark, Vault, CreditCard, UserCheck, ArrowDownLeft,
+  ArrowUpRight, Repeat, Receipt, Lock, Coins, Copy, SlidersHorizontal,
 } from 'lucide-react';
 import BankAccountsTab from './treasury/BankAccountsTab';
 import CashDrawersTab from './treasury/CashDrawersTab';
@@ -21,7 +21,14 @@ import CashierShiftCloseoutTab from './treasury/CashierShiftCloseoutTab';
 import ChequeBooksTab from './treasury/ChequeBooksTab';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
-import { ModuleHeader, ModulePrimaryTabs, ErpButton, ERP_BUTTON_LABELS } from './ui/UnifiedErpUi';
+import {
+  ModuleHeader,
+  ModulePrimaryTabs,
+  ErpButton,
+  ERP_BUTTON_LABELS,
+  useRbacModuleContext,
+} from './ui/UnifiedErpUi';
+import { canAccessSubTab } from '../shared/rbac';
 
 interface TreasuryManagementProps {
   db: AppDatabase;
@@ -30,17 +37,40 @@ interface TreasuryManagementProps {
   askConfirm: (title: string, message: string, action: () => void) => void;
 }
 
-export type TreasurySubTab = 
-  | 'bank_accounts' 
-  | 'cash_drawers' 
-  | 'pos_terminals' 
-  | 'cashiers' 
-  | 'cheque_books' 
-  | 'receipts' 
-  | 'payments' 
-  | 'barter' 
-  | 'settlement' 
+export type TreasurySubTab =
+  | 'bank_accounts'
+  | 'cash_drawers'
+  | 'pos_terminals'
+  | 'cashiers'
+  | 'cheque_books'
+  | 'receipts'
+  | 'payments'
+  | 'barter'
+  | 'settlement'
   | 'closeout';
+
+type TreasuryPrimaryTab =
+  | 'receipts'
+  | 'payments'
+  | 'barter'
+  | 'settlement'
+  | 'closeout'
+  | 'master_setup';
+
+type TreasuryMasterSubTab =
+  | 'bank_accounts'
+  | 'cheque_books'
+  | 'cash_drawers'
+  | 'pos_terminals'
+  | 'cashiers';
+
+const MASTER_SUB_TABS: TreasuryMasterSubTab[] = [
+  'bank_accounts',
+  'cheque_books',
+  'cash_drawers',
+  'pos_terminals',
+  'cashiers',
+];
 
 const TREASURY_COPY_MAP: Record<TreasurySubTab, CopySectionKey> = {
   receipts: 'treasuryReceipts',
@@ -56,7 +86,9 @@ const TREASURY_COPY_MAP: Record<TreasurySubTab, CopySectionKey> = {
 };
 
 export default function TreasuryManagement({ db, onUpdateDb, activePeriodId, askConfirm }: TreasuryManagementProps) {
+  const rbacCtx = useRbacModuleContext();
   const [activeSubTab, setActiveSubTab] = useState<TreasurySubTab>('receipts');
+  const [lastMasterTab, setLastMasterTab] = useState<TreasuryMasterSubTab>('bank_accounts');
   const [showCopyModal, setShowCopyModal] = useState(false);
 
   const activePeriod = useMemo(
@@ -87,7 +119,44 @@ export default function TreasuryManagement({ db, onUpdateDb, activePeriodId, ask
     };
   }, [db, activePeriodId]);
 
+  const masterSubTabItems = useMemo(() => {
+    const all: Array<{ id: TreasuryMasterSubTab; label: string; icon: React.ReactNode; count: number }> = [
+      { id: 'bank_accounts', label: 'حساب‌های بانکی', icon: <Landmark className="w-3.5 h-3.5" />, count: counts.bank_accounts },
+      { id: 'cheque_books', label: 'دسته‌چک و برگه‌ها', icon: <CreditCard className="w-3.5 h-3.5" />, count: counts.cheque_books },
+      { id: 'cash_drawers', label: 'صندوق‌ها', icon: <Vault className="w-3.5 h-3.5" />, count: counts.cash_drawers },
+      { id: 'pos_terminals', label: 'کارتخوان‌ها (POS)', icon: <CreditCard className="w-3.5 h-3.5" />, count: counts.pos_terminals },
+      { id: 'cashiers', label: 'صندوق‌داران', icon: <UserCheck className="w-3.5 h-3.5" />, count: counts.cashiers },
+    ];
+    if (!rbacCtx.user) return all;
+    const allowed = all.filter((item) => canAccessSubTab(rbacCtx.user, 'treasury', item.id));
+    return allowed.length > 0 ? allowed : all;
+  }, [counts, rbacCtx.user]);
+
+  const isMasterActive = (MASTER_SUB_TABS as string[]).includes(activeSubTab);
+  const activePrimaryTab: TreasuryPrimaryTab = isMasterActive ? 'master_setup' : (activeSubTab as TreasuryPrimaryTab);
+
+  // If current master sub-tab isn't accessible to user, switch to first allowed master sub-tab
+  useEffect(() => {
+    if (isMasterActive && !masterSubTabItems.some((m) => m.id === activeSubTab) && masterSubTabItems.length > 0) {
+      setActiveSubTab(masterSubTabItems[0].id);
+      setLastMasterTab(masterSubTabItems[0].id);
+    }
+  }, [isMasterActive, masterSubTabItems, activeSubTab]);
+
+  const handlePrimaryTabChange = (tabId: TreasuryPrimaryTab) => {
+    if (tabId === 'master_setup') {
+      const target = masterSubTabItems.some((m) => m.id === lastMasterTab)
+        ? lastMasterTab
+        : (masterSubTabItems[0]?.id || 'bank_accounts');
+      setActiveSubTab(target);
+      setLastMasterTab(target);
+    } else {
+      setActiveSubTab(tabId);
+    }
+  };
+
   const totalDocs = counts.receipts + counts.payments + counts.barter + counts.settlement + counts.closeout;
+  const masterTotalCount = masterSubTabItems.reduce((sum, item) => sum + item.count, 0);
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12 text-right font-sans" dir="rtl">
@@ -107,25 +176,54 @@ export default function TreasuryManagement({ db, onUpdateDb, activePeriodId, ask
         />
 
         <ModulePrimaryTabs
-          activeTab={activeSubTab}
-          onChange={(id) => setActiveSubTab(id as TreasurySubTab)}
+          activeTab={activePrimaryTab}
+          onChange={(id) => handlePrimaryTabChange(id as TreasuryPrimaryTab)}
           tabs={[
             { id: 'receipts', label: 'دریافت وجه', icon: <ArrowDownLeft className="w-4 h-4" />, count: counts.receipts },
             { id: 'payments', label: 'پرداخت وجه', icon: <ArrowUpRight className="w-4 h-4" />, count: counts.payments },
             { id: 'barter', label: 'تهاتر کالا و خدمات', icon: <Repeat className="w-4 h-4" />, count: counts.barter },
             { id: 'settlement', label: 'تسویه طرف مقابل', icon: <Receipt className="w-4 h-4" />, count: counts.settlement },
-            { id: 'closeout', label: 'بستن حساب صندوق‌دار', icon: <Lock className="w-4 h-4" />, count: counts.closeout },
-            { id: 'bank_accounts', label: 'حساب‌های بانکی', icon: <Landmark className="w-4 h-4" />, count: counts.bank_accounts },
-            { id: 'cheque_books', label: 'دسته‌چک و برگه‌ها', icon: <CreditCard className="w-4 h-4" />, count: counts.cheque_books },
-            { id: 'cash_drawers', label: 'صندوق‌ها', icon: <Vault className="w-4 h-4" />, count: counts.cash_drawers },
-            { id: 'pos_terminals', label: 'کارتخوان‌ها (POS)', icon: <CreditCard className="w-4 h-4" />, count: counts.pos_terminals },
-            { id: 'cashiers', label: 'صندوق‌داران', icon: <UserCheck className="w-4 h-4" />, count: counts.cashiers },
+            { id: 'closeout', label: 'تأیید و تحویل وجوه شیفت (خزانه‌دار)', icon: <Lock className="w-4 h-4" />, count: counts.closeout },
+            { id: 'master_setup', label: 'پایه‌ها و حساب‌های خزانه', icon: <SlidersHorizontal className="w-4 h-4" />, count: masterTotalCount },
           ]}
         />
       </div>
 
       {/* Tab Contents (Each tab renders its own KpiStrip -> UnifiedToolbar -> UnifiedFilterBar -> Table) */}
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 transition-all duration-300">
+        {isMasterActive && (
+          <div className="flex flex-wrap items-center gap-2 p-2 rounded-2xl bg-slate-950/70 border border-slate-800">
+            {masterSubTabItems.map((item) => {
+              const active = activeSubTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveSubTab(item.id);
+                    setLastMasterTab(item.id);
+                  }}
+                  className={`px-3 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                  <span
+                    className={`text-[10px] tabular-nums px-1.5 py-0.5 rounded-md ${
+                      active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {item.count.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {activeSubTab === 'bank_accounts' && (
           <BankAccountsTab db={db} onUpdateDb={onUpdateDb} activePeriodId={activePeriodId} askConfirm={askConfirm} />
         )}

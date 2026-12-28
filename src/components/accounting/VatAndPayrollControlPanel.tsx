@@ -62,8 +62,18 @@ interface Props {
   activeBranchId: string;
   activePeriodId: string;
   canApprove: boolean;
+  mode?: 'both' | 'vat_only' | 'payroll_only';
+  refreshKey?: number;
+  periodTaxContent?: React.ReactNode;
   onChanged?: () => void;
 }
+
+type VatPayrollSectionId =
+  | 'period_tax'
+  | 'vat_rules'
+  | 'purchase_vat'
+  | 'vat_audit'
+  | 'payroll_settlements';
 
 export const VatAndPayrollControlPanel: React.FC<Props> = ({
   db,
@@ -71,11 +81,26 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
   activeBranchId,
   activePeriodId,
   canApprove,
+  mode = 'both',
+  refreshKey,
+  periodTaxContent,
   onChanged,
 }) => {
   const feedback = useErpFeedback();
-  const [section, setSection] = useState<'vat_rules' | 'purchase_vat' | 'vat_audit' | 'payroll_settlements'>('vat_rules');
+  const [section, setSection] = useState<VatPayrollSectionId>(() => {
+    if (mode === 'payroll_only') return 'payroll_settlements';
+    if (mode === 'vat_only' && periodTaxContent) return 'period_tax';
+    return 'vat_rules';
+  });
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (mode === 'payroll_only') {
+      setSection('payroll_settlements');
+    } else if (mode === 'vat_only' && section === 'payroll_settlements') {
+      setSection(periodTaxContent ? 'period_tax' : 'vat_rules');
+    }
+  }, [mode, periodTaxContent, section]);
 
   const [vatRules, setVatRules] = useState<AccVatItemRule[]>([]);
   const [vatAudit, setVatAudit] = useState<AccVatChangeAuditEntry[]>([]);
@@ -127,30 +152,33 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
     if (!activePeriodId || activePeriodId === 'p-default') return;
     setLoading(true);
     try {
-      const [rulesRes, auditRes, linksRes, pvRes, vrRes, pglRes] = await Promise.all([
-        fetchVatItemRules(activePeriodId, activeBranchId),
-        fetchVatAuditLog(activePeriodId, activeBranchId, 100),
-        fetchPayrollSettlements(activePeriodId, activeBranchId),
-        fetchPurchaseVatSnapshots(activePeriodId, activeBranchId),
-        fetchFullVatReport(activePeriodId, activeBranchId),
-        fetchPayrollGlVouchers(activePeriodId, activeBranchId),
+      const needVat = mode !== 'payroll_only';
+      const needPayroll = mode !== 'vat_only';
+
+      const [rulesRes, auditRes, pvRes, vrRes, linksRes, pglRes] = await Promise.all([
+        needVat ? fetchVatItemRules(activePeriodId, activeBranchId) : Promise.resolve(null),
+        needVat ? fetchVatAuditLog(activePeriodId, activeBranchId, 100) : Promise.resolve(null),
+        needVat ? fetchPurchaseVatSnapshots(activePeriodId, activeBranchId) : Promise.resolve(null),
+        needVat ? fetchFullVatReport(activePeriodId, activeBranchId) : Promise.resolve(null),
+        needPayroll ? fetchPayrollSettlements(activePeriodId, activeBranchId) : Promise.resolve(null),
+        needPayroll ? fetchPayrollGlVouchers(activePeriodId, activeBranchId) : Promise.resolve(null),
       ]);
-      setVatRules(rulesRes.rules);
-      setVatAudit(auditRes.entries);
-      setPayrollLinks(linksRes.links);
-      setPurchaseVatSnapshots(pvRes.records || []);
-      setFullVatReport(vrRes.report);
-      setPayrollGlVouchers(pglRes.vouchers);
+      if (rulesRes) setVatRules(rulesRes.rules);
+      if (auditRes) setVatAudit(auditRes.entries);
+      if (pvRes) setPurchaseVatSnapshots(pvRes.records || []);
+      if (vrRes) setFullVatReport(vrRes.report);
+      if (linksRes) setPayrollLinks(linksRes.links);
+      if (pglRes) setPayrollGlVouchers(pglRes.vouchers);
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در بارگذاری قواعد مالیاتی و حقوق');
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, feedback]);
+  }, [activeBranchId, activePeriodId, feedback, mode]);
 
   useEffect(() => {
     void loadAll();
-  }, [loadAll]);
+  }, [loadAll, refreshKey]);
 
   const productRuleMap = useMemo(() => {
     const map = new Map<string, AccVatItemRule>();
@@ -405,38 +433,78 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
     }
   };
 
+  const visibleSections: Array<{ id: VatPayrollSectionId; label: string; icon: React.ReactNode }> = [
+    ...(mode !== 'payroll_only' && periodTaxContent
+      ? [{ id: 'period_tax' as const, label: 'نرخ و حساب‌های مالیاتی دوره', icon: <Percent className="w-3.5 h-3.5" /> }]
+      : []),
+    ...(mode !== 'payroll_only'
+      ? [
+          { id: 'vat_rules' as const, label: 'وضعیت مالیاتی کالاها', icon: <Percent className="w-3.5 h-3.5" /> },
+          { id: 'purchase_vat' as const, label: 'ارزش افزوده خرید و گزارش جامع VAT', icon: <Receipt className="w-3.5 h-3.5" /> },
+          { id: 'vat_audit' as const, label: 'تاریخچه تغییرات مالیاتی', icon: <History className="w-3.5 h-3.5" /> },
+        ]
+      : []),
+    ...(mode !== 'vat_only'
+      ? [{ id: 'payroll_settlements' as const, label: 'سند تفصیلی و تسویه حقوق', icon: <Users className="w-3.5 h-3.5" /> }]
+      : []),
+  ];
+
   return (
     <div className="space-y-5 text-right" dir="rtl">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/70 p-1 rounded-xl border border-slate-800">
-          {[
-            { id: 'vat_rules', label: 'وضعیت مالیاتی کالاها', icon: <Percent className="w-3.5 h-3.5" /> },
-            { id: 'purchase_vat', label: 'ارزش افزوده خرید و گزارش جامع VAT', icon: <Receipt className="w-3.5 h-3.5" /> },
-            { id: 'vat_audit', label: 'تاریخچه تغییرات مالیاتی', icon: <History className="w-3.5 h-3.5" /> },
-            { id: 'payroll_settlements', label: 'سند تفصیلی و تسویه حقوق', icon: <Users className="w-3.5 h-3.5" /> },
-          ].map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSection(t.id as any)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
-                section === t.id ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
-              }`}
+      {mode === 'payroll_only' ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-black text-white flex items-center gap-2">
+              <Users className="w-5 h-5 text-emerald-400" />
+              سند تفصیلی و تسویه حقوق و دستمزد
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              صدور سند تفصیلی تعهد حقوق هر ماه، برگشت سند و ثبت پرداخت/تسویه حقوق، بیمه و مالیات بدون دوباره‌شماری هزینه.
+            </p>
+          </div>
+          {refreshKey === undefined && (
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+              onClick={() => void loadAll()}
             >
-              {t.icon}
-              <span>{t.label}</span>
-            </button>
-          ))}
+              بروزرسانی
+            </ErpButton>
+          )}
         </div>
-        <ErpButton
-          variant="secondary"
-          size="sm"
-          icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-          onClick={() => void loadAll()}
-        >
-          بروزرسانی
-        </ErpButton>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/70 p-1 rounded-xl border border-slate-800">
+            {visibleSections.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSection(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  section === t.id ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </div>
+          {refreshKey === undefined && (
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+              onClick={() => void loadAll()}
+            >
+              بروزرسانی
+            </ErpButton>
+          )}
+        </div>
+      )}
+
+      {/* SECTION 0: PERIOD TAX SETTINGS (UNIFIED TAX/VAT TAB) */}
+      {section === 'period_tax' && periodTaxContent}
 
       {/* SECTION 1: PRODUCT VAT RULES */}
       {section === 'vat_rules' && (

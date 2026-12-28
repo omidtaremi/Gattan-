@@ -1357,7 +1357,11 @@ select.mobile-compact-select {
   body.contract-print-active > #root,
   body:has(#contract-print-portal) > #root,
   body.contract-print-active > *:not(#contract-print-portal),
-  body:has(#contract-print-portal) > *:not(#contract-print-portal) {
+  body:has(#contract-print-portal) > *:not(#contract-print-portal),
+  body.cogs-blank-form-print-active > #root,
+  body:has(#cogs-blank-form-print-portal) > #root,
+  body.cogs-blank-form-print-active > *:not(#cogs-blank-form-print-portal),
+  body:has(#cogs-blank-form-print-portal) > *:not(#cogs-blank-form-print-portal) {
     display: none !important;
     visibility: hidden !important;
   }
@@ -1758,5 +1762,93 @@ select.mobile-compact-select {
   @page contract-a4 {
     size: A4 portrait;
     margin: 12mm 14mm;
+  }
+
+  @page cogs-blank-form-a4 {
+    size: A4 portrait;
+    margin: 8mm 9mm;
+  }
+
+  /* 3C. Isolated Blank COGS Formulation Form Portal (A4 Bakery & Pastry) */
+  #cogs-blank-form-print-portal {
+    page: cogs-blank-form-a4;
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    overflow: visible !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  #cogs-blank-form-print-portal > div {
+    display: block !important;
+    position: static !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+  }
+
+  #cogs-blank-form-print-portal .print\:hidden,
+  #cogs-blank-form-print-portal button {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  #cogs-blank-form-print-portal #cogs-blank-form-document {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  #cogs-blank-form-print-portal .cogs-print-page {
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  #cogs-blank-form-print-portal .cogs-print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  #cogs-blank-form-print-portal header,
+  #cogs-blank-form-print-portal footer {
+    display: flex !important;
+  }
+
+  #cogs-blank-form-print-portal .cogs-print-page > header.grid {
+    display: grid !important;
+  }
+
+  #cogs-blank-form-print-portal table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  #cogs-blank-form-print-portal tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #cogs-blank-form-print-portal table,
+  #cogs-blank-form-print-portal th,
+  #cogs-blank-form-print-portal td {
+    border-color: #000000 !important;
   }
 }

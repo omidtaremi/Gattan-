@@ -13,6 +13,7 @@ import {
 import { toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
 import { useErpFeedback } from './ui/ToastContext';
+import { UnifiedModal, ErpButton } from './ui/UnifiedErpUi';
 import {
   DEFAULT_USER_ROLES,
   SYSTEM_TABS,
@@ -264,6 +265,12 @@ export default function DatabaseServerPanel({
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [showLegacySql, setShowLegacySql] = useState(false);
   const [sessionCleanupNotice, setSessionCleanupNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
 
   // Branch Add/Edit modal state
   const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
@@ -526,19 +533,7 @@ export default function DatabaseServerPanel({
     }
   };
 
-  const handleDeleteBranch = async (b: BranchStatusItem) => {
-    if (b.isDefault || b.id === DEFAULT_BRANCH_ID) {
-      feedback.warning('شعبه اصلی (پیش‌فرض) قابل حذف نیست.');
-      return;
-    }
-    if (b.id === activeBranchId) {
-      feedback.warning('ابتدا به شعبه دیگری وارد شوید و سپس این شعبه را حذف کنید.');
-      return;
-    }
-    if (!window.confirm(`آیا از حذف شعبه «${b.name}» از فهرست شعبه‌ها اطمینان دارید؟`)) {
-      return;
-    }
-
+  const executeDeleteBranch = async (b: BranchStatusItem) => {
     if (isPgConnected) {
       setIsBusy(true);
       try {
@@ -567,6 +562,23 @@ export default function DatabaseServerPanel({
         feedback.error(err?.message || 'خطا در حذف شعبه');
       }
     }
+  };
+
+  const handleDeleteBranch = (b: BranchStatusItem) => {
+    if (b.isDefault || b.id === DEFAULT_BRANCH_ID) {
+      feedback.warning('شعبه اصلی (پیش‌فرض) قابل حذف نیست.');
+      return;
+    }
+    if (b.id === activeBranchId) {
+      feedback.warning('ابتدا به شعبه دیگری وارد شوید و سپس این شعبه را حذف کنید.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'حذف شعبه',
+      message: `آیا از حذف شعبه «${b.name}» از فهرست شعبه‌ها اطمینان دارید؟`,
+      confirmLabel: 'تأیید و حذف شعبه',
+      onConfirm: () => executeDeleteBranch(b),
+    });
   };
 
   // Role Modal Handlers
@@ -703,20 +715,7 @@ export default function DatabaseServerPanel({
     }
   };
 
-  const handleDeleteRole = async (role: UserRoleDefinition) => {
-    if (role.isSystem || role.name === 'مدیر ارشد') {
-      feedback.warning('نقش سیستمی «مدیر ارشد» قابل حذف نیست.');
-      return;
-    }
-    const assignedCount = userCountByRole.get(role.name) || 0;
-    if (assignedCount > 0) {
-      feedback.warning(`این نقش هم‌اکنون به ${toPersianDigits(assignedCount)} کاربر اختصاص دارد. ابتدا نقش کاربران مرتبط را تغییر دهید.`);
-      return;
-    }
-    if (!window.confirm(`آیا از حذف نقش «${role.name}» اطمینان دارید؟`)) {
-      return;
-    }
-
+  const executeDeleteRole = async (role: UserRoleDefinition) => {
     if (isPgConnected) {
       setIsBusy(true);
       try {
@@ -736,6 +735,24 @@ export default function DatabaseServerPanel({
       onUpdateDb({ ...db, roles: nextRoles });
       feedback.success(`نقش «${role.name}» حذف شد.`);
     }
+  };
+
+  const handleDeleteRole = (role: UserRoleDefinition) => {
+    if (role.isSystem || role.name === 'مدیر ارشد') {
+      feedback.warning('نقش سیستمی «مدیر ارشد» قابل حذف نیست.');
+      return;
+    }
+    const assignedCount = userCountByRole.get(role.name) || 0;
+    if (assignedCount > 0) {
+      feedback.warning(`این نقش هم‌اکنون به ${toPersianDigits(assignedCount)} کاربر اختصاص دارد. ابتدا نقش کاربران مرتبط را تغییر دهید.`);
+      return;
+    }
+    setConfirmDialog({
+      title: 'حذف نقش کاربری',
+      message: `آیا از حذف نقش «${role.name}» اطمینان دارید؟`,
+      confirmLabel: 'تأیید و حذف نقش',
+      onConfirm: () => executeDeleteRole(role),
+    });
   };
 
   const handleSaveUser = async (e: React.FormEvent) => {
@@ -851,14 +868,7 @@ export default function DatabaseServerPanel({
     }
   };
 
-  const handleDeleteUser = async (u: User) => {
-    if (u.id === currentUser.id || u.username === currentUser.username) {
-      feedback.warning('شما نمی‌توانید کاربر جاری خودتان را حذف کنید.');
-      return;
-    }
-    if (!window.confirm(`آیا از حذف کاربر "${u.fullName || u.username}" اطمینان دارید؟`)) {
-      return;
-    }
+  const executeDeleteUser = async (u: User) => {
     if (isPgConnected) {
       setIsBusy(true);
       try {
@@ -881,6 +891,19 @@ export default function DatabaseServerPanel({
       });
       feedback.success(`کاربر «${u.fullName || u.username}» حذف شد.`);
     }
+  };
+
+  const handleDeleteUser = (u: User) => {
+    if (u.id === currentUser.id || u.username === currentUser.username) {
+      feedback.warning('شما نمی‌توانید کاربر جاری خودتان را حذف کنید.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'حذف حساب کاربری',
+      message: `آیا از حذف کاربر «${u.fullName || u.username}» اطمینان دارید؟`,
+      confirmLabel: 'تأیید و حذف کاربر',
+      onConfirm: () => executeDeleteUser(u),
+    });
   };
 
   const handleManualPull = async () => {
@@ -924,7 +947,7 @@ export default function DatabaseServerPanel({
           onClick={onOpenBackupPanel}
           className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-4 py-2.5 rounded-xl flex items-center gap-1.5 cursor-pointer shadow-md transition-all shrink-0"
         >
-          <Download className="h-4 w-4" /> پشتیبان روزانه و بازیابی دیتابیس
+          <Download className="h-4 w-4" /> مدیریت نسخه‌های پشتیبان و بازیابی
         </button>
       </div>
 
@@ -2043,6 +2066,44 @@ export default function DatabaseServerPanel({
           </div>
         </div>
       )}
+
+      <UnifiedModal
+        open={Boolean(confirmDialog)}
+        onClose={() => !isBusy && setConfirmDialog(null)}
+        title={confirmDialog?.title || 'تأیید عملیات'}
+        icon={<AlertTriangle className="h-4 w-4 text-rose-500" />}
+        size="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              disabled={isBusy}
+              onClick={() => setConfirmDialog(null)}
+            >
+              انصراف
+            </ErpButton>
+            <ErpButton
+              variant="danger"
+              size="sm"
+              loading={isBusy}
+              icon={<Trash2 className="h-3.5 w-3.5" />}
+              onClick={async () => {
+                if (!confirmDialog) return;
+                const action = confirmDialog.onConfirm;
+                setConfirmDialog(null);
+                await action();
+              }}
+            >
+              {confirmDialog?.confirmLabel || 'تأیید حذف'}
+            </ErpButton>
+          </div>
+        }
+      >
+        <p className="text-xs leading-6 text-slate-700 dark:text-slate-300">
+          {confirmDialog?.message}
+        </p>
+      </UnifiedModal>
     </div>
   );
 }

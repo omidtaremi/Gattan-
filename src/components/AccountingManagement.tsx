@@ -33,6 +33,7 @@ import {
   Percent,
   Settings,
   Hash,
+  Users,
 } from 'lucide-react';
 import type { AppDatabase, User } from '../types';
 import {
@@ -96,6 +97,7 @@ type AccountingTabId =
   | 'vouchers'
   | 'reports'
   | 'fixed_assets'
+  | 'payroll_settlement'
   | 'inventory_waste_cogs'
   | 'reconciliation'
   | 'settings';
@@ -103,10 +105,9 @@ type AccountingTabId =
 type AccountingSettingsSubTabId =
   | 'period_close'
   | 'numbering'
+  | 'tax_vat'
   | 'mapping'
-  | 'bridges'
-  | 'vat_payroll'
-  | 'assets_tax';
+  | 'bridges';
 
 const PERSIAN_MONTHS = [
   'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
@@ -132,6 +133,7 @@ export default function AccountingManagement({
   const [activeTab, setActiveTab] = useState<AccountingTabId>('dashboard');
   const [settingsSubTab, setSettingsSubTab] = useState<AccountingSettingsSubTabId>('period_close');
   const [loading, setLoading] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [overview, setOverview] = useState<AccountingOverviewResponse | null>(null);
   const [accounts, setAccounts] = useState<AccAccount[]>([]);
@@ -305,7 +307,10 @@ export default function AccountingManagement({
                 variant="secondary"
                 size="sm"
                 icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-                onClick={() => void loadAll()}
+                onClick={() => {
+                  setRefreshNonce((n) => n + 1);
+                  void loadAll();
+                }}
               >
                 بروزرسانی
               </ErpButton>
@@ -328,6 +333,7 @@ export default function AccountingManagement({
               },
               { id: 'reports', label: 'گزارش‌ها و دفاتر', icon: <BarChart3 className="w-4 h-4" /> },
               { id: 'fixed_assets', label: 'دارایی‌های ثابت', icon: <Building2 className="w-4 h-4" /> },
+              { id: 'payroll_settlement', label: 'تسویه حقوق', icon: <Users className="w-4 h-4" /> },
               { id: 'inventory_waste_cogs', label: 'FIFO، ضایعات و بهای تمام‌شده', icon: <Boxes className="w-4 h-4" /> },
               { id: 'reconciliation', label: 'مغایرت‌گیری جامع', icon: <GitCompare className="w-4 h-4" /> },
               { id: 'settings', label: 'تنظیمات', icon: <Settings className="w-4 h-4" /> },
@@ -523,11 +529,26 @@ export default function AccountingManagement({
             activePeriodId={activePeriodId}
             accounts={accounts}
             canApprove={canApprove}
+            refreshKey={refreshNonce}
             onRefreshAccounting={loadAll}
           />
         )}
 
-        {/* TAB 6: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
+        {/* TAB 6: DEDICATED PAYROLL GL & SETTLEMENT */}
+        {activeTab === 'payroll_settlement' && (
+          <VatAndPayrollControlPanel
+            db={db}
+            accounts={accounts}
+            activeBranchId={activeBranchId}
+            activePeriodId={activePeriodId}
+            canApprove={canApprove}
+            mode="payroll_only"
+            refreshKey={refreshNonce}
+            onChanged={loadAll}
+          />
+        )}
+
+        {/* TAB 7: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS */}
         {activeTab === 'inventory_waste_cogs' && (
           <InventoryWasteCogsPanel
             db={db}
@@ -536,6 +557,7 @@ export default function AccountingManagement({
             activePeriodId={activePeriodId}
             canApprove={canApprove}
             mode="accounting"
+            refreshKey={refreshNonce}
             onChanged={loadAll}
           />
         )}
@@ -556,8 +578,7 @@ export default function AccountingManagement({
               {[
                 { id: 'period_close' as const, label: 'کنترل دوره، Cutover و بستن حساب', icon: <Lock className="w-3.5 h-3.5" /> },
                 { id: 'numbering' as const, label: 'شماره‌گذاری یکتا اسناد', icon: <Hash className="w-3.5 h-3.5" /> },
-                { id: 'vat_payroll' as const, label: 'مالیات کالاها (VAT) و تسویه حقوق', icon: <Percent className="w-3.5 h-3.5" /> },
-                { id: 'assets_tax' as const, label: 'تنظیمات مالیات و ارزش افزوده دوره', icon: <Percent className="w-3.5 h-3.5" /> },
+                { id: 'tax_vat' as const, label: 'مالیات و ارزش افزوده (VAT)', icon: <Percent className="w-3.5 h-3.5" /> },
                 { id: 'mapping' as const, label: 'نگاشت حساب‌ها و مرجعیت منابع', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
                 { id: 'bridges' as const, label: 'پل‌های انتقال سند (سامان / سپیدار / ERP)', icon: <GitMerge className="w-3.5 h-3.5" /> },
               ].map((st) => (
@@ -609,29 +630,31 @@ export default function AccountingManagement({
                 activePeriodId={activePeriodId}
                 accounts={accounts}
                 canApprove={canApprove}
+                refreshKey={refreshNonce}
                 onRefreshAccounting={loadAll}
               />
             )}
 
-            {settingsSubTab === 'vat_payroll' && (
+            {settingsSubTab === 'tax_vat' && (
               <VatAndPayrollControlPanel
                 db={db}
                 accounts={accounts}
                 activeBranchId={activeBranchId}
                 activePeriodId={activePeriodId}
                 canApprove={canApprove}
+                mode="vat_only"
+                refreshKey={refreshNonce}
                 onChanged={loadAll}
-              />
-            )}
-
-            {settingsSubTab === 'assets_tax' && (
-              <AccountingAssetsTaxPanel
-                activeBranchId={activeBranchId}
-                activePeriodId={activePeriodId}
-                accounts={accounts}
-                canApprove={canApprove}
-                defaultSection="tax"
-                onRefreshAccounting={loadAll}
+                periodTaxContent={
+                  <AccountingAssetsTaxPanel
+                    activeBranchId={activeBranchId}
+                    activePeriodId={activePeriodId}
+                    accounts={accounts}
+                    canApprove={canApprove}
+                    refreshKey={refreshNonce}
+                    onRefreshAccounting={loadAll}
+                  />
+                }
               />
             )}
 

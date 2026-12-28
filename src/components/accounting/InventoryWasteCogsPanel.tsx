@@ -84,6 +84,7 @@ interface Props {
   activePeriodId: string;
   canApprove: boolean;
   mode?: 'full' | 'operations' | 'accounting';
+  refreshKey?: number;
   onChanged?: () => void;
 }
 
@@ -104,6 +105,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   activePeriodId,
   canApprove,
   mode = 'full',
+  refreshKey,
   onChanged,
 }) => {
   const feedback = useErpFeedback();
@@ -218,7 +220,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+  }, [loadData, refreshKey]);
 
   const catalogOptions = useMemo(
     () =>
@@ -674,14 +676,16 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
             </button>
           ))}
         </div>
-        <ErpButton
-          variant="secondary"
-          size="sm"
-          icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
-          onClick={() => void loadData()}
-        >
-          بروزرسانی
-        </ErpButton>
+        {refreshKey === undefined && (
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadData()}
+          >
+            بروزرسانی
+          </ErpButton>
+        )}
       </div>
 
       <KpiStrip

@@ -53,6 +53,7 @@ import { isSubItem } from '../shared/itemHierarchy';
 import { canApproveAccountingVouchers } from '../shared/rbac';
 import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory';
 import MonthlyCogsCloseoutPanel from './erp/MonthlyCogsCloseoutPanel';
+import CogsBlankFormulationPrintModal from './cogs/CogsBlankFormulationPrintModal';
 
 interface CogsManagementProps {
   db: AppDatabase;
@@ -93,6 +94,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
   }, [embeddedReportMode]);
   const [showCopyModal, setShowCopyModal] = useState(false);
+  const [showBlankFormModal, setShowBlankFormModal] = useState(false);
 
   const activeCopySection: CopySectionKey = useMemo(() => {
     switch (activeTab) {
@@ -5338,9 +5340,20 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           recordCount={globalCOGSStats.formulatedCount}
           recordLabel="فرمول فعال"
           actions={
-            <ErpButton variant="secondary" size="sm" icon={<Copy className="w-3.5 h-3.5" />} onClick={() => setShowCopyModal(true)}>
-              {ERP_BUTTON_LABELS.copyFromPeriod}
-            </ErpButton>
+            <div className="flex flex-wrap items-center gap-2">
+              <ErpButton
+                variant="primary"
+                size="sm"
+                icon={<Printer className="w-3.5 h-3.5" />}
+                onClick={() => setShowBlankFormModal(true)}
+                title="پیش‌نمایش و چاپ فرم خام گردآوری اطلاعات فرمولاسیون، افت پخت و بهای تمام‌شده (قطع A4)"
+              >
+                فرم خام فرمولاسیون (چاپ)
+              </ErpButton>
+              <ErpButton variant="secondary" size="sm" icon={<Copy className="w-3.5 h-3.5" />} onClick={() => setShowCopyModal(true)}>
+                {ERP_BUTTON_LABELS.copyFromPeriod}
+              </ErpButton>
+            </div>
           }
         />
 
@@ -11435,6 +11448,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         activePeriodId={activePeriodId}
         sectionKey={activeCopySection}
         onUpdateDb={onUpdateDb}
+      />
+
+      <CogsBlankFormulationPrintModal
+        isOpen={showBlankFormModal}
+        onClose={() => setShowBlankFormModal(false)}
+        periodName={activePeriodObj?.name}
+        departments={departments}
+        selectedProduct={selectedProductData}
+        selectedProductCategory={
+          selectedProductData
+            ? productCategories.find((c) => c.id === selectedProductData.categoryId) || null
+            : null
+        }
       />
 
     </div>

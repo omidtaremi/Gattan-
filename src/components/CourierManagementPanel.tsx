@@ -146,6 +146,10 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
   const [deliveryPendingDelete, setDeliveryPendingDelete] = useState<CourierDeliveryLedgerRow | null>(null);
   const [deletingDeliveryOrder, setDeletingDeliveryOrder] = useState(false);
 
+  // Delete Courier confirmation modal
+  const [courierPendingDelete, setCourierPendingDelete] = useState<OnlineCourierRecord | null>(null);
+  const [deletingCourier, setDeletingCourier] = useState(false);
+
   const showToast = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500);
@@ -229,14 +233,22 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
     }
   };
 
-  const handleDeleteCourier = async (courier: OnlineCourierRecord) => {
-    if (!window.confirm(`آیا از حذف پیک «${courier.fullName}» اطمینان دارید؟`)) return;
+  const handleDeleteCourier = (courier: OnlineCourierRecord) => {
+    setCourierPendingDelete(courier);
+  };
+
+  const handleConfirmDeleteCourier = async () => {
+    if (!courierPendingDelete) return;
+    setDeletingCourier(true);
     try {
-      await deleteCourierAdminApi(courier.id);
+      await deleteCourierAdminApi(courierPendingDelete.id);
+      setCourierPendingDelete(null);
       showToast('پیک حذف شد.');
       await loadData();
     } catch (err: any) {
       setError(err?.message || 'خطا در حذف پیک');
+    } finally {
+      setDeletingCourier(false);
     }
   };
 
@@ -1625,6 +1637,57 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
                   <Trash2 className="w-3.5 h-3.5" />
                 )}
                 <span>{deletingDeliveryOrder ? 'در حال حذف...' : 'تأیید و حذف سفارش'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {courierPendingDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
+          onClick={() => !deletingCourier && setCourierPendingDelete(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+            dir="rtl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-500 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-sm font-black text-slate-900 dark:text-slate-100">
+                  حذف پیک از ناوگان
+                </h4>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                  آیا از حذف پیک «{courierPendingDelete.fullName}» اطمینان دارید؟
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={deletingCourier}
+                onClick={() => setCourierPendingDelete(null)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={deletingCourier}
+                onClick={() => void handleConfirmDeleteCourier()}
+                className="rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 font-bold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {deletingCourier ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>{deletingCourier ? 'در حال حذف...' : 'تأیید و حذف پیک'}</span>
               </button>
             </div>
           </div>

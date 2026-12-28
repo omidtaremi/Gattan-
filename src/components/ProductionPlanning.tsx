@@ -2363,7 +2363,7 @@ export default function ProductionPlanning({
           onChange={(id) => setActiveTab(id as typeof activeTab)}
           tabs={[
             { id: 'daily_orders', label: 'سفارش روزانه (برنامه‌ریزی)', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
-            { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید', icon: <Factory className="h-4 w-4" /> },
+            { id: 'execution', label: 'اجرای تولید کارگاه و ثبت واقعی', icon: <Factory className="h-4 w-4" /> },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
             { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها', icon: <Settings className="h-4 w-4" /> },

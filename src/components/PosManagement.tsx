@@ -1688,7 +1688,7 @@ export default function PosManagement({
                 icon: <Receipt className="w-4 h-4" />,
                 badge: suspendedInvoices.length > 0 ? toPersianDigits(suspendedInvoices.length) : undefined,
               },
-              { id: 'shifts', label: 'سوابق شیفت صندوق', icon: <Lock className="w-4 h-4" /> },
+              { id: 'shifts', label: 'شیفت و بستن صندوق (صندوقدار)', icon: <Lock className="w-4 h-4" /> },
               { id: 'reports', label: 'گزارش‌های تحلیلی فروش', icon: <BarChart3 className="w-4 h-4" /> },
             ]}
           />
