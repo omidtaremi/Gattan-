@@ -116,6 +116,19 @@ import { mountSamanRoutes } from './src/server/samanRoutes.ts';
 import { mountAccountingRoutes } from './src/server/accountingRoutes.ts';
 import { mountErpOperationsRoutes } from './src/server/erpOperationsRoutes.ts';
 import { mountErpSuiteRoutes } from './src/server/erpSuiteRoutes.ts';
+import {
+  assertSyncPayloadNotMutatingLockedPeriods,
+  createPeriodLockMiddleware,
+  isPeriodLockedError,
+  lockPeriodUnified,
+  sendPeriodLockedResponse,
+  setDefaultPeriodUnified,
+  unlockPeriodUnified,
+} from './src/server/periodLockGuard.ts';
+import {
+  executeServerPeriodOpening,
+  previewServerPeriodOpening,
+} from './src/server/periodOpeningService.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -1184,6 +1197,13 @@ async function startServer() {
       const { changes, recordPatches, baseVersions } = req.body || {};
       const safeChanges = changes && typeof changes === 'object' ? changes : {};
       const safePatches = recordPatches && typeof recordPatches === 'object' ? recordPatches : undefined;
+      await assertSyncPayloadNotMutatingLockedPeriods(
+        req.branchId || DEFAULT_BRANCH_ID,
+        safeChanges,
+        safePatches,
+        req.authUser!,
+        getClientIp(req)
+      );
       const result = await syncCollectionsDeltaToPg(
         req.authUser!,
         safeChanges,
@@ -1216,6 +1236,10 @@ async function startServer() {
       }
       res.json(result);
     } catch (err: any) {
+      if (isPeriodLockedError(err)) {
+        sendPeriodLockedResponse(res, err);
+        return;
+      }
       res.status(500).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی داده‌ها' });
     }
   });
@@ -1266,7 +1290,100 @@ async function startServer() {
       }
       res.json(result);
     } catch (err: any) {
+      if (isPeriodLockedError(err)) {
+        sendPeriodLockedResponse(res, err);
+        return;
+      }
       res.status(500).json({ ok: false, error: err?.message || 'خطا در نهایی‌سازی همگام‌سازی تکه‌ای داده‌ها' });
+    }
+  });
+
+  // 4b-periods. Fiscal Period Lifecycle: Unified Lock/Unlock, Default Period, and Opening Balances Wizard APIs (Admin-only)
+  app.post('/api/periods/:periodId/lock', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const periodId = String(req.params.periodId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      const result = await lockPeriodUnified(branchId, periodId, reason, req.authUser!, getClientIp(req));
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['periods'],
+        versions: result.versions,
+        actorUsername: req.authUser?.username,
+      });
+      res.json({ ok: true, period: result.period, periods: result.periods, versions: result.versions });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در قفل کردن دوره مالی' });
+    }
+  });
+
+  app.post('/api/periods/:periodId/unlock', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const periodId = String(req.params.periodId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      const result = await unlockPeriodUnified(branchId, periodId, reason, req.authUser!, getClientIp(req));
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['periods'],
+        versions: result.versions,
+        actorUsername: req.authUser?.username,
+      });
+      res.json({ ok: true, period: result.period, periods: result.periods, versions: result.versions });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در بازگشایی دوره مالی' });
+    }
+  });
+
+  app.post('/api/periods/:periodId/set-default', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const periodId = String(req.params.periodId || '').trim();
+      const result = await setDefaultPeriodUnified(branchId, periodId, req.authUser!, getClientIp(req));
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['periods'],
+        versions: result.versions,
+        actorUsername: req.authUser?.username,
+      });
+      res.json({ ok: true, period: result.period, periods: result.periods, versions: result.versions });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تعیین دوره پیش‌فرض سیستم' });
+    }
+  });
+
+  app.post('/api/periods/opening/preview', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const sourcePeriodId = String(req.body?.sourcePeriodId || '').trim();
+      const targetPeriodId = String(req.body?.targetPeriodId || '').trim();
+      if (!sourcePeriodId || !targetPeriodId) {
+        res.status(400).json({ ok: false, error: 'شناسه دوره مبدأ و دوره مقصد الزامی است.' });
+        return;
+      }
+      const preview = await previewServerPeriodOpening(branchId, sourcePeriodId, targetPeriodId);
+      res.json({ ok: true, ...preview });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه پیش‌نمایش سند افتتاحیه' });
+    }
+  });
+
+  app.post('/api/periods/opening/execute', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const result = await executeServerPeriodOpening(branchId, req.body || {}, req.authUser!, getClientIp(req));
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      if (isPeriodLockedError(err)) {
+        sendPeriodLockedResponse(res, err);
+        return;
+      }
+      const status = Number(err?.statusCode) || 400;
+      res.status(status).json({
+        ok: false,
+        code: err?.code,
+        error: err?.message || 'خطا در اجرای سند افتتاحیه دوره مالی',
+      });
     }
   });
 
@@ -1387,6 +1504,24 @@ async function startServer() {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت صف چاپ صندوق' });
     }
   });
+
+  app.use(
+    '/api/print-jobs',
+    createPeriodLockMiddleware({
+      source: 'print_jobs',
+      extractBranchId,
+      fallbackToDefaultPeriod: true,
+    })
+  );
+  app.use(
+    '/api/print-agent',
+    createPeriodLockMiddleware({
+      source: 'print_agent',
+      extractBranchId,
+      allowPathPatterns: [/\/heartbeat$/i, /\/rotate-key$/i],
+      fallbackToDefaultPeriod: true,
+    })
+  );
 
   app.post('/api/print-jobs', requirePrintQueueAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
@@ -1844,6 +1979,57 @@ async function startServer() {
     requireBranchAccess,
     extractBranchId,
   });
+
+  // Unified server-side HTTP 423 Period Lock Guards for Sepidar, Saman, Accounting, ERP Ops, and ERP Suite
+  app.use(
+    '/api/sepidar',
+    createPeriodLockMiddleware({
+      source: 'sepidar',
+      extractBranchId,
+      allowPathPatterns: [/\/preview/i, /\/search/i, /\/check/i],
+    })
+  );
+  app.use(
+    '/api/sepidar-agent',
+    createPeriodLockMiddleware({
+      source: 'sepidar_agent',
+      extractBranchId,
+      allowPathPatterns: [/\/heartbeat$/i, /\/confirm-branch/i],
+      fallbackToDefaultPeriod: true,
+    })
+  );
+  app.use(
+    '/api/saman',
+    createPeriodLockMiddleware({
+      source: 'saman',
+      extractBranchId,
+      allowPathPatterns: [/\/heartbeat$/i, /\/preview/i, /\/confirm-binding/i],
+    })
+  );
+  app.use(
+    '/api/accounting',
+    createPeriodLockMiddleware({
+      source: 'accounting',
+      extractBranchId,
+      allowPathPatterns: [/\/period-control\/reopen$/i, /\/preview/i],
+    })
+  );
+  app.use(
+    '/api/erp-ops',
+    createPeriodLockMiddleware({
+      source: 'erp_ops',
+      extractBranchId,
+      allowPathPatterns: [/\/preview/i],
+    })
+  );
+  app.use(
+    '/api/erp-suite',
+    createPeriodLockMiddleware({
+      source: 'erp_suite',
+      extractBranchId,
+      allowPathPatterns: [/\/preview/i],
+    })
+  );
 
   // 4f. Sepidar POS (DbDasht_data) Windows Agent & Isolated Staging Integration
   mountSepidarPosRoutes(app, {

@@ -183,7 +183,15 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     isActive: p.isActive,
     createdAt: p.createdAt,
     startDate: p.startDate,
-    endDate: p.endDate
+    endDate: p.endDate,
+    isDefault: Boolean(p.isDefault),
+    isLocked: Boolean(p.isLocked),
+    lockedAt: p.lockedAt || '',
+    lockedBy: p.lockedBy || '',
+    unlockedAt: p.unlockedAt || '',
+    unlockedBy: p.unlockedBy || '',
+    lockReason: p.lockReason || '',
+    openingImportMetaJson: p.openingImportMeta ? JSON.stringify(p.openingImportMeta) : ''
   }));
   addSheet(periodsExport, "Periods");
 
@@ -1276,6 +1284,8 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   periodsListCaps.forEach(p => {
     const pid = p.id;
     const personnelInPeriod = (db.personnel || []).filter(item => item.periodId === pid);
+    const sectionsInPeriod = (db.productionSections || []).filter(sec => !sec.periodId || sec.periodId === pid);
+    const sectionsToUse = sectionsInPeriod.length > 0 ? sectionsInPeriod : (db.productionSections || []);
     const empCapsMap = capsMap[pid] || {};
     personnelInPeriod.forEach(item => {
       const caps = empCapsMap[item.employeeCode] || item.capabilities || [];
@@ -1284,7 +1294,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
         employeeCode: item.employeeCode,
         fullName: item.fullName || `${item.firstName || ''} ${item.lastName || ''}`.trim() || '',
       };
-      (db.productionSections || []).forEach(sec => {
+      sectionsToUse.forEach(sec => {
         if (caps.includes(sec.id)) {
           row[sec.name] = caps[0] === sec.id ? "اصلی" : "کمکی";
         } else {
@@ -1837,14 +1847,25 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   // 1. Periods
   const periodsRows = getSheetData("Periods");
   if (periodsRows) {
-    result.periods = periodsRows.map(r => ({
-      id: String(r.id || ''),
-      name: String(r.name || ''),
-      isActive: parseBoolean(r.isActive),
-      createdAt: String(r.createdAt || ''),
-      startDate: r.startDate ? String(r.startDate) : undefined,
-      endDate: r.endDate ? String(r.endDate) : undefined,
-    })).filter(x => x.id);
+    result.periods = periodsRows.map(r => {
+      const openingMetaRaw = r.openingImportMetaJson ? parseJSON(r.openingImportMetaJson, null) : null;
+      return {
+        id: String(r.id || ''),
+        name: String(r.name || ''),
+        isActive: parseBoolean(r.isActive),
+        createdAt: String(r.createdAt || ''),
+        startDate: r.startDate ? String(r.startDate) : undefined,
+        endDate: r.endDate ? String(r.endDate) : undefined,
+        isDefault: r.isDefault !== undefined && r.isDefault !== '' ? parseBoolean(r.isDefault) : undefined,
+        isLocked: r.isLocked !== undefined && r.isLocked !== '' ? parseBoolean(r.isLocked) : undefined,
+        lockedAt: r.lockedAt ? String(r.lockedAt) : undefined,
+        lockedBy: r.lockedBy ? String(r.lockedBy) : undefined,
+        unlockedAt: r.unlockedAt ? String(r.unlockedAt) : undefined,
+        unlockedBy: r.unlockedBy ? String(r.unlockedBy) : undefined,
+        lockReason: r.lockReason ? String(r.lockReason) : undefined,
+        openingImportMeta: openingMetaRaw && typeof openingMetaRaw === 'object' ? openingMetaRaw : undefined,
+      };
+    }).filter(x => x.id);
   }
 
   // 2. Item Categories
@@ -2874,28 +2895,51 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
 
   // 38. Personnel Capability Evaluation Matrix
   const capabilityMatrixRows = getSheetData("Capability_Matrix");
+  const capabilityMatrixByPeriodImport: Record<string, Record<string, string[]>> = {};
   if (capabilityMatrixRows && result.personnel && result.productionSections) {
-    const updatedPersonnel = result.personnel.map(p => ({ ...p }));
+    const fallbackCapPeriodId =
+      (result.periods && result.periods[0]?.id) ||
+      currentDb.selectedPeriodId ||
+      'p-1';
+    const updatedPersonnel = result.personnel.map(p => ({
+      ...p,
+      capabilities: Array.isArray(p.capabilities) ? [...p.capabilities] : undefined,
+    }));
     capabilityMatrixRows.forEach(row => {
       const empCode = row.employeeCode !== undefined ? String(row.employeeCode).trim() : '';
       if (!empCode) return;
-      const emp = updatedPersonnel.find(p => String(p.employeeCode).trim() === empCode);
+      const rowPeriodId = row.periodId !== undefined && String(row.periodId).trim()
+        ? String(row.periodId).trim()
+        : '';
+      const emp = rowPeriodId
+        ? (updatedPersonnel.find(p => String(p.employeeCode).trim() === empCode && p.periodId === rowPeriodId)
+          || updatedPersonnel.find(p => String(p.employeeCode).trim() === empCode))
+        : updatedPersonnel.find(p => String(p.employeeCode).trim() === empCode);
       if (!emp) return;
+
+      const effectivePeriodId = rowPeriodId || emp.periodId || fallbackCapPeriodId;
+      const periodSections = result.productionSections.filter(sec => sec.periodId === effectivePeriodId);
+      const sectionsToMatch = periodSections.length > 0 ? periodSections : result.productionSections;
 
       const caps: string[] = [];
       const auxiliaryCaps: string[] = [];
 
-      result.productionSections.forEach(sec => {
+      sectionsToMatch.forEach(sec => {
         const val = row[sec.name];
         if (val === 'اصلی' || val === 'Primary') {
-          caps.push(sec.id);
+          if (!caps.includes(sec.id)) caps.push(sec.id);
         } else if (val === 'کمکی' || val === 'Auxiliary') {
-          auxiliaryCaps.push(sec.id);
+          if (!auxiliaryCaps.includes(sec.id)) auxiliaryCaps.push(sec.id);
         }
       });
 
       // Merge: primary first, then auxiliary
-      emp.capabilities = [...caps, ...auxiliaryCaps];
+      const mergedCaps = [...caps, ...auxiliaryCaps];
+      emp.capabilities = mergedCaps;
+      if (!capabilityMatrixByPeriodImport[effectivePeriodId]) {
+        capabilityMatrixByPeriodImport[effectivePeriodId] = {};
+      }
+      capabilityMatrixByPeriodImport[effectivePeriodId][empCode] = [...mergedCaps];
     });
     result.personnel = updatedPersonnel;
   }
@@ -3342,6 +3386,32 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     if (currentDb.personnelCapabilitiesByPeriod) result.personnelCapabilitiesByPeriod = currentDb.personnelCapabilitiesByPeriod;
     if (currentDb.contractTemplatesByPeriod) result.contractTemplatesByPeriod = currentDb.contractTemplatesByPeriod;
     if (currentDb.payrollCalculationRulesByPeriod) result.payrollCalculationRulesByPeriod = currentDb.payrollCalculationRulesByPeriod;
+  }
+
+  // Merge Capability_Matrix imports into personnelCapabilitiesByPeriod without wiping existing period entries
+  if (Object.keys(capabilityMatrixByPeriodImport).length > 0) {
+    const mergedByPeriod: Record<string, Record<string, string[]>> = {};
+    const existing = result.personnelCapabilitiesByPeriod || {};
+    Object.entries(existing).forEach(([pid, map]) => {
+      if (map && typeof map === 'object') {
+        const cloned: Record<string, string[]> = {};
+        Object.entries(map).forEach(([code, arr]) => {
+          cloned[code] = Array.isArray(arr) ? [...arr] : [];
+        });
+        mergedByPeriod[pid] = cloned;
+      }
+    });
+    Object.entries(capabilityMatrixByPeriodImport).forEach(([pid, map]) => {
+      if (!mergedByPeriod[pid] || Object.keys(mergedByPeriod[pid]).length === 0) {
+        mergedByPeriod[pid] = {};
+      }
+      Object.entries(map).forEach(([code, arr]) => {
+        if (!mergedByPeriod[pid][code] || mergedByPeriod[pid][code].length === 0) {
+          mergedByPeriod[pid][code] = [...arr];
+        }
+      });
+    });
+    result.personnelCapabilitiesByPeriod = mergedByPeriod;
   }
 
   return result;

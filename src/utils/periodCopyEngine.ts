@@ -167,6 +167,162 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
 
 const norm = (v: unknown) => normalizePersianString(v ?? '');
 
+/**
+ * Normalizes Iranian phone/mobile numbers to a canonical digit signature for deduplication
+ * (strips spaces/dashes, converts Persian/Arabic digits, normalizes +98/0098/98 prefixes to 0).
+ */
+export function normalizePhoneForDedup(v: unknown): string {
+  if (v === undefined || v === null) return '';
+  const digits = String(v)
+    .replace(/[\u06f0-\u06f9]/g, (w) => String(w.charCodeAt(0) - 1776))
+    .replace(/[\u0660-\u0669]/g, (w) => String(w.charCodeAt(0) - 1632))
+    .replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0098') && digits.length >= 13) return '0' + digits.slice(4);
+  if (digits.startsWith('98') && digits.length >= 11) return '0' + digits.slice(2);
+  if (digits.length === 10 && digits.startsWith('9')) return '0' + digits;
+  return digits;
+}
+
+/**
+ * Returns all candidate deduplication keys (code, Persian-normalized name, normalized phone)
+ * for a record in a given section so duplicates are reliably detected across any matching identifier.
+ */
+export function getDeduplicationKeys(section: CopySectionKey, rec: any): Array<{ kind: 'code' | 'name' | 'phone' | 'signature'; key: string }> {
+  const keys: Array<{ kind: 'code' | 'name' | 'phone' | 'signature'; key: string }> = [];
+  const push = (kind: 'code' | 'name' | 'phone' | 'signature', val: string) => {
+    if (val) keys.push({ kind, key: `${kind}:${val}` });
+  };
+
+  switch (section) {
+    case 'items':
+    case 'products':
+      push('code', norm(rec.accountId));
+      push('code', norm(rec.code));
+      push('name', norm(rec.name));
+      return keys;
+    case 'suppliers':
+      push('code', norm(rec.code || rec.accountingCode));
+      push('name', norm(rec.name));
+      push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    case 'customers':
+      push('code', norm(rec.code || rec.nationalId));
+      push('name', norm(rec.name));
+      push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    case 'personnel':
+      push('code', norm(rec.employeeCode || rec.nationalId));
+      push('name', norm(rec.fullName || `${rec.firstName || ''} ${rec.lastName || ''}`.trim()));
+      push('phone', normalizePhoneForDedup(rec.phone || rec.mobile));
+      return keys;
+    case 'cashiers':
+      push('code', norm(rec.code || rec.employeeCode || rec.nationalId));
+      push('name', norm(rec.fullName));
+      push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    default: {
+      const sig = getBusinessSignature(section, rec);
+      if (sig) push('signature', sig);
+      return keys;
+    }
+  }
+}
+
+export interface SectionCopyDedupPreview {
+  section: CopySectionKey;
+  title: string;
+  totalSource: number;
+  newCount: number;
+  duplicateCount: number;
+  duplicates: Array<{
+    sourceId: string;
+    sourceTitle: string;
+    matchedBy: 'کد' | 'نام فارسی' | 'شماره تماس' | 'شناسه کسب‌وکار';
+    targetTitle: string;
+  }>;
+}
+
+/**
+ * Preview transferable vs duplicate counts for a section using code + Persian-normalized name + phone matching.
+ */
+export function previewSectionCopyDeduplication(
+  db: AppDatabase,
+  section: CopySectionKey,
+  sourcePeriodId: string,
+  targetPeriodId: string
+): SectionCopyDedupPreview {
+  const meta = COPY_SECTION_META[section];
+  const srcRows = getSourceRecords(db, section, sourcePeriodId);
+  const tgtRows = getSourceRecords(db, section, targetPeriodId);
+
+  if (section === 'payrollCalculationRules' || section === 'contractTemplatesByPeriod' || section === 'digitalMenuByPeriod' || section === 'productionPlanningSettings') {
+    return {
+      section,
+      title: meta.title,
+      totalSource: srcRows.length,
+      newCount: srcRows.length > 0 && tgtRows.length === 0 ? 1 : 0,
+      duplicateCount: srcRows.length > 0 && tgtRows.length > 0 ? 1 : 0,
+      duplicates:
+        srcRows.length > 0 && tgtRows.length > 0
+          ? [{ sourceId: srcRows[0].id || 'singleton', sourceTitle: meta.title, matchedBy: 'شناسه کسب‌وکار', targetTitle: meta.title }]
+          : [],
+    };
+  }
+
+  const targetKeyIndex = new Map<string, { kind: 'code' | 'name' | 'phone' | 'signature'; title: string }>();
+  for (const t of tgtRows) {
+    const title = t.name || t.fullName || t.title || t.employeeCode || t.accountNo || t.id;
+    for (const k of getDeduplicationKeys(section, t)) {
+      if (!targetKeyIndex.has(k.key)) {
+        targetKeyIndex.set(k.key, { kind: k.kind, title: String(title || '') });
+      }
+    }
+  }
+
+  const kindLabel: Record<'code' | 'name' | 'phone' | 'signature', 'کد' | 'نام فارسی' | 'شماره تماس' | 'شناسه کسب‌وکار'> = {
+    code: 'کد',
+    name: 'نام فارسی',
+    phone: 'شماره تماس',
+    signature: 'شناسه کسب‌وکار',
+  };
+
+  const duplicates: SectionCopyDedupPreview['duplicates'] = [];
+  let newCount = 0;
+
+  for (const s of srcRows) {
+    const srcTitle = String(s.name || s.fullName || s.title || s.employeeCode || s.accountNo || s.id || '');
+    const keys = getDeduplicationKeys(section, s);
+    let matched: { kind: 'code' | 'name' | 'phone' | 'signature'; title: string } | undefined;
+    for (const k of keys) {
+      const hit = targetKeyIndex.get(k.key);
+      if (hit) {
+        matched = hit;
+        break;
+      }
+    }
+    if (matched) {
+      duplicates.push({
+        sourceId: String(s.id || ''),
+        sourceTitle: srcTitle,
+        matchedBy: kindLabel[matched.kind],
+        targetTitle: matched.title,
+      });
+    } else {
+      newCount += 1;
+    }
+  }
+
+  return {
+    section,
+    title: meta.title,
+    totalSource: srcRows.length,
+    newCount,
+    duplicateCount: duplicates.length,
+    duplicates,
+  };
+}
+
 function getSourceRecords(db: AppDatabase, section: CopySectionKey, sourcePeriodId: string): any[] {
   if (section === 'barcodeSettings') {
     const cfg = getPeriodBarcodeSettings(db, sourcePeriodId);
@@ -182,7 +338,25 @@ function getSourceRecords(db: AppDatabase, section: CopySectionKey, sourcePeriod
     return hasContent ? [{ id: 'settings', ...cfg }] : [];
   }
   if (section === 'personnelCapabilities') {
-    return (db.personnel || []).filter(p => p.periodId === sourcePeriodId && p.capabilities && p.capabilities.length > 0);
+    const srcCapsMap = db.personnelCapabilitiesByPeriod?.[sourcePeriodId] || {};
+    return (db.personnel || [])
+      .filter((p) => {
+        if (!p || p.periodId !== sourcePeriodId) return false;
+        const mapCaps = p.employeeCode ? srcCapsMap[String(p.employeeCode).trim()] : undefined;
+        const hasMapCaps = Array.isArray(mapCaps) && mapCaps.length > 0;
+        const hasInlineCaps = Array.isArray(p.capabilities) && p.capabilities.length > 0;
+        return hasMapCaps || hasInlineCaps;
+      })
+      .map((p) => {
+        const code = String(p.employeeCode || '').trim();
+        const mapCaps = code ? srcCapsMap[code] : undefined;
+        const caps = Array.isArray(mapCaps) && mapCaps.length > 0
+          ? [...mapCaps]
+          : Array.isArray(p.capabilities)
+          ? [...p.capabilities]
+          : [];
+        return { ...p, capabilities: caps };
+      });
   }
   if (section === 'payrollCalculationRules') {
     const map = db.payrollCalculationRulesByPeriod;
@@ -688,35 +862,127 @@ export function executeCopyFromPeriod(
   }
 
   if (section === 'personnelCapabilities') {
-    const working: any = { ...db };
-    const sourcePersonnel = (working.personnel || []).filter((p: any) => p.periodId === sourcePeriodId && selectedSet.has(p.id));
-    const targetPersonnel = Array.isArray(working.personnel) ? working.personnel : [];
-    
-    let copied = 0;
-    const targetCapsMap = working.personnelCapabilitiesByPeriod || {};
-    const targetPeriodCaps = targetCapsMap[targetPeriodId] || {};
-
-    sourcePersonnel.forEach((srcP: any) => {
-      const matchTgt = targetPersonnel.find((tp: any) => tp.periodId === targetPeriodId && tp.employeeCode === srcP.employeeCode);
-      if (matchTgt) {
-        matchTgt.capabilities = [...(srcP.capabilities || [])];
-        copied++;
-        if (srcP.employeeCode) {
-          targetPeriodCaps[srcP.employeeCode] = [...(srcP.capabilities || [])];
-        }
+    // Fully immutable deep clone: NEVER mutate db.personnelCapabilitiesByPeriod, source period maps,
+    // or existing db.personnel records in place!
+    const existingCapsByPeriod = db.personnelCapabilitiesByPeriod || {};
+    const clonedCapsByPeriod: Record<string, Record<string, string[]>> = {};
+    for (const [pid, capMap] of Object.entries(existingCapsByPeriod)) {
+      if (!capMap || typeof capMap !== 'object') continue;
+      const clonedInner: Record<string, string[]> = {};
+      for (const [empCode, secIds] of Object.entries(capMap)) {
+        clonedInner[empCode] = Array.isArray(secIds) ? [...secIds] : [];
       }
+      clonedCapsByPeriod[pid] = clonedInner;
+    }
+
+    const sourceCapsMap = clonedCapsByPeriod[sourcePeriodId] || {};
+    const nextTargetPeriodCaps: Record<string, string[]> =
+      mode === 'replace'
+        ? {}
+        : Object.fromEntries(
+            Object.entries(clonedCapsByPeriod[targetPeriodId] || {}).map(([k, v]) => [k, [...v]])
+          );
+
+    // Prepare productionSections remapping from sourcePeriodId -> targetPeriodId (auto-creating missing sections)
+    let nextProductionSections = Array.isArray(db.productionSections)
+      ? db.productionSections.map((s) => ({ ...s }))
+      : [];
+    const sourceSections = nextProductionSections.filter((s) => s.periodId === sourcePeriodId);
+    const sectionIdRemap = new Map<string, string>();
+
+    const resolveTargetSectionId = (oldSecId: string): string => {
+      if (sectionIdRemap.has(oldSecId)) return sectionIdRemap.get(oldSecId)!;
+      const srcSec = sourceSections.find((s) => s.id === oldSecId);
+      if (!srcSec) return oldSecId;
+      const existingTgtSec = nextProductionSections.find(
+        (s) => s.periodId === targetPeriodId && norm(s.name) === norm(srcSec.name)
+      );
+      if (existingTgtSec) {
+        sectionIdRemap.set(oldSecId, existingTgtSec.id);
+        return existingTgtSec.id;
+      }
+      const nextSecId = createSimpleIdGenerator(nextProductionSections, getPrefixForCollection('productionSections'))();
+      nextProductionSections = [
+        ...nextProductionSections,
+        { ...srcSec, id: nextSecId, periodId: targetPeriodId },
+      ];
+      if (!autoCreatedDeps.includes('بخش‌های کاری و تولید')) {
+        autoCreatedDeps.push('بخش‌های کاری و تولید');
+      }
+      sectionIdRemap.set(oldSecId, nextSecId);
+      return nextSecId;
+    };
+
+    const sourcePersonnel = (db.personnel || []).filter(
+      (p) => p && p.periodId === sourcePeriodId && selectedSet.has(p.id)
+    );
+
+    const capsByEmployeeCodeToApply = new Map<string, string[]>();
+    let copied = 0;
+    let skipped = 0;
+
+    for (const srcP of sourcePersonnel) {
+      const code = String(srcP.employeeCode || '').trim();
+      if (!code) {
+        skipped += 1;
+        continue;
+      }
+      const rawSrcCaps =
+        Array.isArray(sourceCapsMap[code]) && sourceCapsMap[code].length > 0
+          ? sourceCapsMap[code]
+          : Array.isArray(srcP.capabilities)
+          ? srcP.capabilities
+          : [];
+
+      const remappedCaps = Array.from(new Set(rawSrcCaps.map((secId) => resolveTargetSectionId(secId))));
+      const hasTargetEmployee = (db.personnel || []).some(
+        (tp) => tp && tp.periodId === targetPeriodId && String(tp.employeeCode || '').trim() === code
+      );
+      if (!hasTargetEmployee) {
+        skipped += 1;
+        continue;
+      }
+      if (mode === 'append' && Array.isArray(nextTargetPeriodCaps[code]) && nextTargetPeriodCaps[code].length > 0) {
+        skipped += 1;
+        continue;
+      }
+      nextTargetPeriodCaps[code] = [...remappedCaps];
+      capsByEmployeeCodeToApply.set(code, [...remappedCaps]);
+      copied += 1;
+    }
+
+    const nextPersonnel = (db.personnel || []).map((emp) => {
+      if (!emp || emp.periodId !== targetPeriodId) return emp;
+      const code = String(emp.employeeCode || '').trim();
+      if (capsByEmployeeCodeToApply.has(code)) {
+        return {
+          ...emp,
+          capabilities: [...(capsByEmployeeCodeToApply.get(code) || [])],
+        };
+      }
+      if (mode === 'replace') {
+        return { ...emp, capabilities: [] };
+      }
+      return emp;
     });
 
-    working.personnelCapabilitiesByPeriod = {
-      ...targetCapsMap,
-      [targetPeriodId]: targetPeriodCaps
+    clonedCapsByPeriod[targetPeriodId] = nextTargetPeriodCaps;
+
+    const updatedDb: AppDatabase = {
+      ...db,
+      personnel: nextPersonnel,
+      productionSections: nextProductionSections,
+      personnelCapabilitiesByPeriod: clonedCapsByPeriod,
+      ...(db.selectedPeriodId === targetPeriodId
+        ? { personnelCapabilities: nextTargetPeriodCaps }
+        : {}),
     };
 
     return {
-      updatedDb: working as AppDatabase,
+      updatedDb,
       copiedCount: copied,
-      skippedCount: sourcePersonnel.length - copied,
-      autoCreatedDeps: [],
+      skippedCount: skipped,
+      autoCreatedDeps,
     };
   }
 
@@ -818,11 +1084,12 @@ export function executeCopyFromPeriod(
       : [...allCollection];
 
   const existingTargetRows = baseCollection.filter((r) => r?.periodId === targetPeriodId);
-  const existingSignatures = new Set(
-    existingTargetRows
-      .map((r) => getBusinessSignature(section, r))
-      .filter((s) => Boolean(s))
-  );
+  const existingDedupKeys = new Set<string>();
+  for (const r of existingTargetRows) {
+    for (const k of getDeduplicationKeys(section, r)) {
+      existingDedupKeys.add(k.key);
+    }
+  }
 
   // If replacing parent collections that own child rows, also remove target period children
   if (mode === 'replace') {
@@ -843,11 +1110,12 @@ export function executeCopyFromPeriod(
   let skippedCount = 0;
 
   for (const row of sourceRows) {
-    const sig = getBusinessSignature(section, row);
-    if (mode === 'append' && sig && existingSignatures.has(sig)) {
+    const rowDedupKeys = getDeduplicationKeys(section, row);
+    if (mode === 'append' && rowDedupKeys.some((k) => existingDedupKeys.has(k.key))) {
       skippedCount += 1;
       continue;
     }
+    rowDedupKeys.forEach((k) => existingDedupKeys.add(k.key));
 
     const newId = nextId();
     const cloned: any = { ...row, id: newId, periodId: targetPeriodId };
@@ -1224,7 +1492,6 @@ export function executeCopyFromPeriod(
 
     copiedRows.push(cloned);
     copiedIdMap.set(row.id, newId);
-    if (sig) existingSignatures.add(sig);
   }
 
   // Second pass for self-referencing parent/sub-item hierarchy (`parentItemId`)

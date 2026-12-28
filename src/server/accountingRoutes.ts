@@ -576,7 +576,17 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
 
   app.post('/api/accounting/period-control/close', deps.requireAuth, deps.requireBranchAccess, requirePeriodCloser, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const control = await closeAccountingPeriod(branchOf(req), getPeriodId(req), req.authUser!);
+      const bId = branchOf(req);
+      const pId = getPeriodId(req);
+      const control = await closeAccountingPeriod(bId, pId, req.authUser!);
+      try {
+        const { lockPeriodUnified } = await import('./periodLockGuard.ts');
+        if (isAdminUser(req.authUser)) {
+          await lockPeriodUnified(bId, pId, String(req.body?.reason || 'بستن دوره مالی از بخش حسابداری'), req.authUser!);
+        }
+      } catch {
+        // Best-effort sync with Periods collection
+      }
       res.json({ ok: true, periodControl: control });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در بستن دوره مالی' });
@@ -589,7 +599,16 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
         res.status(403).json({ ok: false, error: 'بازگشایی دوره بسته‌شده فقط برای مدیر ارشد مجاز است.' });
         return;
       }
-      const control = await reopenAccountingPeriod(branchOf(req), getPeriodId(req), String(req.body?.reason || ''), req.authUser!);
+      const bId = branchOf(req);
+      const pId = getPeriodId(req);
+      const reason = String(req.body?.reason || '').trim();
+      const control = await reopenAccountingPeriod(bId, pId, reason, req.authUser!);
+      try {
+        const { unlockPeriodUnified } = await import('./periodLockGuard.ts');
+        await unlockPeriodUnified(bId, pId, reason, req.authUser!);
+      } catch {
+        // Best-effort sync with Periods collection
+      }
       res.json({ ok: true, periodControl: control });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در بازگشایی دوره مالی' });

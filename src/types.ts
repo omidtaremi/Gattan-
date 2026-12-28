@@ -5,6 +5,18 @@
 
 export type { BranchDefinition } from './shared/branches';
 
+export interface PeriodOpeningImportMeta {
+  sourcePeriodId: string;
+  sourcePeriodName?: string;
+  importedAt: string;
+  importedBy?: string;
+  financialVoucherId?: string;
+  financialVoucherNo?: string;
+  inventoryAuditId?: string;
+  inventoryMovementCount?: number;
+  mode?: 'merge' | 'replace';
+}
+
 export interface Period {
   id: string; // e.g., "1405-01"
   name: string; // e.g., "دوره فروردین ۱۴۰۵"
@@ -12,6 +24,14 @@ export interface Period {
   createdAt: string;
   startDate?: string;
   endDate?: string;
+  isDefault?: boolean;
+  isLocked?: boolean;
+  lockedAt?: string;
+  lockedBy?: string;
+  unlockedAt?: string;
+  unlockedBy?: string;
+  lockReason?: string;
+  openingImportMeta?: PeriodOpeningImportMeta;
 }
 
 export interface ItemCategory {

@@ -1525,9 +1525,50 @@ export async function runSepidarAutoSyncForBranch(params: {
     ]);
 
     const periods = Array.isArray(periodLoad.collections.periods) ? (periodLoad.collections.periods as any[]) : [];
-    const activePeriod = periods.find((p) => p?.isActive) || periods[0];
+    const { getUnifiedPeriodLockStatus, writePeriodAuditLog } = await import('./periodLockGuard.ts');
+    const activePeriod =
+      periods.find((p) => p?.isDefault && !p?.isLocked) ||
+      periods.find((p) => p?.isActive !== false && !p?.isLocked) ||
+      periods.find((p) => !p?.isLocked) ||
+      periods.find((p) => p?.isDefault) ||
+      periods.find((p) => p?.isActive) ||
+      periods[0];
     const activePeriodId = String(activePeriod?.id || 'p-1');
     const activePeriodName = String(activePeriod?.name || activePeriodId);
+
+    const lockStatus = await getUnifiedPeriodLockStatus(branchId, activePeriodId);
+    if (lockStatus.locked) {
+      const blockedMsg = `دوره مالی «${activePeriodName}» قفل شده است؛ همگام‌سازی خودکار سپیدار جهت جلوگیری از ورود داده به دوره بسته متوقف شد.`;
+      await writePeriodAuditLog({
+        branchId,
+        periodId: activePeriodId,
+        action: 'sepidar_autosync_blocked_locked_period',
+        actor,
+        collectionKey: 'sepidar_auto_sync',
+        details: {
+          periodName: activePeriodName,
+          lockReason: lockStatus.lockReason || null,
+          mode: params.mode,
+        },
+      });
+      return {
+        branchId,
+        activePeriodId,
+        activePeriodName,
+        mode: params.mode,
+        affectsInventory: false,
+        affectsAccounting: false,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        stats: emptyAllStats(),
+        skippedInactivePartiesCount: 0,
+        skippedExcelOverlapMonths: [],
+        touchedCollections: [],
+        warnings: [blockedMsg],
+        message: blockedMsg,
+      };
+    }
+
     const periodStartJalali: string | undefined = activePeriod?.startDate
       ? normalizeJalaliYmdPadded(activePeriod.startDate) || String(activePeriod.startDate)
       : undefined;

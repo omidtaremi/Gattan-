@@ -24,12 +24,13 @@ import {
   createBlankBranchDatabase,
   flushBrowserDatabaseSaveNow,
 } from './db';
-import { createBlankPeriod, purgePeriodData, getPeriodRecordCounts } from './utils/periodIsolation';
 import {
-  executeFullPeriodCopy,
-  getPeriodRecordSummary,
-  type FullPeriodCopyScope,
-} from './utils/periodCopyEngine';
+  purgePeriodData,
+  getPeriodRecordCounts,
+  resolveDefaultPeriodId,
+  detectLockedPeriodMutations,
+} from './utils/periodIsolation';
+import { PeriodManagerModal } from './components/periods/PeriodManagerModal';
 import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
 import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
 import { PWAInstallButton, PWAMobileInstallBanner, PWAUpdateToast } from './components/ui/PWAInstallButton';
@@ -129,7 +130,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen, Recycle
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen, Recycle, Lock, Star
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -269,9 +270,16 @@ function ErpApplication({
   // Modals
   const [showBackupPanel, setShowBackupPanel] = useState(false);
   const [showPeriodManager, setShowPeriodManager] = useState(false);
-  const [newPeriodName, setNewPeriodName] = useState('');
+  const [periodManagerInitialTab, setPeriodManagerInitialTab] = useState<
+    'periods' | 'opening' | 'full_copy' | 'integrity'
+  >('periods');
   const [cleanupTargetPeriod, setCleanupTargetPeriod] = useState<Period | null>(null);
   const [cleanupConfirmInput, setCleanupConfirmInput] = useState<string>('');
+
+  const openPeriodManager = (tab: 'periods' | 'opening' | 'full_copy' | 'integrity' = 'periods') => {
+    setPeriodManagerInitialTab(tab);
+    setShowPeriodManager(true);
+  };
 
   // Custom confirmation modal state for sandboxed iframe compatibility
   const [confirmModal, setConfirmModal] = useState<{
@@ -294,30 +302,7 @@ function ErpApplication({
     });
   };
 
-  // Period dates states & Shamsi Date Picker helpers
-  const [newPeriodStartDate, setNewPeriodStartDate] = useState<string>('1405/01/01');
-  const [newPeriodEndDate, setNewPeriodEndDate] = useState<string>('1405/12/29');
-  const [editingPeriod, setEditingPeriod] = useState<Period | null>(null);
-  const [editPeriodName, setEditPeriodName] = useState<string>('');
-  const [editPeriodStartDate, setEditPeriodStartDate] = useState<string>('');
-  const [editPeriodEndDate, setEditPeriodEndDate] = useState<string>('');
-
-  // Full Period-to-Period Copy modal sub-view state
-  const [showFullCopyPanel, setShowFullCopyPanel] = useState<boolean>(false);
-  const [fullCopySourcePeriodId, setFullCopySourcePeriodId] = useState<string>('');
-  const [fullCopyTargetPeriodId, setFullCopyTargetPeriodId] = useState<string>('');
-  const [fullCopyScope, setFullCopyScope] = useState<FullPeriodCopyScope>('all');
-  const [fullCopyMode, setFullCopyMode] = useState<'replace' | 'append'>('replace');
-  const [fullCopyConfirmText, setFullCopyConfirmText] = useState<string>('');
-  const [fullCopyResultMsg, setFullCopyResultMsg] = useState<{
-    sourceName: string;
-    targetId: string;
-    targetName: string;
-    totalCopied: number;
-    totalSkipped: number;
-    sectionsCount: number;
-    breakdown: Array<{ section: string; title: string; copied: number; skipped: number }>;
-  } | null>(null);
+  // Shamsi Date Picker helper states
 
   const [openDatePickerId, setOpenDatePickerId] = useState<string | null>(null);
   const [pickerYear, setPickerYear] = useState<number>(1405);
@@ -442,20 +427,20 @@ function ErpApplication({
 
     return (
       <div className="relative space-y-1.5 text-right font-sans" dir="rtl">
-        <label className="block text-[10.5px] font-bold text-zinc-400">{label}</label>
+        <label className="block text-[10.5px] font-bold text-slate-600 dark:text-zinc-400">{label}</label>
         <div className="relative">
           <input
             type="text"
             readOnly
             onClick={togglePicker}
             value={toPersianDigits(value)}
-            className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-mono font-bold cursor-pointer"
+            className="w-full px-3 py-2 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 rounded-xl text-xs text-slate-900 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-mono tabular-nums font-bold cursor-pointer"
           />
-          <Calendar className="absolute left-3 top-2.5 h-4 w-4 text-zinc-500 pointer-events-none" />
+          <Calendar className="absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-zinc-500 pointer-events-none" />
         </div>
 
         {openDatePickerId === id && (
-          <div className="absolute z-50 mt-1 w-64 bg-zinc-950 border border-zinc-800 rounded-2xl p-3 shadow-2xl space-y-3 font-sans animate-fade-in">
+          <div className="absolute z-50 mt-1 w-64 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-2xl p-3 shadow-2xl space-y-3 font-sans animate-fade-in">
             <div className="flex items-center justify-between">
               <button
                 type="button"
@@ -526,34 +511,7 @@ function ErpApplication({
     );
   };
 
-  const handleStartEditPeriod = (p: Period) => {
-    setEditingPeriod(p);
-    setEditPeriodName(p.name);
-    setEditPeriodStartDate(p.startDate || '1405/01/01');
-    setEditPeriodEndDate(p.endDate || '1405/12/29');
-  };
-
-  const handleSaveEditPeriod = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!db || !editingPeriod) return;
-    const updatedPeriods = db.periods.map(p => {
-      if (p.id === editingPeriod.id) {
-        return {
-          ...p,
-          name: editPeriodName.trim(),
-          startDate: toEnglishDigits(editPeriodStartDate).trim(),
-          endDate: toEnglishDigits(editPeriodEndDate).trim()
-        };
-      }
-      return p;
-    });
-    handleUpdateDatabase({
-      ...db,
-      periods: updatedPeriods
-    });
-    setEditingPeriod(null);
-    feedback.success('تغییرات دوره مالی با موفقیت ذخیره شد.');
-  };
+  // Period creation/editing is handled inside PeriodManagerModal
 
   // Sync SQL Server initial configuration from loaded database
   useEffect(() => {
@@ -688,10 +646,9 @@ function ErpApplication({
     if (savedForBranch && periods.some((p) => p.id === savedForBranch)) {
       return savedForBranch;
     }
-    if (targetDb.selectedPeriodId && periods.some((p) => p.id === targetDb.selectedPeriodId)) {
-      return targetDb.selectedPeriodId;
-    }
-    return periods[0].id;
+    // Priority for new browsers without a saved branch period:
+    // (1) Admin-designated System Default Period -> (2) First active unlocked period -> (3) First period
+    return resolveDefaultPeriodId(periods);
   };
 
   const persistBranchSyncMeta = (
@@ -946,6 +903,21 @@ function ErpApplication({
             setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
           }
           return { ok: true, flushed: true, mergedKeys: [] };
+        }
+
+        if (res.status === 423) {
+          const lockMsg =
+            res.error ||
+            'این دوره مالی قفل شده و در حالت فقط-خواندنی (Read-Only) است. تغییرات رد شد.';
+          await clearOfflineOutboxInIDB(branchId);
+          if (isStillSameBranch) {
+            setPendingOutboxCount(0);
+            setPgSyncState('synced');
+            setSyncNotice(lockMsg);
+            feedback.error(lockMsg);
+            pendingRemotePullRef.current = true;
+          }
+          return { ok: false, flushed: false, mergedKeys: [] };
         }
 
         setPgSyncState('error');
@@ -2544,7 +2516,21 @@ function ErpApplication({
 
   // Update central state and save to local storage + durable outbox + schedule PostgreSQL delta sync
   const handleUpdateDatabase = (updatedDb: AppDatabase) => {
-    const sanitized = sanitizeChangedCollections(latestDbRef.current, updatedDb);
+    const prevSnapshot = latestDbRef.current;
+    if (prevSnapshot) {
+      const lockCheck = detectLockedPeriodMutations(prevSnapshot, updatedDb);
+      if (lockCheck.lockedPeriodIds.length > 0) {
+        const lockedNames = lockCheck.lockedPeriodIds
+          .map((pid) => prevSnapshot.periods?.find((p) => p.id === pid)?.name || pid)
+          .join('، ');
+        feedback.error(
+          `دوره مالی «${lockedNames}» قفل شده و در حالت فقط-خواندنی (Read-Only) است. برای اعمال هرگونه تغییر، ابتدا باید توسط مدیر سیستم بازگشایی شود.`
+        );
+        return;
+      }
+    }
+
+    const sanitized = sanitizeChangedCollections(prevSnapshot, updatedDb);
     latestDbRef.current = sanitized;
     setDb(sanitized);
     saveDatabase(sanitized, {
@@ -2901,109 +2887,15 @@ function ErpApplication({
     );
   };
 
-  // 4. Time Periods Manager — 100% Isolated Blank Periods
-  const handleCreatePeriod = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!db || !newPeriodName.trim()) return;
-
-    const { updatedDb, period: newPeriod } = createBlankPeriod(db, {
-      name: newPeriodName.trim(),
-      startDate: toEnglishDigits(newPeriodStartDate).trim() || '1405/01/01',
-      endDate: toEnglishDigits(newPeriodEndDate).trim() || '1405/12/29',
-    });
-
-    handleUpdateDatabase(updatedDb);
-    setNewPeriodName('');
-    selectActivePeriod(newPeriod.id, activeBranchIdRef.current);
-    setShowPeriodManager(false);
-    feedback.success(
-      `دوره مالی «${newPeriod.name}» با شناسه ${newPeriod.id} به‌صورت کاملاً مستقل و خالی ایجاد شد. در صورت نیاز می‌توانید از بخش «کپی کامل دوره به دوره» یا دکمه «کپی از دوره» در هر بخش استفاده کنید.`
-    );
-  };
-
-  const handleOpenFullPeriodCopy = (preferredSourceId?: string) => {
-    if (!db) return;
-    if ((db.periods || []).length < 2) {
-      feedback.warning('برای کپی اطلاعات بین دوره‌ها، ابتدا حداقل دو دوره مالی تعریف کنید.');
-      return;
-    }
-    const srcId = preferredSourceId || activePeriodId || db.periods[0]?.id || '';
-    const otherPeriod = db.periods.find((p) => p.id !== srcId);
-    setEditingPeriod(null);
-    setFullCopySourcePeriodId(srcId);
-    setFullCopyTargetPeriodId(otherPeriod?.id || '');
-    setFullCopyScope('all');
-    setFullCopyMode('replace');
-    setFullCopyConfirmText('');
-    setFullCopyResultMsg(null);
-    setShowFullCopyPanel(true);
-  };
-
-  const handleExecuteFullPeriodCopy = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!db) return;
-    if (!fullCopySourcePeriodId || !fullCopyTargetPeriodId) {
-      feedback.warning('لطفاً دوره مبدأ و دوره مقصد را انتخاب نمایید.');
-      return;
-    }
-    if (fullCopySourcePeriodId === fullCopyTargetPeriodId) {
-      feedback.warning('دوره مبدأ و دوره مقصد نمی‌توانند یکسان باشند.');
-      return;
-    }
-
-    const srcPeriod = db.periods.find((p) => p.id === fullCopySourcePeriodId);
-    const tgtPeriod = db.periods.find((p) => p.id === fullCopyTargetPeriodId);
-    const srcName = srcPeriod?.name || fullCopySourcePeriodId;
-    const tgtName = tgtPeriod?.name || fullCopyTargetPeriodId;
-
-    const srcSummary = getPeriodRecordSummary(db, fullCopySourcePeriodId);
-    const relevantSrcCount =
-      fullCopyScope === 'all' ? srcSummary.totalRecords : srcSummary.masterRecords;
-    if (relevantSrcCount === 0) {
-      feedback.warning(`در دوره مبدأ «${srcName}» رکوردی در دامنه انتخاب‌شده برای کپی یافت نشد.`);
-      return;
-    }
-
-    const tgtSummary = getPeriodRecordSummary(db, fullCopyTargetPeriodId);
-    const needsOverwriteConfirm = fullCopyMode === 'replace' && tgtSummary.totalRecords > 0;
-    if (needsOverwriteConfirm && fullCopyConfirmText.trim() !== 'کپی کامل') {
-      feedback.warning('به دلیل وجود داده در دوره مقصد و انتخاب حالت جایگزینی کامل، لطفاً عبارت «کپی کامل» را جهت تأیید وارد نمایید.');
-      return;
-    }
-
-    const res = executeFullPeriodCopy(db, {
-      sourcePeriodId: fullCopySourcePeriodId,
-      targetPeriodId: fullCopyTargetPeriodId,
-      scope: fullCopyScope,
-      mode: fullCopyMode,
-    });
-
-    handleUpdateDatabase(res.updatedDb);
-    setFullCopyConfirmText('');
-    setFullCopyResultMsg({
-      sourceName: srcName,
-      targetId: fullCopyTargetPeriodId,
-      targetName: tgtName,
-      totalCopied: res.totalCopiedCount,
-      totalSkipped: res.totalSkippedCount,
-      sectionsCount: res.sectionsCopiedCount,
-      breakdown: res.sectionBreakdown,
-    });
-
-    const scopeLabel =
-      fullCopyScope === 'all' ? 'کل اطلاعات دوره' : 'اطلاعات پایه و تنظیمات دوره';
-    const modeLabel = fullCopyMode === 'replace' ? 'جایگزینی کامل' : 'ادغام موارد جدید';
-    feedback.success(
-      `عملیات کپی ${scopeLabel} (${modeLabel}) از «${srcName}» به «${tgtName}» با موفقیت انجام شد: ${toPersianDigits(
-        res.totalCopiedCount
-      )} رکورد در ${toPersianDigits(res.sectionsCopiedCount)} بخش کپی شد${
-        res.totalSkippedCount > 0 ? ` (${toPersianDigits(res.totalSkippedCount)} مورد تکراری رد شد)` : ''
-      }.`
-    );
-  };
-
+  // 4. Time Periods Cleanup (Creation, Lock/Unlock, Default, Opening & Full Copy are in PeriodManagerModal)
   const handleOpenCleanupModal = (p: Period) => {
     if (!db) return;
+    if (p.isLocked) {
+      feedback.warning(
+        `دوره «${p.name}» قفل شده است. جهت حذف، ابتدا باید از مدیریت دوره‌ها با ثبت علت بازگشایی شود.`
+      );
+      return;
+    }
     if (db.periods.length <= 1) {
       feedback.warning('حداقل وجود یک دوره مالی الزامی است. نمی‌توانید تنها دوره موجود را حذف کنید.');
       return;
@@ -3170,6 +3062,8 @@ function ErpApplication({
     );
   };
 
+  const activePeriod = db.periods.find((p) => p.id === activePeriodId) || db.periods[0];
+
   return (
     <div className="min-h-screen bg-[#e8eef5] dark:bg-[#09090b] text-slate-900 dark:text-[#fafafa] font-sans flex flex-col" dir="rtl">
       
@@ -3289,17 +3183,38 @@ function ErpApplication({
               <span className="text-slate-300 dark:text-zinc-700 select-none shrink-0" aria-hidden="true">·</span>
 
               <div className="flex items-center gap-1 min-w-0 shrink">
-                <Calendar className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                {activePeriod?.isLocked ? (
+                  <Lock className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                ) : (
+                  <Calendar className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                )}
                 <select
                   aria-label="دوره کاری"
-                  className="mobile-compact-select bg-slate-100 dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 font-bold max-w-[125px] truncate outline-none"
+                  className={`mobile-compact-select font-bold max-w-[135px] truncate outline-none ${
+                    activePeriod?.isLocked
+                      ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700'
+                      : 'bg-slate-100 dark:bg-zinc-900 text-slate-900 dark:text-zinc-100'
+                  }`}
                   value={activePeriodId}
                   onChange={(e) => selectActivePeriod(e.target.value, activeBranchIdRef.current)}
                 >
                   {db.periods.map(p => (
-                    <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">{p.name}</option>
+                    <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
+                      {p.isLocked ? '🔒 ' : ''}{p.name}{p.isDefault ? ' ★' : ''}
+                    </option>
                   ))}
                 </select>
+                {activePeriod && (
+                  <span
+                    className={`hidden sm:inline text-[10px] font-bold whitespace-nowrap ${
+                      activePeriod.isLocked
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {activePeriod.isLocked ? 'قفل‌شده' : 'باز'}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -3434,27 +3349,69 @@ function ErpApplication({
               )}
             </div>
 
-            <div className="flex items-center gap-1">
-              <span className="text-slate-500 dark:text-zinc-500 hidden xl:inline ml-1">دوره کاری:</span>
-              <select
-                id="active-period-selector"
-                className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-200 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none"
-                value={activePeriodId}
-                onChange={(e) => {
-                  selectActivePeriod(e.target.value, activeBranchIdRef.current);
-                }}
-              >
-                {db.periods.map(p => (
-                  <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">{p.name}</option>
-                ))}
-              </select>
+            <div className="flex items-center gap-2 bg-slate-50 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-800 rounded-xl px-2.5 py-1">
+              <div className="flex flex-col min-w-0">
+                <div className="flex items-center gap-1.5">
+                  {activePeriod?.isLocked ? (
+                    <Lock className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                  ) : (
+                    <Calendar className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  )}
+                  <select
+                    id="active-period-selector"
+                    aria-label="دوره مالی فعال"
+                    className={`bg-transparent text-xs font-extrabold focus:outline-none cursor-pointer ${
+                      activePeriod?.isLocked
+                        ? 'text-rose-700 dark:text-rose-300'
+                        : 'text-slate-900 dark:text-zinc-100'
+                    }`}
+                    value={activePeriodId}
+                    onChange={(e) => {
+                      selectActivePeriod(e.target.value, activeBranchIdRef.current);
+                    }}
+                  >
+                    {db.periods.map(p => (
+                      <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
+                        {p.isLocked ? '🔒 ' : ''}{p.name}{p.isDefault ? ' (پیش‌فرض)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {activePeriod && (
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold mt-0.5 tabular-nums whitespace-nowrap">
+                    <span className="text-slate-500 dark:text-zinc-400 font-mono" dir="ltr">
+                      {activePeriod.startDate ? toPersianDigits(activePeriod.startDate) : '—'} تا {activePeriod.endDate ? toPersianDigits(activePeriod.endDate) : '—'}
+                    </span>
+                    <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">·</span>
+                    <span
+                      className={
+                        activePeriod.isLocked
+                          ? 'text-rose-600 dark:text-rose-400 font-extrabold'
+                          : 'text-emerald-700 dark:text-emerald-400 font-bold'
+                      }
+                    >
+                      {activePeriod.isLocked ? 'قفل‌شده' : 'باز'}
+                    </span>
+                    {activePeriod.isDefault && (
+                      <>
+                        <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">·</span>
+                        <span className="text-amber-600 dark:text-amber-400 font-bold inline-flex items-center gap-0.5">
+                          <Star className="h-2.5 w-2.5 fill-current" />
+                          پیش‌فرض
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
               {isAdminUser(currentUser) && (
                 <button
                   type="button"
-                  onClick={() => setShowPeriodManager(true)}
-                  className="p-1.5 px-2.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700 hover:text-slate-900 dark:hover:text-white rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
+                  onClick={() => openPeriodManager('periods')}
+                  className="p-1.5 px-2.5 bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-700 hover:text-emerald-700 dark:hover:text-emerald-300 rounded-lg text-[10.5px] font-bold cursor-pointer transition-colors whitespace-nowrap"
+                  title="مدیریت دوره‌ها، دوره پیش‌فرض، قفل/بازگشایی و عملیات اول دوره"
                 >
-                  + جدید
+                  مدیریت دوره‌ها
                 </button>
               )}
             </div>
@@ -3570,7 +3527,7 @@ function ErpApplication({
                     type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
-                      setShowPeriodManager(true);
+                      openPeriodManager('periods');
                     }}
                     className="px-2.5 py-2 min-h-[40px] bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
                   >
@@ -3760,7 +3717,7 @@ function ErpApplication({
             {isAdminUser(currentUser) && (
               <button
                 type="button"
-                onClick={() => setShowPeriodManager(true)}
+                onClick={() => openPeriodManager('periods')}
                 className="px-3 py-2.5 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
               >
                 <FolderKanban className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -3771,7 +3728,17 @@ function ErpApplication({
 
           <div className="hidden lg:block mt-8 border-t border-slate-200 dark:border-zinc-800 pt-4 space-y-2 text-[10px] text-slate-500 dark:text-zinc-500 font-normal leading-normal select-none">
             <div>شعبه فعال: <strong className="text-sky-700 dark:text-sky-400 block mt-0.5">{activeBranch?.name}</strong></div>
-            <div>فعال در بازه مالی: <strong className="text-emerald-700 dark:text-emerald-400 block mt-0.5">{db.periods.find(p => p.id === activePeriodId)?.name}</strong></div>
+            <div>
+              فعال در بازه مالی:{' '}
+              <strong className={`block mt-0.5 ${activePeriod?.isLocked ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                {activePeriod?.name} ({activePeriod?.isLocked ? 'قفل‌شده' : 'باز'}{activePeriod?.isDefault ? ' · پیش‌فرض' : ''})
+              </strong>
+              {activePeriod && (activePeriod.startDate || activePeriod.endDate) && (
+                <span className="block text-[9.5px] font-mono tabular-nums text-slate-500 dark:text-zinc-500 mt-0.5" dir="ltr">
+                  {activePeriod.startDate ? toPersianDigits(activePeriod.startDate) : '—'} — {activePeriod.endDate ? toPersianDigits(activePeriod.endDate) : '—'}
+                </span>
+              )}
+            </div>
             <div>
               {serverMode === 'postgres'
                 ? 'اتصال مشترک چندکاربره با پایگاه داده PostgreSQL برقرار است.'
@@ -3784,6 +3751,35 @@ function ErpApplication({
         {/* RIGHT FLEXIBLE VIEWPORT CONTAINER */}
         <RbacModuleProvider user={currentUser} activeModule={activeTab}>
         <section className={`${mobileHasSelectedForm ? 'block' : 'hidden lg:block'} lg:col-span-3 space-y-4 lg:space-y-6 min-w-0`}>
+          {activePeriod?.isLocked && (
+            <div
+              role="status"
+              className="rounded-2xl border border-rose-300 dark:border-rose-700/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-950 dark:text-rose-100"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Lock className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-extrabold text-rose-800 dark:text-rose-200">
+                    دوره مالی «{activePeriod.name}» قفل شده و در حالت فقط-خواندنی (Read-Only) است
+                  </div>
+                  <div className="text-[11px] text-rose-700/90 dark:text-rose-300/90 leading-5">
+                    امکان مشاهده و گزارش‌گیری در تمام بخش‌ها برقرار است، اما هرگونه ایجاد، ویرایش، حذف و همگام‌سازی خودکار تا پیش از بازگشایی رسمی مسدود می‌باشد.
+                    {activePeriod.lockReason ? ` علت قفل: «${activePeriod.lockReason}»` : ''}
+                    {activePeriod.lockedBy ? ` · توسط ${activePeriod.lockedBy}` : ''}
+                  </div>
+                </div>
+              </div>
+              {isAdminUser(currentUser) && (
+                <button
+                  type="button"
+                  onClick={() => openPeriodManager('periods')}
+                  className="shrink-0 self-start sm:self-center px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  مدیریت و بازگشایی دوره
+                </button>
+              )}
+            </div>
+          )}
           <OfflineErpQueueBanner />
           <Suspense fallback={<ErpTabFallback />}>
           
@@ -4041,424 +4037,21 @@ function ErpApplication({
         </Suspense>
       )}
 
-      {/* ================= MODAL WINDOW B: TIME PERIODS MANAGER & FULL PERIOD COPY ================= */}
-      {showPeriodManager && (
-        <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-fade-in font-sans" dir="rtl">
-          <div className="glass-card rounded-3xl p-6 max-w-xl w-full max-h-[90vh] overflow-y-auto space-y-5 text-zinc-100">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-extrabold text-white flex items-center gap-1.5">
-                  <FolderKanban className="h-5 w-5 text-emerald-500" /> مدیریت دوره‌های زمانی و مالی
-                </h3>
-                <p className="text-[10.5px] text-zinc-400 mt-1">بخش‌های بهای تمام شده، انبارداری، تردد پرسنل و فروش محصولات بر اساس این دوره‌ها تفکیک می‌گردند.</p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                {db.periods.length >= 2 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (showFullCopyPanel) {
-                        setShowFullCopyPanel(false);
-                        setFullCopyResultMsg(null);
-                      } else {
-                        handleOpenFullPeriodCopy();
-                      }
-                    }}
-                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      showFullCopyPanel
-                        ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
-                        : 'bg-sky-600/20 border border-sky-500/40 text-sky-300 hover:bg-sky-600/30'
-                    }`}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>{showFullCopyPanel ? 'بازگشت به ایجاد دوره' : 'کپی کامل دوره به دوره'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowPeriodManager(false);
-                    setShowFullCopyPanel(false);
-                    setEditingPeriod(null);
-                  }}
-                  className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
-                  title="بستن"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            {showFullCopyPanel ? (
-              (() => {
-                const srcSummary = getPeriodRecordSummary(db, fullCopySourcePeriodId);
-                const tgtSummary = getPeriodRecordSummary(db, fullCopyTargetPeriodId);
-                const needsOverwriteConfirm = fullCopyMode === 'replace' && tgtSummary.totalRecords > 0;
-                return (
-                  <form
-                    onSubmit={handleExecuteFullPeriodCopy}
-                    className="space-y-4 bg-zinc-900/50 p-4 rounded-2xl border border-sky-500/30"
-                  >
-                    <div className="text-xs font-black text-sky-300 border-b border-zinc-800 pb-2 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <Copy className="h-4 w-4" />
-                        کپی کامل اطلاعات یک دوره به دوره دیگر
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowFullCopyPanel(false);
-                          setFullCopyResultMsg(null);
-                        }}
-                        className="text-[10.5px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        انصراف
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
-                          از دوره (مبدأ) *
-                        </label>
-                        <select
-                          value={fullCopySourcePeriodId}
-                          onChange={(e) => {
-                            const nextSrc = e.target.value;
-                            setFullCopySourcePeriodId(nextSrc);
-                            if (nextSrc === fullCopyTargetPeriodId) {
-                              const other = db.periods.find((p) => p.id !== nextSrc);
-                              setFullCopyTargetPeriodId(other?.id || '');
-                            }
-                            setFullCopyResultMsg(null);
-                            setFullCopyConfirmText('');
-                          }}
-                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100 font-bold"
-                        >
-                          <option value="">-- انتخاب دوره مبدأ --</option>
-                          {db.periods.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} {p.id === activePeriodId ? '(جاری)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                        {fullCopySourcePeriodId && (
-                          <div className="mt-1 text-[10px] text-emerald-400">
-                            {toPersianDigits(srcSummary.totalRecords)} رکورد در {toPersianDigits(srcSummary.activeSectionCount)} بخش
-                            ({toPersianDigits(srcSummary.masterRecords)} پایه + {toPersianDigits(srcSummary.operationalRecords)} عملیاتی)
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
-                          به دوره (مقصد) *
-                        </label>
-                        <select
-                          value={fullCopyTargetPeriodId}
-                          onChange={(e) => {
-                            setFullCopyTargetPeriodId(e.target.value);
-                            setFullCopyResultMsg(null);
-                            setFullCopyConfirmText('');
-                          }}
-                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100 font-bold"
-                        >
-                          <option value="">-- انتخاب دوره مقصد --</option>
-                          {db.periods
-                            .filter((p) => p.id !== fullCopySourcePeriodId)
-                            .map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name} {p.id === activePeriodId ? '(جاری)' : ''}
-                              </option>
-                            ))}
-                        </select>
-                        {fullCopyTargetPeriodId && (
-                          <div
-                            className={`mt-1 text-[10px] ${
-                              tgtSummary.totalRecords > 0 ? 'text-amber-400' : 'text-emerald-400'
-                            }`}
-                          >
-                            {tgtSummary.totalRecords > 0
-                              ? `دارای ${toPersianDigits(tgtSummary.totalRecords)} رکورد فعلی`
-                              : 'دوره مقصد خالی و آماده کپی است'}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
-                          دامنه کپی اطلاعات
-                        </label>
-                        <select
-                          value={fullCopyScope}
-                          onChange={(e) => setFullCopyScope(e.target.value as FullPeriodCopyScope)}
-                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100"
-                        >
-                          <option value="all">کپی کامل تمام اطلاعات دوره (پایه + اسناد عملیاتی)</option>
-                          <option value="master_only">فقط اطلاعات پایه و تنظیمات (بدون فاکتور، فروش، تردد و شمارش)</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
-                          نحوه اعمال در دوره مقصد
-                        </label>
-                        <select
-                          value={fullCopyMode}
-                          onChange={(e) => {
-                            setFullCopyMode(e.target.value as 'replace' | 'append');
-                            setFullCopyConfirmText('');
-                          }}
-                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100"
-                        >
-                          <option value="replace">جایگزینی کامل دوره مقصد</option>
-                          <option value="append">ادغام (افزودن موارد جدید بدون حذف داده‌های قبلی)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-sky-950/35 border border-sky-700/40 text-[10.5px] text-sky-200 leading-5">
-                      روابط کالا و زیرکالا، فرمول‌های بهای تمام‌شده، دسته‌بندی‌ها، انبارها و تنظیمات به‌صورت خودکار با شناسه‌های مستقل در دوره مقصد نگاشت می‌شوند. اسناد رسمی حسابداری و گردش‌های انبار سمت سرور (جهت جلوگیری از دوباره‌ثبتی مالی) کپی نمی‌شوند و مانده اول دوره از طریق افتتاحیه وارد می‌گردد.
-                    </div>
-
-                    {needsOverwriteConfirm && (
-                      <div className="p-3 rounded-xl bg-rose-950/45 border border-rose-600/50 space-y-2 text-[11px] text-rose-200">
-                        <div className="flex items-start gap-2 font-bold">
-                          <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
-                          <span>
-                            هشدار جایگزینی کامل: دوره مقصد دارای {toPersianDigits(tgtSummary.totalRecords)} رکورد است و در این حالت اطلاعات قبلی آن (در بخش‌های انتخاب‌شده) پاک و با اطلاعات دوره مبدأ جایگزین می‌شود. برای تأیید، عبارت <strong className="text-white">کپی کامل</strong> را وارد کنید:
-                          </span>
-                        </div>
-                        <input
-                          type="text"
-                          value={fullCopyConfirmText}
-                          onChange={(e) => setFullCopyConfirmText(e.target.value)}
-                          placeholder="عبارت «کپی کامل» را تایپ کنید..."
-                          className="w-full px-3 py-1.5 bg-zinc-950 border border-rose-500/60 rounded-xl text-xs text-white font-bold"
-                        />
-                      </div>
-                    )}
-
-                    {fullCopyResultMsg && (
-                      <div className="p-3 rounded-xl bg-emerald-950/45 border border-emerald-600/50 space-y-2 text-[11px] text-emerald-200">
-                        <div className="flex items-center gap-1.5 font-black text-emerald-300">
-                          <CheckCircle className="h-4 w-4 shrink-0" />
-                          <span>
-                            کپی کامل از «{fullCopyResultMsg.sourceName}» به «{fullCopyResultMsg.targetName}» با موفقیت انجام شد!
-                          </span>
-                        </div>
-                        <div>
-                          مجموعاً <strong>{toPersianDigits(fullCopyResultMsg.totalCopied)} رکورد</strong> در{' '}
-                          <strong>{toPersianDigits(fullCopyResultMsg.sectionsCount)} بخش</strong> منتقل شد
-                          {fullCopyResultMsg.totalSkipped > 0
-                            ? ` (${toPersianDigits(fullCopyResultMsg.totalSkipped)} مورد تکراری حفظ شد)`
-                            : ''}.
-                        </div>
-                        {fullCopyResultMsg.breakdown.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            {fullCopyResultMsg.breakdown.slice(0, 10).map((b) => (
-                              <span
-                                key={b.section}
-                                className="px-2 py-0.5 rounded-md bg-emerald-900/50 border border-emerald-700/50 text-[10px]"
-                              >
-                                {b.title}: {toPersianDigits(b.copied)}
-                              </span>
-                            ))}
-                            {fullCopyResultMsg.breakdown.length > 10 && (
-                              <span className="text-[10px] text-emerald-300">
-                                و {toPersianDigits(fullCopyResultMsg.breakdown.length - 10)} بخش دیگر...
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {activePeriodId !== fullCopyResultMsg.targetId && (
-                          <div className="pt-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                selectActivePeriod(fullCopyResultMsg.targetId, activeBranchIdRef.current);
-                                setShowFullCopyPanel(false);
-                                setShowPeriodManager(false);
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
-                            >
-                              ورود به دوره مقصد ({fullCopyResultMsg.targetName})
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex gap-2 pt-1">
-                      <button
-                        type="submit"
-                        disabled={
-                          !fullCopySourcePeriodId ||
-                          !fullCopyTargetPeriodId ||
-                          fullCopySourcePeriodId === fullCopyTargetPeriodId ||
-                          (needsOverwriteConfirm && fullCopyConfirmText.trim() !== 'کپی کامل')
-                        }
-                        className="flex-grow bg-sky-600 hover:bg-sky-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold py-2.5 rounded-xl shadow cursor-pointer transition-colors"
-                      >
-                        اجرای کپی کامل اطلاعات دوره
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowFullCopyPanel(false);
-                          setFullCopyResultMsg(null);
-                        }}
-                        className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800"
-                      >
-                        بازگشت
-                      </button>
-                    </div>
-                  </form>
-                );
-              })()
-            ) : editingPeriod ? (
-              <form onSubmit={handleSaveEditPeriod} className="space-y-4 bg-zinc-900/40 p-4 rounded-2xl border border-zinc-800">
-                <div className="text-xs font-bold text-emerald-400 border-b border-zinc-800 pb-2 flex items-center justify-between">
-                  <span>ویرایش دوره: {editingPeriod.name}</span>
-                  <button 
-                    type="button" 
-                    onClick={() => setEditingPeriod(null)}
-                    className="text-[10px] text-zinc-400 hover:text-white"
-                  >
-                    انصراف از ویرایش
-                  </button>
-                </div>
-                
-                <div>
-                  <label htmlFor="edit-period-name-modal" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">نام دوره مالی</label>
-                  <input
-                    id="edit-period-name-modal"
-                    type="text"
-                    required
-                    className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-bold"
-                    value={editPeriodName}
-                    onChange={(e) => setEditPeriodName(e.target.value)}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {renderShamsiDatePicker('edit-start-date', 'تاریخ شروع دوره (انتخابگر شمسی)', editPeriodStartDate, setEditPeriodStartDate)}
-                  {renderShamsiDatePicker('edit-end-date', 'تاریخ پایان دوره (انتخابگر شمسی)', editPeriodEndDate, setEditPeriodEndDate)}
-                </div>
-
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="submit"
-                    className="flex-grow bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-xl shadow cursor-pointer transition-colors"
-                  >
-                    ذخیره تغییرات دوره
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingPeriod(null)}
-                    className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800 transition-colors"
-                  >
-                    انصراف
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form onSubmit={handleCreatePeriod} className="space-y-4">
-                <div>
-                  <label htmlFor="new-period-name-modal" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">نام دوره مالی جدید</label>
-                  <input
-                    id="new-period-name-modal"
-                    type="text"
-                    required
-                    placeholder="مثال: دوره خرداد ۱۴۰۵"
-                    className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-bold"
-                    value={newPeriodName}
-                    onChange={(e) => setNewPeriodName(e.target.value)}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {renderShamsiDatePicker('new-start-date', 'تاریخ شروع دوره (انتخابگر شمسی)', newPeriodStartDate, setNewPeriodStartDate)}
-                  {renderShamsiDatePicker('new-end-date', 'تاریخ پایان دوره (انتخابگر شمسی)', newPeriodEndDate, setNewPeriodEndDate)}
-                </div>
-
-                <div className="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-800/40 text-[11px] text-emerald-300 leading-5">
-                  دوره جدید به‌صورت کاملاً ایزوله و خالی ایجاد می‌شود تا هیچ تداخلی با دوره‌های قبلی رخ ندهد. سپس می‌توانید کل اطلاعات یک دوره قبلی را یک‌جا با دکمه «کپی کامل دوره به دوره» منتقل کنید یا هر بخش را جداگانه کپی نمایید.
-                </div>
-
-                <div className="flex gap-2 pt-1 border-b border-zinc-800 pb-3">
-                  <button
-                    type="submit"
-                    className="flex-grow bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-xl shadow cursor-pointer transition-colors"
-                  >
-                    افزودن دوره جدید
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowPeriodManager(false)}
-                    className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800 transition-colors"
-                  >
-                    بستن
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* Existing periods listing with Copy, Edit & Delete actions */}
-            <div className="space-y-2 pt-1 text-right">
-              <span className="block text-[10.5px] font-bold text-zinc-400">دوره‌های مالی تعریف شده:</span>
-              <div className="max-h-52 overflow-y-auto space-y-2 pr-1 border border-zinc-900 bg-zinc-900/25 p-2 rounded-xl">
-                {db.periods.map(p => (
-                  <div key={p.id} className="flex flex-col gap-1.5 bg-zinc-900/50 p-2.5 px-3.5 rounded-xl border border-zinc-800 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className={`font-black ${p.id === activePeriodId ? 'text-emerald-400' : 'text-zinc-200'}`}>
-                        {p.name} {p.id === activePeriodId && ' (جاری)'}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {db.periods.length >= 2 && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenFullPeriodCopy(p.id)}
-                            className="p-1 hover:bg-sky-950/40 text-sky-400 rounded cursor-pointer transition-colors"
-                            title="کپی کامل اطلاعات این دوره به دوره دیگر"
-                          >
-                            <Copy className="h-4 w-4" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowFullCopyPanel(false);
-                            handleStartEditPeriod(p);
-                          }}
-                          className="p-1 hover:bg-indigo-950/40 text-indigo-400 rounded cursor-pointer transition-colors"
-                          title="ویرایش تاریخ‌های دوره"
-                        >
-                          <Settings className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenCleanupModal(p)}
-                          className="p-1 hover:bg-rose-950/40 text-rose-400 rounded cursor-pointer transition-colors"
-                          title="پاکسازی هوشمند و حذف دوره مالی"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="text-[10px] text-zinc-400 font-bold flex justify-start gap-4">
-                      <span>تاریخ شروع: <strong className="font-mono text-emerald-500">{p.startDate ? toPersianDigits(p.startDate) : 'ثبت نشده'}</strong></span>
-                      <span>تاریخ پایان: <strong className="font-mono text-rose-400">{p.endDate ? toPersianDigits(p.endDate) : 'ثبت نشده'}</strong></span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-          </div>
-        </div>
+      {/* ================= MODAL WINDOW B: TIME PERIODS MANAGER, LOCK/UNLOCK, OPENING WIZARD & INTEGRITY ================= */}
+      {showPeriodManager && currentUser && (
+        <PeriodManagerModal
+          isOpen={showPeriodManager}
+          initialTab={periodManagerInitialTab}
+          db={db}
+          activePeriodId={activePeriodId}
+          currentUser={currentUser}
+          serverMode={serverMode}
+          onUpdateDatabase={handleUpdateDatabase}
+          onSelectPeriod={(pid) => selectActivePeriod(pid, activeBranchIdRef.current)}
+          onOpenCleanupModal={handleOpenCleanupModal}
+          renderShamsiDatePicker={renderShamsiDatePicker}
+          onClose={() => setShowPeriodManager(false)}
+        />
       )}
 
 

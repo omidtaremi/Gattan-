@@ -4006,6 +4006,15 @@ export async function commitStagedSyncPayloadInPg(
       ? (parsed.baseVersions as Record<string, number>)
       : {};
 
+  const { assertSyncPayloadNotMutatingLockedPeriods } = await import('./periodLockGuard.ts');
+  await assertSyncPayloadNotMutatingLockedPeriods(
+    branch.id,
+    safeChanges,
+    safePatches,
+    actor,
+    ipAddress
+  );
+
   const result = await syncCollectionsDeltaToPg(
     actor,
     safeChanges,

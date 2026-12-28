@@ -258,28 +258,125 @@ export function setPeriodPersonnelCapabilities(
 
 /**
  * Helper to create a brand-new, 100% isolated blank fiscal period with a simple ID (`p-N`).
+ * IMPORTANT: Never mutates global `db.selectedPeriodId` when other periods already exist,
+ * so other active users/sessions are never pulled into the newly created period.
  */
 export function createBlankPeriod(
   db: AppDatabase,
-  input: { name: string; startDate?: string; endDate?: string }
+  input: { name: string; startDate?: string; endDate?: string; isDefault?: boolean }
 ): { updatedDb: AppDatabase; period: Period } {
-  const newId = nextSimpleId(db.periods || [], 'p');
+  const existingPeriods = Array.isArray(db.periods) ? db.periods : [];
+  const newId = nextSimpleId(existingPeriods, 'p');
+  const shouldBeDefault = Boolean(input.isDefault) || existingPeriods.length === 0;
   const period: Period = {
     id: newId,
     name: input.name.trim(),
     isActive: true,
+    isDefault: shouldBeDefault,
+    isLocked: false,
     startDate: input.startDate?.trim() || '1405/01/01',
     endDate: input.endDate?.trim() || '1405/12/29',
     createdAt: new Date().toISOString(),
   };
 
+  const nextPeriods = shouldBeDefault
+    ? [...existingPeriods.map((p) => ({ ...p, isDefault: false })), period]
+    : [...existingPeriods, period];
+
   const updatedDb: AppDatabase = {
     ...db,
-    periods: [...(db.periods || []), period],
-    selectedPeriodId: newId,
+    periods: nextPeriods,
+    // Keep existing global selectedPeriodId intact so other logged-in users are unaffected.
+    selectedPeriodId: db.selectedPeriodId || newId,
   };
 
   return { updatedDb, period };
+}
+
+/**
+ * Sets exactly one fiscal period as the System Default Period (Admin-only operation).
+ */
+export function setDefaultPeriod(db: AppDatabase, targetPeriodId: string): AppDatabase {
+  const periods = Array.isArray(db.periods) ? db.periods : [];
+  if (!periods.some((p) => p.id === targetPeriodId)) {
+    return db;
+  }
+  return {
+    ...db,
+    periods: periods.map((p) => ({
+      ...p,
+      isDefault: p.id === targetPeriodId,
+    })),
+  };
+}
+
+/**
+ * Resolves the system default fiscal period for new users/browsers without a saved local selection:
+ * 1) Admin-designated default period (preferring unlocked; falls back to locked default if explicitly set)
+ * 2) First active & unlocked period
+ * 3) First unlocked period
+ * 4) First period overall
+ */
+export function resolveDefaultPeriodId(periods: Period[] | undefined | null): string {
+  const list = Array.isArray(periods) ? periods.filter((p) => p && p.id) : [];
+  if (list.length === 0) return '';
+
+  const defaultUnlocked = list.find((p) => p.isDefault && !p.isLocked);
+  if (defaultUnlocked) return defaultUnlocked.id;
+
+  const defaultAny = list.find((p) => p.isDefault);
+  if (defaultAny) return defaultAny.id;
+
+  const firstActiveUnlocked = list.find((p) => p.isActive !== false && !p.isLocked);
+  if (firstActiveUnlocked) return firstActiveUnlocked.id;
+
+  const firstUnlocked = list.find((p) => !p.isLocked);
+  if (firstUnlocked) return firstUnlocked.id;
+
+  return list[0].id;
+}
+
+/**
+ * Normalizes a Jalali date string (Persian/Arabic/English digits, `-` or `/`) to `YYYY/MM/DD` for safe range comparison.
+ */
+export function normalizeJalaliComparable(dateStr?: string | null): string {
+  if (!dateStr) return '';
+  const ascii = String(dateStr)
+    .replace(/[\u06f0-\u06f9]/g, (w) => String(w.charCodeAt(0) - 1776))
+    .replace(/[\u0660-\u0669]/g, (w) => String(w.charCodeAt(0) - 1632))
+    .trim()
+    .replace(/-/g, '/');
+  const m = ascii.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+  if (!m) return '';
+  const y = m[1];
+  const mo = m[2].padStart(2, '0');
+  const d = m[3].padStart(2, '0');
+  return `${y}/${mo}/${d}`;
+}
+
+/**
+ * Detects any existing fiscal periods whose Jalali date range overlaps `[startDate, endDate]`.
+ */
+export function findOverlappingPeriods(
+  periods: Period[] | undefined | null,
+  startDate?: string,
+  endDate?: string,
+  excludePeriodId?: string
+): Period[] {
+  const list = Array.isArray(periods) ? periods : [];
+  const startA = normalizeJalaliComparable(startDate);
+  const endA = normalizeJalaliComparable(endDate);
+  if (!startA || !endA) return [];
+  const [normStartA, normEndA] = startA <= endA ? [startA, endA] : [endA, startA];
+
+  return list.filter((p) => {
+    if (!p || !p.id || (excludePeriodId && p.id === excludePeriodId)) return false;
+    const startB = normalizeJalaliComparable(p.startDate);
+    const endB = normalizeJalaliComparable(p.endDate);
+    if (!startB || !endB) return false;
+    const [normStartB, normEndB] = startB <= endB ? [startB, endB] : [endB, startB];
+    return normStartA <= normEndB && normStartB <= normEndA;
+  });
 }
 
 /**
@@ -527,16 +624,90 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
       [psPeriodId]: { ...ps, periodId: psPeriodId },
     };
   }
-  if (
-    !working.personnelCapabilitiesByPeriod &&
-    working.personnelCapabilities &&
-    typeof working.personnelCapabilities === 'object' &&
-    Object.keys(working.personnelCapabilities).length > 0
-  ) {
-    migrated = true;
-    working.personnelCapabilitiesByPeriod = {
-      [fallbackPeriodId]: working.personnelCapabilities,
-    };
+  // Recover personnelCapabilitiesByPeriod immutably if missing OR empty for a period
+  {
+    const existingByPeriodRaw =
+      working.personnelCapabilitiesByPeriod && typeof working.personnelCapabilitiesByPeriod === 'object'
+        ? working.personnelCapabilitiesByPeriod
+        : {};
+    const nextByPeriod: Record<string, Record<string, string[]>> = {};
+    for (const [pid, capMap] of Object.entries(existingByPeriodRaw as Record<string, Record<string, string[]>>)) {
+      if (capMap && typeof capMap === 'object') {
+        const clonedPeriodMap: Record<string, string[]> = {};
+        for (const [code, list] of Object.entries(capMap)) {
+          clonedPeriodMap[code] = Array.isArray(list) ? [...list] : [];
+        }
+        nextByPeriod[pid] = clonedPeriodMap;
+      }
+    }
+
+    let capsMigrated = false;
+
+    // 1) Recover legacy flat `personnelCapabilities` into `fallbackPeriodId` if missing or empty
+    if (
+      working.personnelCapabilities &&
+      typeof working.personnelCapabilities === 'object' &&
+      Object.keys(working.personnelCapabilities).length > 0
+    ) {
+      const currentFallbackMap = nextByPeriod[fallbackPeriodId];
+      const hasEntriesInFallback =
+        currentFallbackMap &&
+        Object.values(currentFallbackMap).some((arr) => Array.isArray(arr) && arr.length > 0);
+      if (!hasEntriesInFallback) {
+        const fallbackPersonnelCodes = new Set(
+          (Array.isArray(working.personnel) ? working.personnel : [])
+            .filter((p: any) => p && (!p.periodId || p.periodId === fallbackPeriodId) && p.employeeCode)
+            .map((p: any) => String(p.employeeCode).trim())
+        );
+        const recovered: Record<string, string[]> = { ...(currentFallbackMap || {}) };
+        for (const [code, list] of Object.entries(working.personnelCapabilities as Record<string, string[]>)) {
+          const cleanCode = String(code).trim();
+          if (!cleanCode || !Array.isArray(list) || list.length === 0) continue;
+          if (fallbackPersonnelCodes.size === 0 || fallbackPersonnelCodes.has(cleanCode)) {
+            recovered[cleanCode] = [...list];
+          }
+        }
+        if (Object.keys(recovered).length > 0) {
+          nextByPeriod[fallbackPeriodId] = recovered;
+          capsMigrated = true;
+        }
+      }
+    }
+
+    // 2) Recover from per-period `personnel[].capabilities` (e.g., imported via Capability_Matrix)
+    //    when a period's entry in personnelCapabilitiesByPeriod is missing or empty.
+    if (Array.isArray(working.personnel) && working.personnel.length > 0) {
+      const periodIdsToCheck = new Set<string>(periods.map((p) => p.id));
+      for (const p of working.personnel) {
+        if (p?.periodId) periodIdsToCheck.add(String(p.periodId));
+      }
+      for (const pid of periodIdsToCheck) {
+        const existingMap = nextByPeriod[pid] || {};
+        const periodPersonnel = working.personnel.filter(
+          (p: any) => p && (p.periodId || fallbackPeriodId) === pid && p.employeeCode
+        );
+        let periodUpdated = false;
+        const clonedPeriodMap: Record<string, string[]> = { ...existingMap };
+        for (const emp of periodPersonnel) {
+          const code = String(emp.employeeCode).trim();
+          if (!code) continue;
+          const existingList = clonedPeriodMap[code];
+          if ((!Array.isArray(existingList) || existingList.length === 0) && Array.isArray(emp.capabilities) && emp.capabilities.length > 0) {
+            clonedPeriodMap[code] = [...emp.capabilities];
+            periodUpdated = true;
+          }
+        }
+        if (periodUpdated) {
+          nextByPeriod[pid] = clonedPeriodMap;
+          capsMigrated = true;
+        }
+      }
+    }
+
+    if (capsMigrated || (!working.personnelCapabilitiesByPeriod && Object.keys(nextByPeriod).length > 0)) {
+      migrated = true;
+      working.personnelCapabilitiesByPeriod = nextByPeriod;
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1233,3 +1404,359 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
 
   return { db: working as AppDatabase, migrated };
 }
+
+const PERIOD_KEYED_MAP_FIELDS: ReadonlyArray<keyof AppDatabase> = [
+  'payrollCalculationRulesByPeriod',
+  'barcodeSettingsByPeriod',
+  'productionPlanningSettingsByPeriod',
+  'personnelCapabilitiesByPeriod',
+  'contractTemplatesByPeriod',
+  'digitalMenuByPeriod',
+];
+
+function stableJsonForPeriodFilter(val: unknown): string {
+  try {
+    return JSON.stringify(val ?? null);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Checks whether an `AppDatabase` update (`prevDb -> nextDb`) mutates any isolated collection
+ * or period-scoped configuration belonging to a period that is currently locked (`isLocked === true`).
+ *
+ * Strictly enforces Read-Only on locked periods (even for Admins) until the period is explicitly unlocked.
+ */
+export function detectLockedPeriodMutations(
+  prevDb: AppDatabase,
+  nextDb: AppDatabase
+): { lockedPeriodIds: string[]; collections: string[] } {
+  const prevPeriods = Array.isArray(prevDb?.periods) ? prevDb.periods : [];
+  const nextPeriods = Array.isArray(nextDb?.periods) ? nextDb.periods : [];
+  const nextPeriodById = new Map(nextPeriods.map((p) => [p.id, p]));
+
+  const lockedIds = prevPeriods
+    .filter((p) => {
+      if (!p || !p.id || !p.isLocked) return false;
+      const nextP = nextPeriodById.get(p.id);
+      // If this exact call is performing an explicit unlock (isLocked: true -> false) without touching period data,
+      // we still check data below so an unlock request cannot piggyback arbitrary data writes in the same payload.
+      return Boolean(p.isLocked || nextP?.isLocked);
+    })
+    .map((p) => p.id);
+
+  if (lockedIds.length === 0) {
+    return { lockedPeriodIds: [], collections: [] };
+  }
+
+  const violatedPeriods = new Set<string>();
+  const violatedCollections = new Set<string>();
+
+  for (const pid of lockedIds) {
+    // Prevent deleting a locked period outright
+    if (!nextPeriodById.has(pid)) {
+      violatedPeriods.add(pid);
+      violatedCollections.add('periods');
+      continue;
+    }
+
+    for (const key of ISOLATED_ARRAY_COLLECTIONS) {
+      const prevArr = Array.isArray((prevDb as any)[key]) ? (prevDb as any)[key] : [];
+      const nextArr = Array.isArray((nextDb as any)[key]) ? (nextDb as any)[key] : [];
+      const prevSlice = prevArr.filter((r: any) => r && r.periodId === pid);
+      const nextSlice = nextArr.filter((r: any) => r && r.periodId === pid);
+
+      if (prevSlice.length !== nextSlice.length) {
+        violatedPeriods.add(pid);
+        violatedCollections.add(String(key));
+        continue;
+      }
+      if (prevSlice.length > 0 && stableJsonForPeriodFilter(prevSlice) !== stableJsonForPeriodFilter(nextSlice)) {
+        violatedPeriods.add(pid);
+        violatedCollections.add(String(key));
+      }
+    }
+
+    for (const mapKey of PERIOD_KEYED_MAP_FIELDS) {
+      const prevMap = (prevDb as any)[mapKey];
+      const nextMap = (nextDb as any)[mapKey];
+      const prevVal = prevMap && typeof prevMap === 'object' ? prevMap[pid] : undefined;
+      const nextVal = nextMap && typeof nextMap === 'object' ? nextMap[pid] : undefined;
+      if (stableJsonForPeriodFilter(prevVal) !== stableJsonForPeriodFilter(nextVal)) {
+        violatedPeriods.add(pid);
+        violatedCollections.add(String(mapKey));
+      }
+    }
+  }
+
+  return {
+    lockedPeriodIds: Array.from(violatedPeriods),
+    collections: Array.from(violatedCollections),
+  };
+}
+
+export interface InvalidPeriodIssue {
+  collection: string;
+  periodId: string; // '(خالی)' when missing/empty
+  count: number;
+  sampleIds: string[];
+}
+
+export interface CapabilityHealthIssue {
+  periodId: string;
+  periodName: string;
+  missingInMapCount: number;
+  staleSectionRefsCount: number;
+}
+
+export interface PeriodIntegrityReport {
+  validPeriodIds: string[];
+  invalidCollectionIssues: InvalidPeriodIssue[];
+  orphanMapKeys: Array<{ mapField: string; periodId: string }>;
+  capabilityIssues: CapabilityHealthIssue[];
+  totalInvalidRecords: number;
+  isHealthy: boolean;
+}
+
+/**
+ * Scans every isolated collection and period-keyed config map for invalid/empty `periodId` values
+ * (e.g. legacy `1405-01` or empty strings) and checks `personnelCapabilitiesByPeriod` consistency.
+ */
+export function inspectPeriodIntegrity(db: AppDatabase): PeriodIntegrityReport {
+  const periods = Array.isArray(db.periods) ? db.periods : [];
+  const validSet = new Set(periods.map((p) => p.id));
+  const invalidCollectionIssues: InvalidPeriodIssue[] = [];
+  let totalInvalidRecords = 0;
+
+  for (const key of ISOLATED_ARRAY_COLLECTIONS) {
+    const arr = (db as any)[key];
+    if (!Array.isArray(arr) || arr.length === 0) continue;
+    const grouped = new Map<string, { count: number; samples: string[] }>();
+    for (const rec of arr) {
+      if (!rec || typeof rec !== 'object') continue;
+      const pid = typeof rec.periodId === 'string' ? rec.periodId.trim() : '';
+      if (!pid || !validSet.has(pid)) {
+        const bucketKey = pid || '(خالی)';
+        const entry = grouped.get(bucketKey) || { count: 0, samples: [] };
+        entry.count += 1;
+        if (entry.samples.length < 5 && rec.id) {
+          entry.samples.push(String(rec.id));
+        }
+        grouped.set(bucketKey, entry);
+        totalInvalidRecords += 1;
+      }
+    }
+    for (const [badPid, info] of grouped.entries()) {
+      invalidCollectionIssues.push({
+        collection: String(key),
+        periodId: badPid,
+        count: info.count,
+        sampleIds: info.samples,
+      });
+    }
+  }
+
+  const orphanMapKeys: Array<{ mapField: string; periodId: string }> = [];
+  for (const mapField of PERIOD_KEYED_MAP_FIELDS) {
+    const mapObj = (db as any)[mapField];
+    if (!mapObj || typeof mapObj !== 'object') continue;
+    for (const pid of Object.keys(mapObj)) {
+      if (!pid || !validSet.has(pid)) {
+        orphanMapKeys.push({ mapField: String(mapField), periodId: pid || '(خالی)' });
+      }
+    }
+  }
+
+  const capabilityIssues: CapabilityHealthIssue[] = [];
+  const capsByPeriod = db.personnelCapabilitiesByPeriod || {};
+  for (const p of periods) {
+    const periodPersonnel = (db.personnel || []).filter((emp) => emp && emp.periodId === p.id);
+    const periodSections = new Set(
+      (db.productionSections || []).filter((s) => s && s.periodId === p.id).map((s) => s.id)
+    );
+    const mapForPeriod = capsByPeriod[p.id] || {};
+    let missingInMapCount = 0;
+    let staleSectionRefsCount = 0;
+
+    for (const emp of periodPersonnel) {
+      const code = String(emp.employeeCode || '').trim();
+      if (!code) continue;
+      const empCaps = Array.isArray(emp.capabilities) ? emp.capabilities : [];
+      const mapCaps = Array.isArray(mapForPeriod[code]) ? mapForPeriod[code] : [];
+      if (empCaps.length > 0 && mapCaps.length === 0) {
+        missingInMapCount += 1;
+      }
+      if (periodSections.size > 0) {
+        const combined = mapCaps.length > 0 ? mapCaps : empCaps;
+        if (combined.some((secId) => secId && !periodSections.has(secId))) {
+          staleSectionRefsCount += 1;
+        }
+      }
+    }
+
+    if (missingInMapCount > 0 || staleSectionRefsCount > 0) {
+      capabilityIssues.push({
+        periodId: p.id,
+        periodName: p.name,
+        missingInMapCount,
+        staleSectionRefsCount,
+      });
+    }
+  }
+
+  return {
+    validPeriodIds: Array.from(validSet),
+    invalidCollectionIssues,
+    orphanMapKeys,
+    capabilityIssues,
+    totalInvalidRecords,
+    isHealthy:
+      totalInvalidRecords === 0 &&
+      orphanMapKeys.length === 0 &&
+      capabilityIssues.length === 0,
+  };
+}
+
+/**
+ * Safely repairs invalid/empty `periodId` records (either reassigning to a chosen open period or purging)
+ * and synchronizes `personnelCapabilitiesByPeriod` without cross-period mutation.
+ */
+export function repairPeriodIntegrity(
+  db: AppDatabase,
+  options: {
+    action: 'reassign' | 'purge';
+    targetPeriodId?: string;
+    repairCapabilities?: boolean;
+  }
+): { updatedDb: AppDatabase; affectedRecords: number; repairedCapabilities: number } {
+  const periods = Array.isArray(db.periods) ? db.periods : [];
+  const validSet = new Set(periods.map((p) => p.id));
+  const targetPeriod = options.targetPeriodId
+    ? periods.find((p) => p.id === options.targetPeriodId)
+    : undefined;
+
+  if (options.action === 'reassign' && (!targetPeriod || targetPeriod.isLocked)) {
+    return { updatedDb: db, affectedRecords: 0, repairedCapabilities: 0 };
+  }
+
+  const nextDb: any = { ...db };
+  let affectedRecords = 0;
+
+  for (const key of ISOLATED_ARRAY_COLLECTIONS) {
+    const arr = db[key];
+    if (!Array.isArray(arr) || arr.length === 0) continue;
+    let changed = false;
+    if (options.action === 'purge') {
+      const kept = arr.filter((rec: any) => {
+        const pid = typeof rec?.periodId === 'string' ? rec.periodId.trim() : '';
+        const ok = Boolean(pid && validSet.has(pid));
+        if (!ok) {
+          changed = true;
+          affectedRecords += 1;
+        }
+        return ok;
+      });
+      if (changed) nextDb[key] = kept;
+    } else if (targetPeriod) {
+      const remapped = arr.map((rec: any) => {
+        if (!rec || typeof rec !== 'object') return rec;
+        const pid = typeof rec.periodId === 'string' ? rec.periodId.trim() : '';
+        if (!pid || !validSet.has(pid)) {
+          changed = true;
+          affectedRecords += 1;
+          return { ...rec, periodId: targetPeriod.id };
+        }
+        return rec;
+      });
+      if (changed) nextDb[key] = remapped;
+    }
+  }
+
+  for (const mapField of PERIOD_KEYED_MAP_FIELDS) {
+    const mapObj = (db as any)[mapField];
+    if (!mapObj || typeof mapObj !== 'object') continue;
+    const keys = Object.keys(mapObj);
+    const hasOrphan = keys.some((k) => !k || !validSet.has(k));
+    if (!hasOrphan) continue;
+    const cleaned: Record<string, any> = {};
+    for (const [k, v] of Object.entries(mapObj)) {
+      if (k && validSet.has(k)) {
+        cleaned[k] = v;
+      } else {
+        affectedRecords += 1;
+      }
+    }
+    nextDb[mapField] = cleaned;
+  }
+
+  let repairedCapabilities = 0;
+  if (options.repairCapabilities !== false) {
+    const existingCapsByPeriod = nextDb.personnelCapabilitiesByPeriod || {};
+    const clonedCapsByPeriod: Record<string, Record<string, string[]>> = {};
+    for (const [pid, m] of Object.entries(existingCapsByPeriod as Record<string, Record<string, string[]>>)) {
+      if (!validSet.has(pid) || !m || typeof m !== 'object') continue;
+      const inner: Record<string, string[]> = {};
+      for (const [code, list] of Object.entries(m)) {
+        inner[code] = Array.isArray(list) ? [...list] : [];
+      }
+      clonedCapsByPeriod[pid] = inner;
+    }
+
+    const allSections = Array.isArray(nextDb.productionSections) ? nextDb.productionSections : [];
+    const sectionById = new Map<string, any>(allSections.map((s: any) => [s.id, s]));
+
+    if (Array.isArray(nextDb.personnel)) {
+      nextDb.personnel = nextDb.personnel.map((emp: any) => {
+        if (!emp || !emp.periodId || !validSet.has(emp.periodId)) return emp;
+        const periodObj = periods.find((p) => p.id === emp.periodId);
+        if (periodObj?.isLocked) return emp; // never touch locked periods
+
+        const code = String(emp.employeeCode || '').trim();
+        if (!code) return emp;
+
+        const periodSections = allSections.filter((s: any) => s && s.periodId === emp.periodId);
+        const periodSectionIdSet = new Set(periodSections.map((s: any) => s.id));
+        const periodSectionByName = new Map(
+          periodSections.map((s: any) => [String(s.name || '').trim().toLowerCase(), s.id])
+        );
+
+        const rawMapCaps = clonedCapsByPeriod[emp.periodId]?.[code];
+        const rawEmpCaps = Array.isArray(emp.capabilities) ? emp.capabilities : [];
+        const sourceList = Array.isArray(rawMapCaps) && rawMapCaps.length > 0 ? rawMapCaps : rawEmpCaps;
+
+        const remappedList: string[] = [];
+        for (const secId of sourceList) {
+          if (periodSectionIdSet.has(secId)) {
+            if (!remappedList.includes(secId)) remappedList.push(secId);
+          } else if (periodSections.length > 0) {
+            const oldSec = sectionById.get(secId);
+            const matchedId = oldSec
+              ? (periodSectionByName.get(String(oldSec.name || '').trim().toLowerCase()) as string | undefined)
+              : undefined;
+            if (typeof matchedId === 'string' && matchedId && !remappedList.includes(matchedId)) {
+              remappedList.push(matchedId);
+            }
+          } else {
+            if (!remappedList.includes(secId)) remappedList.push(secId);
+          }
+        }
+
+        const prevMapJson = JSON.stringify(rawMapCaps || []);
+        const prevEmpJson = JSON.stringify(rawEmpCaps);
+        const nextJson = JSON.stringify(remappedList);
+        if (prevMapJson !== nextJson || prevEmpJson !== nextJson) {
+          repairedCapabilities += 1;
+          if (!clonedCapsByPeriod[emp.periodId]) clonedCapsByPeriod[emp.periodId] = {};
+          clonedCapsByPeriod[emp.periodId][code] = [...remappedList];
+          return { ...emp, capabilities: [...remappedList] };
+        }
+        return emp;
+      });
+    }
+    nextDb.personnelCapabilitiesByPeriod = clonedCapsByPeriod;
+  }
+
+  return { updatedDb: nextDb as AppDatabase, affectedRecords, repairedCapabilities };
+}
+
