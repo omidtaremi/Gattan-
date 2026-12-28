@@ -77,7 +77,14 @@ export type CopySectionKey =
   | 'wasteConversionStandards'
   | 'shiftSchemes'
   | 'contractTemplatesByPeriod'
-  | 'digitalMenuByPeriod';
+  | 'digitalMenuByPeriod'
+  | 'maintenanceAssetCategories'
+  | 'maintenanceVendors'
+  | 'maintenanceAssets'
+  | 'maintenancePmPlans'
+  | 'maintenanceSpareParts'
+  | 'maintenanceRequests'
+  | 'maintenanceWorkOrders';
 
 export interface CopySectionMeta {
   key: CopySectionKey;
@@ -163,6 +170,13 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
   shiftSchemes: { key: 'shiftSchemes', title: 'طرح‌های شیفت‌بندی', description: 'ساختار شیفت‌ها، بخش‌های کاری و چیدمان پرسنل' },
   contractTemplatesByPeriod: { key: 'contractTemplatesByPeriod', title: 'قالب‌های قرارداد کار', description: 'متن‌ها و بندهای پیش‌فرض قرارداد پرسنل در دوره', isSingleton: true },
   digitalMenuByPeriod: { key: 'digitalMenuByPeriod', title: 'تنظیمات منوی دیجیتال', description: 'پیکربندی، ظاهر و دسته‌بندی‌های منوی دیجیتال دوره', isSingleton: true },
+  maintenanceAssetCategories: { key: 'maintenanceAssetCategories', title: 'دسته‌بندی تجهیزات (نت)', description: 'گروه‌بندی دستگاه‌ها، تأسیسات و تجهیزات مجموعه' },
+  maintenanceVendors: { key: 'maintenanceVendors', title: 'پیمانکاران و تعمیرکاران بیرونی (نت)', description: 'اطلاعات تماس و تخصص پیمانکاران تعمیرات و نمایندگی‌ها' },
+  maintenanceAssets: { key: 'maintenanceAssets', title: 'شناسنامه تجهیزات و تأسیسات (نت)', description: 'انتقال تجهیزات با حفظ کد اموال، سریال، QR، گارانتی و دپارتمان متناظر' },
+  maintenancePmPlans: { key: 'maintenancePmPlans', title: 'برنامه‌ها و چک‌لیست‌های PM (نت)', description: 'انتقال چک‌لیست‌های نگهداری پیشگیرانه با بازتنظیم خودکار سررسید اول در دوره مقصد' },
+  maintenanceSpareParts: { key: 'maintenanceSpareParts', title: 'قطعات یدکی و موجودی افتتاحیه (نت)', description: 'انتقال قطعات و ثبت موجودی پایانی دوره مبدأ به‌عنوان موجودی افتتاحیه دوره مقصد' },
+  maintenanceRequests: { key: 'maintenanceRequests', title: 'درخواست‌های خرابی باز (نت)', description: 'فقط درخواست‌های باز/ناتمام (بسته‌شده‌ها منتقل نمی‌شوند)' },
+  maintenanceWorkOrders: { key: 'maintenanceWorkOrders', title: 'دستورات کار باز (نت)', description: 'فقط دستورات کار باز/در جریان (بسته‌شده‌ها منتقل نمی‌شوند)' },
 };
 
 const norm = (v: unknown) => normalizePersianString(v ?? '');
@@ -220,6 +234,27 @@ export function getDeduplicationKeys(section: CopySectionKey, rec: any): Array<{
       push('code', norm(rec.code || rec.employeeCode || rec.nationalId));
       push('name', norm(rec.fullName));
       push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    case 'maintenanceAssetCategories':
+    case 'maintenanceSpareParts':
+    case 'maintenancePmPlans':
+      push('code', norm(rec.code));
+      push('name', norm(rec.name || rec.title));
+      return keys;
+    case 'maintenanceAssets':
+      push('code', norm(rec.assetCode));
+      push('name', norm(rec.name));
+      return keys;
+    case 'maintenanceVendors':
+      push('code', norm(rec.code));
+      push('name', norm(rec.name));
+      push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    case 'maintenanceRequests':
+      push('code', norm(rec.requestNumber));
+      return keys;
+    case 'maintenanceWorkOrders':
+      push('code', norm(rec.workOrderNumber));
       return keys;
     default: {
       const sig = getBusinessSignature(section, rec);
@@ -676,6 +711,52 @@ export function getCopyPreviewItems(
           title: 'پیکربندی منوی دیجیتال دوره',
           subtitle: 'تنظیمات ظاهر، دسته‌بندی‌ها و نمایش محصولات',
         };
+      case 'maintenanceAssetCategories':
+        return {
+          id: r.id,
+          title: r.name || r.code || r.id,
+          subtitle: r.code ? `کد: ${r.code}` : r.description,
+        };
+      case 'maintenanceVendors':
+        return {
+          id: r.id,
+          title: r.name || r.id,
+          subtitle: [r.specialty, r.phone].filter(Boolean).join(' · '),
+        };
+      case 'maintenanceAssets':
+        return {
+          id: r.id,
+          title: r.name || r.assetCode || r.id,
+          subtitle: [r.assetCode && `کد اموال: ${r.assetCode}`, r.model, r.criticality && `بحرانیت ${r.criticality}`].filter(Boolean).join(' · '),
+        };
+      case 'maintenancePmPlans':
+        return {
+          id: r.id,
+          title: r.title || r.code || r.id,
+          subtitle: [r.code, Array.isArray(r.checklist) && `${toPersianDigits(r.checklist.length)} آیتم چک‌لیست`].filter(Boolean).join(' · '),
+          meta: r.nextDueDate ? toPersianDigits(r.nextDueDate) : undefined,
+        };
+      case 'maintenanceSpareParts':
+        return {
+          id: r.id,
+          title: r.name || r.code || r.id,
+          subtitle: [r.code && `کد: ${r.code}`, r.category].filter(Boolean).join(' · '),
+          meta: `${toPersianDigits(r.currentStock ?? 0)} ${r.unit || 'عدد'}`,
+        };
+      case 'maintenanceRequests':
+        return {
+          id: r.id,
+          title: r.description || r.requestNumber || r.id,
+          subtitle: r.reportedAt ? toPersianDigits(r.reportedAt) : undefined,
+          meta: r.urgency,
+        };
+      case 'maintenanceWorkOrders':
+        return {
+          id: r.id,
+          title: r.title || r.workOrderNumber || r.id,
+          subtitle: r.scheduledDate ? toPersianDigits(r.scheduledDate) : undefined,
+          meta: r.status,
+        };
       default:
         return {
           id: r.id,
@@ -745,6 +826,14 @@ function getBusinessSignature(section: CopySectionKey, rec: any): string {
       return norm(rec.sourceProductCode || rec.sourceProductId || rec.sourceProductName);
     case 'shiftSchemes':
       return norm(rec.name);
+    case 'maintenanceAssetCategories':
+    case 'maintenanceSpareParts':
+    case 'maintenancePmPlans':
+      return norm(rec.code || rec.name || rec.title);
+    case 'maintenanceAssets':
+      return norm(rec.assetCode || rec.name);
+    case 'maintenanceVendors':
+      return norm(rec.code || rec.name);
     default:
       return '';
   }
@@ -1488,6 +1577,143 @@ export function executeCopyFromPeriod(
             : sa.deptId,
         }));
       }
+    } else if (section === 'maintenanceAssets') {
+      if (row.categoryId) {
+        cloned.categoryId =
+          ensureTargetRef('maintenanceAssetCategories', row.categoryId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name), 'دسته‌بندی تجهیزات') ||
+          row.categoryId;
+      }
+      if (row.departmentId) {
+        cloned.departmentId =
+          ensureTargetRef('departments', row.departmentId, (s, t) => norm(s.name) === norm(t.name), 'دپارتمان‌های تولید') ||
+          row.departmentId;
+      }
+      if (row.vendorId) {
+        cloned.vendorId =
+          findTargetRef('maintenanceVendors', row.vendorId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) ||
+          row.vendorId;
+      }
+      // Preserve stable QR payload so physical labels keep working after period transition
+      cloned.qrPayload = row.qrPayload || `gatan:asset:${row.assetCode || row.id}`;
+      cloned.updatedAt = new Date().toISOString();
+    } else if (section === 'maintenancePmPlans') {
+      const targetPeriodObj = (db.periods || []).find((p) => p.id === targetPeriodId);
+      const targetStartDate = targetPeriodObj?.startDate || row.nextDueDate;
+      if (row.assetId) {
+        cloned.assetId =
+          findTargetRef('maintenanceAssets', row.assetId, (s, t) => norm(s.assetCode || s.name) === norm(t.assetCode || t.name)) ||
+          row.assetId;
+      }
+      if (row.categoryId) {
+        cloned.categoryId =
+          findTargetRef('maintenanceAssetCategories', row.categoryId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) ||
+          row.categoryId;
+      }
+      if (row.departmentId) {
+        cloned.departmentId =
+          findTargetRef('departments', row.departmentId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.departmentId;
+      }
+      if (row.assignedPersonnelId) {
+        cloned.assignedPersonnelId =
+          findTargetRef('personnel', row.assignedPersonnelId, (s, t) => norm(s.employeeCode || s.nationalId || s.fullName) === norm(t.employeeCode || t.nationalId || t.fullName)) ||
+          row.assignedPersonnelId;
+      }
+      // Auto-reset first due date to target period start date
+      cloned.nextDueDate = targetStartDate;
+      cloned.lastCompletedDate = undefined;
+      cloned.updatedAt = new Date().toISOString();
+    } else if (section === 'maintenanceSpareParts') {
+      // Carry ending stock of source period as opening balance of target period
+      const srcMoves: any[] = (Array.isArray(db.maintenancePartMovements) ? db.maintenancePartMovements : []).filter(
+        (m: any) => m && m.periodId === sourcePeriodId && m.sparePartId === row.id
+      );
+      let endingStock = Number(row.currentStock || 0);
+      if (srcMoves.length > 0) {
+        endingStock = srcMoves.reduce((acc: number, m: any) => {
+          const q = Number(m.quantity || 0);
+          if (m.type === 'opening' || m.type === 'purchase' || m.type === 'adjustment_in') return acc + q;
+          if (m.type === 'work_order' || m.type === 'adjustment_out') return acc - q;
+          return acc;
+        }, 0);
+        if (endingStock < 0) endingStock = 0;
+      }
+      cloned.currentStock = endingStock;
+      cloned.unitCost = Math.max(0, Math.round(Number(row.unitCost || 0)));
+      cloned.updatedAt = new Date().toISOString();
+      if (endingStock > 0) {
+        const targetPeriodObj = (db.periods || []).find((p) => p.id === targetPeriodId);
+        const existingMoves: any[] = Array.isArray(working.maintenancePartMovements)
+          ? [...working.maintenancePartMovements]
+          : [];
+        const nextMoveId = createSimpleIdGenerator(existingMoves, 'mpmv');
+        existingMoves.push({
+          id: nextMoveId(),
+          periodId: targetPeriodId,
+          sparePartId: newId,
+          type: 'opening',
+          quantity: endingStock,
+          unitCost: cloned.unitCost,
+          totalCost: Math.round(endingStock * cloned.unitCost),
+          date: targetPeriodObj?.startDate || '1405/01/01',
+          referenceNo: `OPN-MSP-${sourcePeriodId}`,
+          notes: `موجودی افتتاحیه منتقل‌شده از دوره قبل (${sourcePeriodId})`,
+          createdBy: 'سیستم (ابتدای دوره)',
+          createdAt: new Date().toISOString(),
+        });
+        working.maintenancePartMovements = existingMoves;
+      }
+    } else if (section === 'maintenanceRequests') {
+      // Only transfer unfinished requests
+      if (row.status === 'resolved' || row.status === 'rejected' || row.status === 'converted') {
+        skippedCount += 1;
+        continue;
+      }
+      if (row.assetId) {
+        cloned.assetId =
+          findTargetRef('maintenanceAssets', row.assetId, (s, t) => norm(s.assetCode || s.name) === norm(t.assetCode || t.name)) ||
+          row.assetId;
+      }
+      if (row.departmentId) {
+        cloned.departmentId =
+          findTargetRef('departments', row.departmentId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.departmentId;
+      }
+      cloned.workOrderId = undefined;
+      cloned.updatedAt = new Date().toISOString();
+    } else if (section === 'maintenanceWorkOrders') {
+      // Only transfer open / unfinished work orders
+      if (row.status === 'closed' || row.status === 'cancelled') {
+        skippedCount += 1;
+        continue;
+      }
+      if (row.assetId) {
+        cloned.assetId =
+          findTargetRef('maintenanceAssets', row.assetId, (s, t) => norm(s.assetCode || s.name) === norm(t.assetCode || t.name)) ||
+          row.assetId;
+      }
+      if (row.departmentId) {
+        cloned.departmentId =
+          findTargetRef('departments', row.departmentId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.departmentId;
+      }
+      if (row.vendorId) {
+        cloned.vendorId =
+          findTargetRef('maintenanceVendors', row.vendorId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) ||
+          row.vendorId;
+      }
+      if (row.assignedPersonnelId) {
+        cloned.assignedPersonnelId =
+          findTargetRef('personnel', row.assignedPersonnelId, (s, t) => norm(s.employeeCode || s.nationalId || s.fullName) === norm(t.employeeCode || t.nationalId || t.fullName)) ||
+          row.assignedPersonnelId;
+      }
+      // Reset consumed parts/costs on carried-over open WO to avoid double-counting prior period stock deductions
+      cloned.consumedParts = [];
+      cloned.partsCost = 0;
+      cloned.totalCost = Math.round(Number(row.laborCost || 0) + Number(row.vendorCost || 0));
+      cloned.requestId = undefined;
+      cloned.pmPlanId = undefined;
+      cloned.updatedAt = new Date().toISOString();
     }
 
     copiedRows.push(cloned);
@@ -1758,6 +1984,11 @@ export const MASTER_DATA_COPY_SECTIONS: CopySectionKey[] = [
   'shiftSchemes',
   'contractTemplatesByPeriod',
   'digitalMenuByPeriod',
+  'maintenanceAssetCategories',
+  'maintenanceVendors',
+  'maintenanceAssets',
+  'maintenancePmPlans',
+  'maintenanceSpareParts',
 ];
 
 export const OPERATIONAL_COPY_SECTIONS: CopySectionKey[] = [

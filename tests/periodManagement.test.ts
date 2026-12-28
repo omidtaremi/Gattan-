@@ -315,12 +315,12 @@ test('migrateLegacyKeysAndPeriodIsolation recovers empty/missing personnelCapabi
   );
   db.personnel = [
     { id: 'emp-a', periodId: 'p-1404', employeeCode: 'E01', fullName: 'سارا محمدی' } as any,
-    { id: 'emp-b', periodId: 'p-1405', employeeCode: 'E02', fullName: 'رضا کریمی' } as any,
+    { id: 'emp-b', periodId: 'p-1405', employeeCode: 'E02', fullName: 'رضا کریمی', capabilities: ['sec-2'] } as any,
   ];
-  // Legacy global map contains both employees, while p-1404 map exists as EMPTY {} and p-1405 is missing
+  // Legacy global map recovers ONLY into fallbackPeriodId (p-1404), while p-1405 recovers from its own Capability_Matrix personnel[].capabilities
   db.personnelCapabilities = {
     E01: ['sec-1'],
-    E02: ['sec-2'],
+    E02: ['sec-leaked'],
   };
   db.personnelCapabilitiesByPeriod = {
     'p-1404': {},
@@ -388,7 +388,7 @@ test('Deduplication normalizes Arabic/Persian characters (ي/ك/ZWNJ), codes, an
   ];
 
   const preview = previewSectionCopyDeduplication(db, 'customers', 'p-1404', 'p-1405');
-  assert.equal(preview.totalSourceCount, 3);
+  assert.equal(preview.totalSource, 3);
   assert.equal(preview.duplicateCount, 2); // c-s1 matched by Persian normalized name, c-s2 matched by normalized phone
   assert.equal(preview.newCount, 1); // only c-s3 is new
 
@@ -421,16 +421,27 @@ test('Opening Period Preview & Operational Opening Import produce balanced debit
   db.items = [
     { id: 'mat-1', periodId: 'p-1404', code: 'M01', name: 'آرد نول', unit: 'کیلوگرم', price: 350000 } as any,
   ];
+  db.stockCountAudits = [
+    {
+      id: 'aud-1',
+      periodId: 'p-1404',
+      date: '1404/12/28',
+      title: 'انبارگردانی پایان سال',
+      auditType: 'closing',
+      status: 'approved',
+    } as any,
+  ];
   db.stockCounts = [
     {
       id: 'sc-1',
+      auditId: 'aud-1',
       periodId: 'p-1404',
       date: '1404/12/28',
-      warehouseId: 'wh-1',
+      warehouse: 'wh-1',
       itemId: 'mat-1',
-      entityType: 'item',
-      quantity: 20,
-      unitPrice: 350000,
+      entityKind: 'item',
+      totalCalculatedQty: 20,
+      value: 7_000_000,
     } as any,
   ];
   db.bankAccounts = [
@@ -478,8 +489,8 @@ test('Opening Period Preview & Operational Opening Import produce balanced debit
     actorName: 'admin',
   });
 
-  assert.ok(applied.financialSettlementCount + applied.masterCopiedCount > 0);
-  assert.equal(applied.inventoryOpeningCount, 1);
+  assert.ok(applied.financialSettlementsCreated + applied.copiedMasterCount > 0);
+  assert.equal(applied.inventoryRowsCreated, 1);
 
   // Target period now records openingImportMeta
   const targetPeriod = applied.updatedDb.periods.find((p) => p.id === 'p-1405');

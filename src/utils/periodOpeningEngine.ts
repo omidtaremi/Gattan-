@@ -85,6 +85,17 @@ export const OPENING_MASTER_GROUPS: OpeningMasterGroup[] = [
     title: 'تنظیمات بارکد، ترازو و منوی دیجیتال',
     sections: ['barcodeSettings', 'dibalScales', 'dibalPLUs', 'digitalMenuByPeriod'],
   },
+  {
+    id: 'maintenance',
+    title: 'تعمیرات و نگهداری (نت / CMMS)',
+    sections: [
+      'maintenanceAssetCategories',
+      'maintenanceVendors',
+      'maintenanceAssets',
+      'maintenancePmPlans',
+      'maintenanceSpareParts',
+    ],
+  },
 ];
 
 export const ALL_OPENING_MASTER_SECTIONS: CopySectionKey[] = OPENING_MASTER_GROUPS.flatMap(
@@ -742,6 +753,7 @@ export function applyOperationalOpeningImport(
     selectedMasterSections: CopySectionKey[];
     includeFinancialOpening: boolean;
     includeInventoryOpening: boolean;
+    includeOpenMaintenanceWork?: boolean;
     financialRows: OpeningFinancialRow[];
     inventoryRows: OpeningInventoryRow[];
     replaceExistingOpening: boolean;
@@ -776,6 +788,24 @@ export function applyOperationalOpeningImport(
     working = res.updatedDb;
     copiedMasterCount += res.copiedCount;
     skippedDuplicateCount += res.skippedCount;
+  }
+
+  // 1b) Optional Admin-explicit transfer of open/unfinished CMMS requests & work orders
+  if (options.includeOpenMaintenanceWork) {
+    for (const openSec of ['maintenanceRequests', 'maintenanceWorkOrders'] as const) {
+      const previewItems = getCopyPreviewItems(working, openSec, options.sourcePeriodId);
+      if (previewItems.length === 0) continue;
+      const res = executeCopyFromPeriod(working, {
+        section: openSec,
+        sourcePeriodId: options.sourcePeriodId,
+        targetPeriodId: options.targetPeriodId,
+        selectedIds: previewItems.map((p) => p.id),
+        mode: 'append',
+      });
+      working = res.updatedDb;
+      copiedMasterCount += res.copiedCount;
+      skippedDuplicateCount += res.skippedCount;
+    }
   }
 
   const targetStartDate = targetPeriod.startDate || '1405/01/01';

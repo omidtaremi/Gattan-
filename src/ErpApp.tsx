@@ -75,6 +75,10 @@ const SamanManagement = lazyWithRetry(
   'saman_mgmt'
 );
 const AccountingManagement = lazyWithRetry(() => import('./components/AccountingManagement'), 'accounting_mgmt');
+const MaintenanceManagement = lazyWithRetry(
+  () => import('./components/maintenance/MaintenanceManagement').then((m) => ({ default: m.MaintenanceManagement })),
+  'maintenance_mgmt'
+);
 import { OfflineErpQueueBanner } from './components/erp/OfflineErpQueueBanner';
 import {
   canAccessTab,
@@ -130,7 +134,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen, Recycle, Lock, Star
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen, Recycle, Lock, Star, Wrench
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -262,6 +266,26 @@ function ErpApplication({
   // App parameters
   const [activePeriodId, setActivePeriodId] = useState('p-1');
   const [activeTab, setActiveTab] = useState<string>('items');
+  const [maintenanceAssetQuery, setMaintenanceAssetQuery] = useState<string | undefined>(undefined);
+
+  // QR label deep-link support (?tab=maintenance&maintenanceAsset=EQ-001)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qrAsset = params.get('maintenanceAsset') || params.get('asset');
+      const tabParam = params.get('tab');
+      if (qrAsset) {
+        setMaintenanceAssetQuery(qrAsset);
+        setActiveTab('maintenance');
+      } else if (tabParam === 'maintenance') {
+        setActiveTab('maintenance');
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }, []);
+
   const [isOnline, setIsOnline] = useState(true);
   const [googleSheetsSyncStatus, setGoogleSheetsSyncStatus] = useState<'synced' | 'pending' | 'failed'>('synced');
   const [mobileHasSelectedForm, setMobileHasSelectedForm] = useState(false);
@@ -3011,6 +3035,7 @@ function ErpApplication({
     { id: 'payroll', label: 'حقوق و دستمزد', shortLabel: 'حقوق و دستمزد', icon: <GraduationCap className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'maintenance', label: 'تعمیرات و نگهداری (نت / CMMS)', shortLabel: 'تعمیرات و نگهداری', icon: <Wrench className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'sepidar_pos', label: 'مدیریت سرویس صندوق سپیدار', shortLabel: 'سرویس صندوق سپیدار', icon: <Database className="h-4.5 w-4.5 text-cyan-400 shrink-0" /> },
     { id: 'saman_accounting', label: 'مدیریت اطلاعات حسابداری Saman', shortLabel: 'حسابداری Saman', icon: <HardDrive className="h-4.5 w-4.5 text-indigo-400 shrink-0" /> },
@@ -3020,7 +3045,7 @@ function ErpApplication({
   const accessibleNavItems = navItems.filter((item) => canAccessTab(currentUser, item.id));
   const navGroups: Array<{ id: string; title: string; items: typeof navItems }> = [
     { id: 'sales_customers', title: 'فروش و مشتریان', ids: ['sales', 'customers', 'online_store', 'dibal_scale'] as SystemTabId[] },
-    { id: 'inventory_production', title: 'انبار و تولید', ids: ['items', 'production_planning', 'daily_waste_surplus', 'cogs'] as SystemTabId[] },
+    { id: 'inventory_production', title: 'انبار، تولید و نت', ids: ['items', 'production_planning', 'daily_waste_surplus', 'cogs', 'maintenance'] as SystemTabId[] },
     { id: 'finance', title: 'مالی و حسابداری', ids: ['accounting', 'treasury', 'expenses'] as SystemTabId[] },
     { id: 'hr_procurement', title: 'منابع انسانی و تدارکات', ids: ['payroll', 'procurement', 'suppliers'] as SystemTabId[] },
     { id: 'system', title: 'یکپارچه‌سازی و سیستم', ids: ['sepidar_pos', 'saman_accounting', 'cloud_sync'] as SystemTabId[] },
@@ -3923,6 +3948,18 @@ function ErpApplication({
               db={db}
               onUpdateDb={handleUpdateDatabase}
               activePeriodId={activePeriodId}
+            />
+          )}
+
+          {/* Maintenance / CMMS Module (نت) */}
+          {activeTab === 'maintenance' && db && (
+            <MaintenanceManagement
+              db={db}
+              activePeriodId={activePeriodId}
+              currentUser={currentUser}
+              initialAssetQuery={maintenanceAssetQuery}
+              onClearInitialAssetQuery={() => setMaintenanceAssetQuery(undefined)}
+              onUpdateDatabase={handleUpdateDatabase}
             />
           )}
 

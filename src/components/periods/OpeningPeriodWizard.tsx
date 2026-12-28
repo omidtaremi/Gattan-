@@ -81,6 +81,7 @@ export const OpeningPeriodWizard: React.FC<OpeningPeriodWizardProps> = ({
   );
   const [includeFinancialOpening, setIncludeFinancialOpening] = useState<boolean>(true);
   const [includeInventoryOpening, setIncludeInventoryOpening] = useState<boolean>(true);
+  const [includeOpenMaintenanceWork, setIncludeOpenMaintenanceWork] = useState<boolean>(false);
 
   const [loadingServerPreview, setLoadingServerPreview] = useState<boolean>(false);
   const [serverFinancialRows, setServerFinancialRows] = useState<OpeningFinancialRow[] | undefined>(undefined);
@@ -236,6 +237,7 @@ export const OpeningPeriodWizard: React.FC<OpeningPeriodWizardProps> = ({
         selectedMasterSections,
         includeFinancialOpening,
         includeInventoryOpening,
+        includeOpenMaintenanceWork,
         financialRows: preview.financialRows,
         inventoryRows: preview.inventoryRows,
         replaceExistingOpening: confirmReplaceExisting,
@@ -468,6 +470,23 @@ export const OpeningPeriodWizard: React.FC<OpeningPeriodWizardProps> = ({
               </div>
             </label>
           </div>
+
+          <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-300 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/20 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeOpenMaintenanceWork}
+              onChange={(e) => setIncludeOpenMaintenanceWork(e.target.checked)}
+              className="mt-1 accent-amber-600"
+            />
+            <div>
+              <div className="text-xs font-black text-amber-900 dark:text-amber-200">
+                انتقال درخواست‌های خرابی و دستورات کار باز/ناتمام نت (اختیاری - ادمین)
+              </div>
+              <p className="text-[10.5px] text-amber-800/80 dark:text-amber-300/80 mt-0.5 leading-4">
+                درخواست‌های برطرف‌شده و دستورات کار بسته‌شده هرگز منتقل نمی‌شوند. فقط در صورت فعال بودن این گزینه، کارهای ناتمام دوره مبدأ به دوره جدید منتقل می‌گردند.
+              </p>
+            </div>
+          </label>
 
           {/* Master Data Groups */}
           <div className="space-y-2.5">

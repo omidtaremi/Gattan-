@@ -1669,6 +1669,17 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   }
   addPayloadCollectionSheet(db.productionPlanningOrders, "Prod_Planning_Orders");
 
+  // 82b. Maintenance / CMMS Module (نت) — strictly isolated per periodId
+  addPayloadCollectionSheet(db.maintenanceAssetCategories, "Maint_Asset_Categories");
+  addPayloadCollectionSheet(db.maintenanceAssets, "Maint_Assets");
+  addPayloadCollectionSheet(db.maintenanceVendors, "Maint_Vendors");
+  addPayloadCollectionSheet(db.maintenancePmPlans, "Maint_PM_Plans");
+  addPayloadCollectionSheet(db.maintenanceSpareParts, "Maint_Spare_Parts");
+  addPayloadCollectionSheet(db.maintenancePartMovements, "Maint_Part_Movements");
+  addPayloadCollectionSheet(db.maintenanceRequests, "Maint_Requests");
+  addPayloadCollectionSheet(db.maintenanceWorkOrders, "Maint_Work_Orders");
+  addPayloadCollectionSheet(db.maintenancePurchaseRequests, "Maint_Purchase_Reqs");
+
   // 83. Period-Scoped Extra Configs (قابلیت‌های پرسنل، قالب قرارداد و قوانین حقوق به تفکیک دوره)
   const hasPeriodScopedConfigs =
     (db.personnelCapabilitiesByPeriod && Object.keys(db.personnelCapabilitiesByPeriod).length > 0) ||
@@ -3353,6 +3364,17 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
 
   // 78. Production Planning Orders (+ backward-compat fallbacks for old duplicate sheet names)
   result.productionPlanningOrders = restorePayloadCollection("Prod_Planning_Orders", currentDb.productionPlanningOrders);
+
+  // 78b. Maintenance / CMMS Module (نت) — backward-compatible with older Excel backups lacking these sheets
+  result.maintenanceAssetCategories = restorePayloadCollection("Maint_Asset_Categories", currentDb.maintenanceAssetCategories || []);
+  result.maintenanceAssets = restorePayloadCollection("Maint_Assets", currentDb.maintenanceAssets || []);
+  result.maintenanceVendors = restorePayloadCollection("Maint_Vendors", currentDb.maintenanceVendors || []);
+  result.maintenancePmPlans = restorePayloadCollection("Maint_PM_Plans", currentDb.maintenancePmPlans || []);
+  result.maintenanceSpareParts = restorePayloadCollection("Maint_Spare_Parts", currentDb.maintenanceSpareParts || []);
+  result.maintenancePartMovements = restorePayloadCollection("Maint_Part_Movements", currentDb.maintenancePartMovements || []);
+  result.maintenanceRequests = restorePayloadCollection("Maint_Requests", currentDb.maintenanceRequests || []);
+  result.maintenanceWorkOrders = restorePayloadCollection("Maint_Work_Orders", currentDb.maintenanceWorkOrders || []);
+  result.maintenancePurchaseRequests = restorePayloadCollection("Maint_Purchase_Reqs", currentDb.maintenancePurchaseRequests || []);
   if (!dailyDeptOrdersRows) {
     const legacyDailyDeptRows = getSheetData("Daily_Department_Orders");
     if (legacyDailyDeptRows) {

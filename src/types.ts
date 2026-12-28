@@ -973,6 +973,16 @@ export interface AppDatabase {
   digitalMenu?: import('./shared/digitalMenu').DigitalMenuConfig;
   digitalMenuByPeriod?: Record<string, any>;
   contractTemplatesByPeriod?: Record<string, any>;
+  // Maintenance / CMMS (نت) — strictly isolated per fiscal period (periodId)
+  maintenanceAssetCategories?: MaintenanceAssetCategory[];
+  maintenanceAssets?: MaintenanceAsset[];
+  maintenanceRequests?: MaintenanceRequest[];
+  maintenanceWorkOrders?: MaintenanceWorkOrder[];
+  maintenancePmPlans?: MaintenancePmPlan[];
+  maintenanceSpareParts?: MaintenanceSparePart[];
+  maintenancePartMovements?: MaintenancePartMovement[];
+  maintenanceVendors?: MaintenanceVendor[];
+  maintenancePurchaseRequests?: MaintenancePurchaseRequest[];
 }
 
 export interface SqlServerConfig {
@@ -2018,5 +2028,276 @@ export interface PersonnelSettlement {
   updatedAt?: string;
 }
 
+// ============================================================================
+// Maintenance & CMMS Module (تعمیرات و نگهداری / نت)
+// All records strictly carry periodId for full fiscal period isolation.
+// ============================================================================
 
+export type MaintenanceCriticality = 'A' | 'B' | 'C'; // A: بحرانی، B: مهم، C: عادی
 
+export type MaintenanceAssetStatus =
+  | 'healthy' // سالم
+  | 'needs_check' // نیازمند بررسی
+  | 'in_repair' // در حال تعمیر
+  | 'out_of_service'; // از کار افتاده
+
+export type MaintenanceUrgency =
+  | 'critical' // بحرانی (توقف تولید/فروش)
+  | 'urgent' // فوری
+  | 'normal'; // معمولی
+
+export type MaintenanceRequestStatus =
+  | 'new' // ثبت‌شده
+  | 'converted' // تبدیل به دستور کار
+  | 'resolved' // برطرف‌شده
+  | 'rejected'; // رد شده
+
+export type MaintenanceWorkOrderSource =
+  | 'breakdown' // خرابی
+  | 'pm' // نگهداری پیشگیرانه (PM)
+  | 'inspection'; // بازدید / بهسازی
+
+export type MaintenanceWorkOrderStatus =
+  | 'open' // ثبت‌شده
+  | 'reviewing' // در حال بررسی
+  | 'waiting_parts' // منتظر قطعه
+  | 'in_progress' // در حال انجام
+  | 'awaiting_approval' // در انتظار تأیید بخش
+  | 'closed' // بسته‌شده
+  | 'cancelled'; // لغوشده
+
+export type MaintenancePmCadence =
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'quarterly'
+  | 'yearly';
+
+export interface MaintenanceAssetCategory {
+  id: string;
+  periodId: string;
+  code: string;
+  name: string;
+  description?: string;
+  isActive?: boolean;
+  createdAt?: string;
+}
+
+export interface MaintenanceAsset {
+  id: string;
+  periodId: string;
+  assetCode: string; // کد یکتای اموال
+  name: string;
+  categoryId?: string;
+  departmentId?: string; // متصل به Departments
+  model?: string;
+  serialNumber?: string;
+  purchaseDate?: string; // Jalali YYYY/MM/DD
+  warrantyEndDate?: string; // Jalali YYYY/MM/DD
+  vendorId?: string; // تأمین‌کننده / نمایندگی
+  vendorName?: string;
+  criticality: MaintenanceCriticality;
+  status: MaintenanceAssetStatus;
+  locationNote?: string;
+  imageUrl?: string;
+  manualUrl?: string;
+  qrPayload?: string; // پایدار برای اسکن سریع پس از انتقال به دوره جدید
+  notes?: string;
+  isActive?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface MaintenanceRequest {
+  id: string;
+  periodId: string;
+  requestNumber?: string;
+  assetId: string;
+  departmentId?: string;
+  description: string;
+  photoUrl?: string;
+  urgency: MaintenanceUrgency;
+  downtimeStart?: string; // ISO or Jalali datetime string (e.g. 1404/01/15 08:30)
+  reportedBy?: string;
+  reportedByUserId?: string;
+  reportedAt: string;
+  status: MaintenanceRequestStatus;
+  workOrderId?: string;
+  warrantyWarningAccepted?: boolean;
+  supervisorNote?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface MaintenanceWorkOrderPartLine {
+  id: string;
+  sparePartId: string;
+  partCode?: string;
+  partName: string;
+  unit?: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+  movementId?: string;
+}
+
+export interface MaintenanceWorkOrderChecklistItem {
+  id: string;
+  title: string;
+  checked: boolean;
+  note?: string;
+}
+
+export interface MaintenanceWorkOrder {
+  id: string;
+  periodId: string;
+  workOrderNumber?: string;
+  source: MaintenanceWorkOrderSource;
+  status: MaintenanceWorkOrderStatus;
+  urgency: MaintenanceUrgency;
+  assetId: string;
+  departmentId?: string;
+  requestId?: string;
+  pmPlanId?: string;
+  pmCycleKey?: string; // کلید جلوگیری از ایجاد دستور کار تکراری در همان بازه PM
+  title: string;
+  problemDescription: string;
+  actionTaken?: string;
+  assignedPersonnelId?: string;
+  assignedTechnicianName?: string;
+  assignedUserId?: string;
+  vendorId?: string;
+  vendorName?: string;
+  scheduledDate?: string; // Jalali YYYY/MM/DD
+  startedAt?: string; // ISO timestamp or YYYY-MM-DDTHH:mm
+  completedAt?: string; // ISO timestamp or YYYY-MM-DDTHH:mm
+  downtimeMinutes?: number;
+  repairDurationMinutes?: number;
+  beforePhotoUrl?: string;
+  afterPhotoUrl?: string;
+  consumedParts: MaintenanceWorkOrderPartLine[];
+  checklistItems?: MaintenanceWorkOrderChecklistItem[];
+  partsCost: number;
+  laborCost: number;
+  vendorCost: number;
+  totalCost: number;
+  waitingReason?: string;
+  technicianNotes?: string;
+  approvedBySupervisor?: boolean;
+  supervisorApprovedBy?: string;
+  supervisorApprovedAt?: string;
+  supervisorNote?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface MaintenancePmChecklistTemplateItem {
+  id: string;
+  title: string;
+  isCritical?: boolean;
+  expectedSpec?: string;
+}
+
+export interface MaintenancePmPlan {
+  id: string;
+  periodId: string;
+  code: string;
+  title: string;
+  assetId?: string;
+  categoryId?: string;
+  departmentId?: string;
+  cadence: MaintenancePmCadence;
+  nextDueDate: string; // Jalali YYYY/MM/DD
+  lastCompletedDate?: string; // Jalali YYYY/MM/DD
+  estimatedMinutes?: number;
+  assignedPersonnelId?: string;
+  assignedTechnicianName?: string;
+  checklist: MaintenancePmChecklistTemplateItem[];
+  notes?: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface MaintenanceSparePart {
+  id: string;
+  periodId: string;
+  code: string;
+  name: string;
+  unit: string;
+  category?: string;
+  currentStock: number;
+  reorderPoint: number;
+  unitCost: number; // میانگین موزون
+  location?: string;
+  notes?: string;
+  isActive?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type MaintenancePartMovementType =
+  | 'opening' // موجودی افتتاحیه دوره
+  | 'purchase' // خرید / ورود به انبار
+  | 'work_order' // مصرف در دستور کار
+  | 'adjustment_in' // تعدیل افزایشی
+  | 'adjustment_out'; // تعدیل کاهشی
+
+export interface MaintenancePartMovement {
+  id: string;
+  periodId: string;
+  sparePartId: string;
+  type: MaintenancePartMovementType;
+  quantity: number; // always positive; direction determined by type
+  unitCost: number;
+  totalCost: number;
+  date: string; // Jalali YYYY/MM/DD
+  workOrderId?: string;
+  vendorId?: string;
+  referenceNo?: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;
+}
+
+export interface MaintenanceVendor {
+  id: string;
+  periodId: string;
+  code: string;
+  name: string;
+  specialty: string; // برودت، برق، فر، اسپرسو، تأسیسات...
+  phone?: string;
+  address?: string;
+  contactPerson?: string;
+  notes?: string;
+  isActive?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type MaintenancePurchaseRequestStatus =
+  | 'requested'
+  | 'approved'
+  | 'ordered'
+  | 'received'
+  | 'cancelled';
+
+export interface MaintenancePurchaseRequest {
+  id: string;
+  periodId: string;
+  sparePartId: string;
+  partName: string;
+  unit?: string;
+  requestedQty: number;
+  estimatedUnitCost?: number;
+  urgency: MaintenanceUrgency;
+  reason?: string;
+  requestedBy?: string;
+  requestedAt: string;
+  status: MaintenancePurchaseRequestStatus;
+  procurementOrderId?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}

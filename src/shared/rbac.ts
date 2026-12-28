@@ -22,6 +22,7 @@ export type SystemTabId =
   | 'online_store'
   | 'sepidar_pos'
   | 'saman_accounting'
+  | 'maintenance'
   | 'cloud_sync';
 
 export interface SystemSubTabDefinition {
@@ -243,6 +244,22 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     ],
   },
   {
+    id: 'maintenance',
+    label: 'تعمیرات و نگهداری (نت / CMMS)',
+    subTabs: [
+      { id: 'technician', label: 'کارتابل موبایل مسئول نت' },
+      { id: 'requests', label: 'درخواست‌های خرابی' },
+      { id: 'work_orders', label: 'دستورات کار' },
+      { id: 'pm_plans', label: 'نگهداری پیشگیرانه (PM) و چک‌لیست‌ها' },
+      { id: 'spare_parts', label: 'انبار قطعات یدکی و درخواست خرید' },
+      { id: 'assets', label: 'شناسنامه تجهیزات و برچسب QR' },
+      { id: 'vendors', label: 'پیمانکاران و گارانتی' },
+      { id: 'reports', label: 'داشبورد KPI، هزینه‌ها و گزارش‌های مدیریتی' },
+      { id: 'approve_request', label: 'تأیید نهایی تعمیر توسط سرپرست بخش' },
+      { id: 'manage_qr', label: 'مدیریت و چاپ برچسب QR تجهیزات' },
+    ],
+  },
+  {
     id: 'cloud_sync',
     label: 'دیتابیس، کاربران و سرور (PostgreSQL)',
     subTabs: [
@@ -328,6 +345,33 @@ export const DEFAULT_USER_ROLES: UserRoleDefinition[] = [
     name: 'کاربر انبار',
     description: 'مدیریت کالا و انبارگردانی، سفارش کالا و ترازوی فروشگاهی',
     permissions: ['items', 'procurement', 'daily_waste_surplus', 'dibal_scale'],
+    isSystem: false,
+  },
+  {
+    id: 'role-maintenance-reporter',
+    name: 'سرپرست بخش — گزارش خرابی نت (maintenance_reporter)',
+    description: 'ثبت درخواست خرابی، مشاهده درخواست‌های بخش و تأیید نهایی تعمیر',
+    permissions: ['maintenance:requests', 'maintenance:approve_request'],
+    isSystem: false,
+  },
+  {
+    id: 'role-maintenance-technician',
+    name: 'مسئول نت (maintenance_technician)',
+    description: 'کارتابل روزانه نت، دستورات کار، چک‌لیست PM، مصرف قطعات یدکی، درخواست خرید قطعه و چاپ برگه کار',
+    permissions: [
+      'maintenance:technician',
+      'maintenance:requests',
+      'maintenance:work_orders',
+      'maintenance:pm_plans',
+      'maintenance:spare_parts',
+    ],
+    isSystem: false,
+  },
+  {
+    id: 'role-maintenance-manager',
+    name: 'مدیر تعمیرات و نگهداری (maintenance_manager)',
+    description: 'دسترسی کامل به ماژول نت شامل شناسنامه تجهیزات، چاپ QR، پیمانکاران، هزینه‌ها، داشبورد KPI و گزارش‌ها',
+    permissions: ['maintenance'],
     isSystem: false,
   },
 ];
@@ -808,6 +852,17 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   dibalScales: ['dibal_scale'],
   dibalPLUs: ['dibal_scale'],
   dibalTickets: ['dibal_scale'],
+
+  // Maintenance / CMMS (نت)
+  maintenanceAssetCategories: ['maintenance'],
+  maintenanceAssets: ['maintenance'],
+  maintenanceRequests: ['maintenance'],
+  maintenanceWorkOrders: ['maintenance'],
+  maintenancePmPlans: ['maintenance'],
+  maintenanceSpareParts: ['maintenance'],
+  maintenancePartMovements: ['maintenance'],
+  maintenanceVendors: ['maintenance'],
+  maintenancePurchaseRequests: ['maintenance', 'procurement'],
 };
 
 export function canWriteCollection(user: AuthUserLike | null | undefined, collectionKey: string): boolean {
@@ -925,6 +980,44 @@ export function canManageSamanDisabledDocs(user: AuthUserLike | null | undefined
   );
 }
 
+export type MaintenanceAccessLevel =
+  | 'maintenance_manager'
+  | 'maintenance_technician'
+  | 'maintenance_reporter'
+  | 'none';
 
+export function getMaintenanceAccessLevel(
+  user: AuthUserLike | null | undefined
+): MaintenanceAccessLevel {
+  if (!user) return 'none';
+  if (isAdminUser(user)) return 'maintenance_manager';
+  const perms = normalizePermissions(user.permissions);
+  if (perms.includes('*') || perms.includes('maintenance')) {
+    return 'maintenance_manager';
+  }
+  const hasManagerSub =
+    perms.includes('maintenance:assets') ||
+    perms.includes('maintenance:vendors') ||
+    perms.includes('maintenance:reports') ||
+    perms.includes('maintenance:manage_qr');
+  if (hasManagerSub) return 'maintenance_manager';
+  const hasTechSub =
+    perms.includes('maintenance:technician') ||
+    perms.includes('maintenance:work_orders') ||
+    perms.includes('maintenance:pm_plans') ||
+    perms.includes('maintenance:spare_parts');
+  if (hasTechSub) return 'maintenance_technician';
+  const hasReporterSub =
+    perms.includes('maintenance:requests') ||
+    perms.includes('maintenance:approve_request');
+  if (hasReporterSub) return 'maintenance_reporter';
+  return 'none';
+}
 
-
+export function canApproveMaintenanceWorkOrder(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'maintenance', 'approve_request') ||
+    canAccessSubTabOrModule(user, 'maintenance', 'reports')
+  );
+}

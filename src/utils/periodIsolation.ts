@@ -86,6 +86,15 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'dibalScales',
   'dibalPLUs',
   'dibalTickets',
+  'maintenanceAssetCategories',
+  'maintenanceAssets',
+  'maintenanceRequests',
+  'maintenanceWorkOrders',
+  'maintenancePmPlans',
+  'maintenanceSpareParts',
+  'maintenancePartMovements',
+  'maintenanceVendors',
+  'maintenancePurchaseRequests',
 ];
 
 export const DEFAULT_PAYROLL_CALCULATION_RULES: PayrollCalculationRules = {

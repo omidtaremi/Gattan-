@@ -89,6 +89,17 @@ export const COLLECTION_ID_PREFIXES: Record<string, string> = {
   roles: 'role',
   users: 'usr',
 
+  // Maintenance / CMMS (نت)
+  maintenanceAssetCategories: 'mcat',
+  maintenanceAssets: 'ast',
+  maintenanceRequests: 'mreq',
+  maintenanceWorkOrders: 'mwo',
+  maintenancePmPlans: 'mpm',
+  maintenanceSpareParts: 'msp',
+  maintenancePartMovements: 'mpmv',
+  maintenanceVendors: 'mvn',
+  maintenancePurchaseRequests: 'mpr',
+
   // Nested sub-entity prefixes
   barcodeProfiles: 'bp',
   ovens: 'ovn',
