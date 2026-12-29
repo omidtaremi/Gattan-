@@ -17,6 +17,7 @@ import {
   buildBatchAndTargetFormulaData,
   buildCopiedIngredientsFromSource,
   calculateMultiStageFormula,
+  computeBatchConversionParams,
   detectWipCycle,
   partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
@@ -983,4 +984,115 @@ test('12) 500g targetWeight scaling, intermediate stage 1 cost/kg, packaging zer
   const wipOverhead = wipProd.isWip ? 0 : overheadCost;
   assert.equal(wipShared, 0);
   assert.equal(wipOverhead, 0);
+});
+
+test('13) computeBatchConversionParams separates no-loss column from final column, prevents double-counting, and derives display loss %', () => {
+  // Case A: Explicit batchOutputWeight = 8000g from 10000g raw input (even if user also enters 20% wastage!)
+  const explicit = computeBatchConversionParams({
+    totalBatchWeight: 10000,
+    batchOutputWeight: 8000,
+    batchWastagePercent: 20,
+    targetWeight: 1000,
+  });
+  assert.equal(explicit.hasExplicitOutputWeight, true);
+  assert.equal(explicit.noLossScaleFactor, 0.1); // ALWAYS targetW / totalBatchWeight
+  assert.equal(explicit.finalScaleFactor, 0.125); // targetW / batchOutputWeight
+  assert.equal(explicit.wastageMultiplierForWeightItems, 1); // NEVER double-counts wastage!
+  assert.equal(explicit.displayWastagePercent, 20); // Derived from (10000 - 8000) / 10000
+
+  // Verify flour (6000g) & box (8 pcs, excludeFromBatchWeight)
+  assert.equal(6000 * explicit.noLossScaleFactor, 600);
+  assert.equal(6000 * explicit.finalScaleFactor * explicit.wastageMultiplierForWeightItems, 750);
+  assert.equal(8 * explicit.finalScaleFactor, 1);
+
+  // Case B: Explicit outputWeight with EMPTY manual wastage -> still shows derived 20% (not 0%!)
+  const explicitNoManual = computeBatchConversionParams({
+    totalBatchWeight: 10000,
+    batchOutputWeight: 8000,
+    batchWastagePercent: '',
+    targetWeight: 1000,
+  });
+  assert.equal(explicitNoManual.displayWastagePercent, 20);
+  assert.equal(explicitNoManual.wastageMultiplierForWeightItems, 1);
+
+  // Case C: Auto mode (batchOutputWeight empty) with manual wastage 10%
+  const auto = computeBatchConversionParams({
+    totalBatchWeight: 10000,
+    batchOutputWeight: '',
+    batchWastagePercent: 10,
+    targetWeight: 1000,
+  });
+  assert.equal(auto.hasExplicitOutputWeight, false);
+  assert.equal(auto.noLossScaleFactor, 0.1);
+  assert.equal(auto.finalScaleFactor, 0.1);
+  assert.equal(auto.wastageMultiplierForWeightItems, 1.1);
+  assert.equal(auto.displayWastagePercent, 10);
+  assert.equal(Math.round(6000 * auto.finalScaleFactor * auto.wastageMultiplierForWeightItems), 660);
+  assert.equal(8 * auto.finalScaleFactor, 0.8); // excluded item has no wastage in auto mode
+});
+
+test('14) Unit-based products auto-derive outputQty from outputWeight / targetWeight when outputQty is omitted', () => {
+  const unitBread: Product = {
+    id: 'p-unit-auto',
+    periodId: PERIOD,
+    name: 'نان همبرگر',
+    code: '991',
+    accountId: '991',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'عدد',
+    packageType: 'سلفون',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    weight: 80, // 80g per loaf
+    salePrice: 0,
+    cogsPrice: 0,
+  };
+  const formulaNoQty: ProductFormula = {
+    id: 'f-unit-auto',
+    periodId: PERIOD,
+    productId: '991',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 's1',
+        name: 'پخت',
+        ingredients: [{ rawMaterialId: '101', quantity: 2000 }], // 800,000 Rials
+        outputWeight: 1600, // outputQty omitted -> 1600 / 80 = 20 loaves!
+      },
+    ],
+    batchSpec: {
+      ingredients: [{ rawMaterialId: '101', quantity: 2000 }],
+      outputWeight: 1600,
+      targetWeight: 80,
+    },
+  };
+
+  const calc = calculateMultiStageFormula({
+    formula: formulaNoQty,
+    product: unitBread,
+    items: sampleItems,
+    products: [unitBread],
+    conversions: [],
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(calc.finalOutputQty, 20);
+  assert.equal(calc.unitMaterialCost, 40_000); // 800,000 / 20
+  assert.equal(calc.unitTotalCost, 40_000);
+
+  // Also verify buildBatchAndTargetFormulaData auto-derives effectiveOutQty
+  const scaled = buildBatchAndTargetFormulaData({
+    stages: formulaNoQty.stages!,
+    packagingItems: [],
+    isUnitBased: true,
+    productWeight: 80,
+    totalAddedIngredientWeight: 2000,
+    finalOutputWeight: 1600,
+    finalOutputQty: 0,
+  });
+  assert.equal(scaled.missingBasis, null);
+  assert.equal(scaled.scaleFactor, 0.05); // 1 / 20
+  assert.equal(scaled.effectiveTargetWeight, 80);
+  assert.equal(scaled.scaledFormulaIngredients[0].quantity, 100);
 });

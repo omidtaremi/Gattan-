@@ -797,7 +797,15 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
 
   const lastStage = stageResults[stageResults.length - 1];
   const finalOutputWeight = lastStage ? lastStage.outputWeight : 0;
-  const finalOutputQty = lastStage ? lastStage.outputQty : 0;
+  const rawFinalOutputQty = lastStage ? lastStage.outputQty : 0;
+  const unitTargetWeightFallback =
+    safeNum(formula.batchSpec?.targetWeight) > 0
+      ? safeNum(formula.batchSpec?.targetWeight)
+      : safeNum(product.weight);
+  const finalOutputQty =
+    isUnitBased && rawFinalOutputQty <= 0 && finalOutputWeight > 0 && unitTargetWeightFallback > 0
+      ? finalOutputWeight / unitTargetWeightFallback
+      : rawFinalOutputQty;
   const totalCostBatch = totalMaterialCostBatch + totalLaborCostBatch;
 
   let unitMaterialCost = 0;
@@ -1689,17 +1697,29 @@ export function buildBatchAndTargetFormulaData(params: {
   let missingBasis: 'outputWeight' | 'outputQty' | null = null;
 
   if (isUnitBased) {
-    if (safeOutQ > 0) {
-      scaleFactor = 1 / safeOutQ;
+    const fallbackUnitWeight =
+      safeNum(productWeight) > 0
+        ? safeNum(productWeight)
+        : safeNum(targetWeightInput) > 0
+          ? safeNum(targetWeightInput)
+          : 0;
+    const effectiveOutQty =
+      safeOutQ > 0
+        ? safeOutQ
+        : safeOutW > 0 && fallbackUnitWeight > 0
+          ? safeOutW / fallbackUnitWeight
+          : 0;
+    if (effectiveOutQty > 0) {
+      scaleFactor = 1 / effectiveOutQty;
       effectiveTargetWeight =
         safeOutW > 0
-          ? Math.round((safeOutW / safeOutQ) * 100) / 100
-          : safeNum(productWeight) > 0
-            ? safeNum(productWeight)
+          ? Math.round((safeOutW / effectiveOutQty) * 100) / 100
+          : fallbackUnitWeight > 0
+            ? fallbackUnitWeight
             : undefined;
     } else {
       missingBasis = 'outputQty';
-      effectiveTargetWeight = safeNum(productWeight) > 0 ? safeNum(productWeight) : undefined;
+      effectiveTargetWeight = fallbackUnitWeight > 0 ? fallbackUnitWeight : undefined;
     }
   } else {
     const tWeight = safeNum(targetWeightInput) > 0 ? safeNum(targetWeightInput) : 1000;
@@ -1730,6 +1750,76 @@ export function buildBatchAndTargetFormulaData(params: {
     finalOutputWeight: safeOutW > 0 ? safeOutW : undefined,
     computedWastagePercent,
     missingBasis,
+  };
+}
+
+// ================= BATCH TAB CONVERSION MATH (NO DOUBLE-COUNTING) =================
+
+export interface BatchConversionParams {
+  hasExplicitOutputWeight: boolean;
+  effectiveBatchBaseW: number;
+  /** Factor for "تبدیل بدون افت" column: ALWAYS targetWeight / totalBatchWeight. */
+  noLossScaleFactor: number;
+  /** Factor for "نهایی با افت • مبنای انتقال" column & transfer. */
+  finalScaleFactor: number;
+  /** Multiplier applied only to weight-bearing items when outputWeight is NOT explicitly provided. */
+  wastageMultiplierForWeightItems: number;
+  /** Displayed wastage percentage (derived from outputWeight vs totalBatchWeight when explicit). */
+  displayWastagePercent: number;
+}
+
+/**
+ * Pure helper shared by the Batch Production table and `handleApplyBatchToFormula`:
+ * - "تبدیل بدون افت" ALWAYS uses raw `totalBatchWeight` (`targetW / totalBatchWeight`).
+ * - When explicit `batchOutputWeight > 0` is entered, final values use `targetW / batchOutputWeight`
+ *   for ALL items (including `excludeFromBatchWeight: true`) and NEVER multiply by `(1 + wastageP / 100)`
+ *   again. Display wastage percent is automatically derived from `(totalBatchWeight - batchOutputWeight) / totalBatchWeight`.
+ * - Only when `batchOutputWeight` is empty (auto mode), `(1 + manualWastageP / 100)` is applied to weight-bearing items.
+ */
+export function computeBatchConversionParams(params: {
+  totalBatchWeight: number;
+  batchOutputWeight?: number | '';
+  batchWastagePercent?: number | '';
+  targetWeight: number;
+}): BatchConversionParams {
+  const safeTotalW = safeNum(params.totalBatchWeight);
+  const safeTargetW = safeNum(params.targetWeight) > 0 ? safeNum(params.targetWeight) : 1000;
+  const hasExplicitOutputWeight =
+    typeof params.batchOutputWeight === 'number' &&
+    Number.isFinite(params.batchOutputWeight) &&
+    params.batchOutputWeight > 0;
+  const manualWastageP =
+    typeof params.batchWastagePercent === 'number' &&
+    Number.isFinite(params.batchWastagePercent) &&
+    params.batchWastagePercent > 0
+      ? params.batchWastagePercent
+      : 0;
+
+  if (hasExplicitOutputWeight) {
+    const outW = Number(params.batchOutputWeight);
+    const derivedLossPct =
+      safeTotalW > 0 && outW < safeTotalW
+        ? Math.round(((safeTotalW - outW) / safeTotalW) * 1000) / 10
+        : 0;
+    return {
+      hasExplicitOutputWeight: true,
+      effectiveBatchBaseW: outW,
+      noLossScaleFactor: safeTotalW > 0 ? safeTargetW / safeTotalW : safeTargetW / outW,
+      finalScaleFactor: safeTargetW / outW,
+      wastageMultiplierForWeightItems: 1,
+      displayWastagePercent: derivedLossPct,
+    };
+  }
+
+  const effectiveBase = safeTotalW > 0 ? safeTotalW : safeTargetW;
+  const autoScale = safeTotalW > 0 ? safeTargetW / safeTotalW : 0;
+  return {
+    hasExplicitOutputWeight: false,
+    effectiveBatchBaseW: effectiveBase,
+    noLossScaleFactor: autoScale,
+    finalScaleFactor: autoScale,
+    wastageMultiplierForWeightItems: 1 + manualWastageP / 100,
+    displayWastagePercent: manualWastageP,
   };
 }
 

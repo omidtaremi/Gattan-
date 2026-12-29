@@ -57,6 +57,7 @@ import CogsBlankFormulationPrintModal from './cogs/CogsBlankFormulationPrintModa
 import WorkshopMultiStageFormulaModal from './cogs/WorkshopMultiStageFormulaModal';
 import {
   calculateMultiStageFormula,
+  computeBatchConversionParams,
   hasMultiStageConfig,
   partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
@@ -2367,11 +2368,33 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     persistBatchSpecToFormula([], '', '', selectedProductData?.weight || '', 'لیست بچ تولید این فرمول پاکسازی و ذخیره شد.');
   };
 
-  const handleApplyBatchToFormula = () => {
+  const handleApplyBatchToFormula = async () => {
     if (!selectedProductId) return;
     if (batchIngredients.length === 0) {
       setBatchFeedback({ type: 'info', text: 'لطفاً حداقل یک ماده مصرفی در جدول بچ تولید وارد کنید.' });
       return;
+    }
+
+    const matchedRecipeObj = activeFormulaData;
+    const isMultiStageRecipe = Boolean(matchedRecipeObj && hasMultiStageConfig(matchedRecipeObj));
+    let shouldClearStages = false;
+
+    if (isMultiStageRecipe) {
+      const confirmed = await feedback.confirm({
+        title: 'تبدیل فرمول چندمرحله‌ای به تک‌مرحله‌ای',
+        message:
+          'این محصول دارای مراحل ذخیره‌شده چندمرحله‌ای است. برای حفظ دقت مراحل و ضایعات، توصیه می‌شود از دکمه «ویرایش / ورود چندمرحله‌ای بچ (تمام‌صفحه)» استفاده کنید. آیا مایلید مراحل قبلی پاک شوند و فقط این جدول بچ به فرمول فعال منتقل گردد؟',
+        confirmLabel: 'پاکسازی مراحل و انتقال بچ',
+        variant: 'danger',
+      });
+      if (!confirmed) {
+        setBatchFeedback({
+          type: 'info',
+          text: 'این محصول چندمرحله‌ای است؛ برای ویرایش هماهنگ مراحل و فرمول از دکمه «ویرایش / ورود چندمرحله‌ای بچ (تمام‌صفحه)» استفاده کنید.',
+        });
+        return;
+      }
+      shouldClearStages = true;
     }
 
     const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + getBatchWeightContributionGrams(item), 0);
@@ -2379,21 +2402,22 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       typeof batchTargetWeight === 'number' && batchTargetWeight > 0
         ? batchTargetWeight
         : selectedProductData?.weight || 1000;
-    const batchOutW =
-      typeof batchOutputWeight === 'number' && batchOutputWeight > 0
-        ? batchOutputWeight
-        : totalBatchWeight > 0
-        ? totalBatchWeight
-        : targetW;
-    const wastageP =
-      typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
-    const scaleFactor = batchOutW > 0 ? targetW / batchOutW : 0;
+
+    const conv = computeBatchConversionParams({
+      totalBatchWeight,
+      batchOutputWeight,
+      batchWastagePercent,
+      targetWeight: targetW,
+    });
 
     // Transfer strictly from the converted column — batchSpec remains 100% untouched!
-    // Non-weight (cost-only) items scale with targetW / batchOutW and do NOT receive baking/process wastage.
+    // When explicit batchOutputWeight > 0, finalScaleFactor already reflects baking loss (no wastage double-counting).
+    // When auto outputWeight, wastageMultiplierForWeightItems applies only to weight-bearing items.
     const finalIngredients: ProductFormulaItem[] = batchIngredients.map(item => {
-      const baseQty = item.quantity * scaleFactor;
-      const quantityWithWastage = item.excludeFromBatchWeight ? baseQty : baseQty * (1 + wastageP / 100);
+      const baseQty = item.quantity * conv.finalScaleFactor;
+      const quantityWithWastage = item.excludeFromBatchWeight
+        ? baseQty
+        : baseQty * conv.wastageMultiplierForWeightItems;
       const resolved = resolveMaterialByKey(item.rawMaterialId);
       const ent = resolved.item || resolved.wip;
       return {
@@ -2411,7 +2435,6 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     );
 
     let updatedFormulas = [...db.productFormulas];
-    const matchedRecipeObj = activeFormulaData;
 
     if (matchedRecipeObj) {
       updatedFormulas = updatedFormulas.map(f =>
@@ -2420,7 +2443,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               ...f,
               productId: selectedProductFormulaKey,
               ingredients: finalIngredients,
-              batchSpec: preservedBatchSpec
+              batchSpec: preservedBatchSpec,
+              ...(shouldClearStages ? { stages: undefined, packagingItems: undefined } : {}),
             }
           : f
       );
@@ -2442,7 +2466,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     setBatchFeedback({
       type: 'applied',
-      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(wastageP)}٪ روی اقلام وزنی) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.`
+      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(conv.displayWastagePercent)}٪) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.${
+        shouldClearStages ? ' مراحل چندمرحله‌ای قبلی برای جلوگیری از تضاد پاک شدند.' : ''
+      }`
     });
   };
 
@@ -6861,16 +6887,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         typeof batchTargetWeight === 'number' && batchTargetWeight > 0
                           ? batchTargetWeight
                           : selectedProductData?.weight || 1000;
-                      const isAutoOutputWeight = !(typeof batchOutputWeight === 'number' && batchOutputWeight > 0);
-                      const effectiveBatchBaseW =
-                        !isAutoOutputWeight
-                          ? Number(batchOutputWeight)
-                          : totalBatchWeight > 0
-                          ? totalBatchWeight
-                          : effectiveTargetW;
-                      const effectiveWastageP =
-                        typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
-                      const batchScaleFactor = effectiveBatchBaseW > 0 ? effectiveTargetW / effectiveBatchBaseW : 0;
+                      const batchConv = computeBatchConversionParams({
+                        totalBatchWeight,
+                        batchOutputWeight,
+                        batchWastagePercent,
+                        targetWeight: effectiveTargetW,
+                      });
+                      const isAutoOutputWeight = !batchConv.hasExplicitOutputWeight;
+                      const effectiveBatchBaseW = batchConv.effectiveBatchBaseW;
+                      const effectiveWastageP = batchConv.displayWastagePercent;
+                      const noLossScaleFactor = batchConv.noLossScaleFactor;
+                      const batchScaleFactor = batchConv.finalScaleFactor;
+                      const batchWastageMult = batchConv.wastageMultiplierForWeightItems;
 
                       const filteredBatchIngredients = batchIngredients.filter(item => {
                         if (!batchSearchQuery) return true;
@@ -6884,9 +6912,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         );
                       });
 
-                      const totalConvertedBaseAll =
-                        effectiveBatchBaseW > 0 ? (totalBatchWeight / effectiveBatchBaseW) * effectiveTargetW : 0;
-                      const totalConvertedFinalAll = totalConvertedBaseAll * (1 + effectiveWastageP / 100);
+                      const totalConvertedBaseAll = totalBatchWeight * noLossScaleFactor;
+                      const totalConvertedFinalAll = totalBatchWeight * batchScaleFactor * batchWastageMult;
                       const totalBatchRatioPctAll =
                         effectiveBatchBaseW > 0 ? (totalBatchWeight / effectiveBatchBaseW) * 100 : 0;
 
@@ -8355,10 +8382,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                 !isExcludedFromWeight && effectiveBatchBaseW > 0
                                                   ? (itemWeightGrams / effectiveBatchBaseW) * 100
                                                   : 0;
-                                              const convertedBase = item.quantity * batchScaleFactor;
+                                              const convertedBase = item.quantity * noLossScaleFactor;
                                               const convertedFinal = isExcludedFromWeight
-                                                ? convertedBase
-                                                : convertedBase * (1 + effectiveWastageP / 100);
+                                                ? item.quantity * batchScaleFactor
+                                                : item.quantity * batchScaleFactor * batchWastageMult;
                                               const inlineEditUnit =
                                                 editingBatchMatId === item.rawMaterialId
                                                   ? resolveBatchMaterialProfile(editingBatchMatSelectedId || item.rawMaterialId).consumptionUnit || 'گرم'
@@ -8479,7 +8506,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                         {formatBatchQtyValue(convertedFinal)}{' '}
                                                         <span className="font-sans text-[10.5px] font-bold text-emerald-400/90">{rowUnit}</span>
                                                       </span>
-                                                      {isExcludedFromWeight && effectiveWastageP > 0 && (
+                                                      {isExcludedFromWeight && isAutoOutputWeight && effectiveWastageP > 0 && (
                                                         <span className="text-[9px] font-sans font-semibold text-amber-400/80">
                                                           بدون افت پخت
                                                         </span>
