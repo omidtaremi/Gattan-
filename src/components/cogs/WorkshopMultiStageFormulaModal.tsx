@@ -44,6 +44,7 @@ import { RialInput } from '../ui/RialInput';
 import { useErpFeedback } from '../ui/ToastContext';
 import { nextSimpleId } from '../../utils/simpleId';
 import {
+  buildBatchAndTargetFormulaData,
   calculateMultiStageFormula,
   hasMultiStageConfig,
   syncFlatIngredientsFromStages,
@@ -72,6 +73,8 @@ export interface WorkshopMultiStageFormulaModalProps {
   defaultMonth?: number;
   resolveRawPrice?: (rawItem: Item) => number;
   wipCostMap?: Record<string, number>;
+  /** Estimated monthly shared labor and overhead per product unit (1 kg or 1 unit) from CogsManagement. */
+  estimatedPoolByProductId?: Record<string, { sharedLabor: number; overheadCost: number }>;
   onUpdateDb: (updated: AppDatabase) => void;
 }
 
@@ -102,6 +105,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   defaultMonth,
   resolveRawPrice,
   wipCostMap,
+  estimatedPoolByProductId,
   onUpdateDb,
 }) => {
   const feedback = useErpFeedback();
@@ -146,6 +150,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   const [productStaffCount, setProductStaffCount] = useState<string>('');
   const [productMinutes, setProductMinutes] = useState<string>('');
   const [manualFallbackRate, setManualFallbackRate] = useState<number>(0);
+  const [targetWeightInput, setTargetWeightInput] = useState<string>('1000');
 
   // Quick ingredient picker per stage
   const [draftMatByStage, setDraftMatByStage] = useState<Record<string, string>>({});
@@ -228,6 +233,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       setProductionSectionId('');
       setProductStaffCount('');
       setProductMinutes('');
+      setTargetWeightInput('1000');
       return;
     }
 
@@ -258,6 +264,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       setProductMinutes(
         activeF.productLaborMinutes !== undefined ? String(activeF.productLaborMinutes) : ''
       );
+      setTargetWeightInput(
+        activeF.batchSpec?.targetWeight && activeF.batchSpec.targetWeight > 0
+          ? String(activeF.batchSpec.targetWeight)
+          : '1000'
+      );
     } else if (activeF) {
       // Gently load legacy flat formula into stage 1 WITHOUT modifying original until save
       const regularIngs = (activeF.ingredients || [])
@@ -280,6 +291,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       setProductionSectionId('');
       setProductStaffCount('');
       setProductMinutes('');
+      setTargetWeightInput(
+        activeF.batchSpec?.targetWeight && activeF.batchSpec.targetWeight > 0
+          ? String(activeF.batchSpec.targetWeight)
+          : '1000'
+      );
     } else {
       setStages([makeEmptyStage()]);
       setPackagingItems([]);
@@ -289,6 +305,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       setProductionSectionId('');
       setProductStaffCount('');
       setProductMinutes('');
+      setTargetWeightInput('1000');
     }
   };
 
@@ -400,6 +417,65 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     resolveRawPrice,
     wipCostMap,
   ]);
+
+  // Live batch vs target-weight scaling metadata
+  const totalAddedIngredientWeight = useMemo(
+    () => preview.stages.reduce((s, st) => s + st.addedIngredientWeight, 0),
+    [preview.stages]
+  );
+
+  const batchTargetMeta = useMemo(
+    () =>
+      buildBatchAndTargetFormulaData({
+        stages,
+        packagingItems,
+        isUnitBased,
+        targetWeightInput: Number(targetWeightInput) || 1000,
+        productWeight: selectedProduct?.weight,
+        totalAddedIngredientWeight,
+        finalOutputWeight: preview.finalOutputWeight,
+        finalOutputQty: preview.finalOutputQty,
+      }),
+    [
+      stages,
+      packagingItems,
+      isUnitBased,
+      targetWeightInput,
+      selectedProduct?.weight,
+      totalAddedIngredientWeight,
+      preview.finalOutputWeight,
+      preview.finalOutputQty,
+    ]
+  );
+
+  // Full live COGS estimate (including monthly shared labor & overhead; strictly 0 for WIP)
+  const poolEstimate = useMemo(() => {
+    if (!selectedProduct || isTargetWip) {
+      return { sharedLabor: 0, overheadCost: 0 };
+    }
+    const entry = estimatedPoolByProductId?.[selectedProduct.id];
+    return {
+      sharedLabor: Math.max(0, Number(entry?.sharedLabor) || 0),
+      overheadCost: Math.max(0, Number(entry?.overheadCost) || 0),
+    };
+  }, [selectedProduct, isTargetWip, estimatedPoolByProductId]);
+
+  const effectiveTargetWeightGrams = isUnitBased
+    ? batchTargetMeta.effectiveTargetWeight || 0
+    : Math.max(1, Number(targetWeightInput) || 1000);
+  const targetRatioFromUnit = isUnitBased ? 1 : effectiveTargetWeightGrams / 1000;
+
+  const fullUnitCogs = useMemo(
+    () => Math.round(preview.unitTotalCost + poolEstimate.sharedLabor + poolEstimate.overheadCost),
+    [preview.unitTotalCost, poolEstimate]
+  );
+  const fullTargetCogs = useMemo(
+    () => Math.round(fullUnitCogs * targetRatioFromUnit),
+    [fullUnitCogs, targetRatioFromUnit]
+  );
+  const currentSalePrice = !isTargetWip ? Math.max(0, Number(selectedProduct?.salePrice) || 0) : 0;
+  const grossMarginRial = currentSalePrice > 0 ? currentSalePrice - fullUnitCogs : 0;
+  const grossMarginPercent = currentSalePrice > 0 ? (grossMarginRial / currentSalePrice) * 100 : 0;
 
   // Stage mutations
   const updateStage = (stageId: string, patch: Partial<ProductFormulaStage>) => {
@@ -592,7 +668,27 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       });
     }
 
-    const syncedFlat = syncFlatIngredientsFromStages(finalizedStages, packagingItems);
+    const batchScaled = buildBatchAndTargetFormulaData({
+      stages: finalizedStages,
+      packagingItems,
+      isUnitBased,
+      targetWeightInput: Number(targetWeightInput) || 1000,
+      productWeight: selectedProduct.weight,
+      totalAddedIngredientWeight,
+      finalOutputWeight: preview.finalOutputWeight,
+      finalOutputQty: preview.finalOutputQty,
+    });
+
+    if (batchScaled.missingBasis === 'outputWeight') {
+      feedback.warning(
+        'وزن واقعی خروجی مرحله آخر ثبت نشده است؛ فعلاً مقادیر بدون مقیاس‌دهی ذخیره می‌شوند. برای محاسبه دقیق‌تر آن را تکمیل کنید.'
+      );
+    } else if (batchScaled.missingBasis === 'outputQty') {
+      feedback.warning(
+        'تعداد سالم خروجی مرحله آخر ثبت نشده است؛ برای محاسبه دقیق بهای هر ۱ عدد، آن را وارد کنید.'
+      );
+    }
+
     const prodFormulaKey = getProductFormulaKey(selectedProduct);
     const existingIdx = nextFormulas.findIndex(
       (f) =>
@@ -611,7 +707,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
           ? nextFormulas[existingIdx].name
           : 'فرمول اصلی',
       isActive: true,
-      ingredients: syncedFlat,
+      // BOM tab receives quantities normalized to targetWeight (or 1 unit for unit-based products)
+      ingredients: batchScaled.scaledFormulaIngredients,
+      // Multi-stage engine reads RAW real batch values from `stages` (never double-scaled)
       stages: finalizedStages,
       packagingItems: packagingItems.map((p) => ({ ...p, excludeFromBatchWeight: true })),
       laborAllocationMode: isTargetWip ? 'none' : laborMode,
@@ -619,8 +717,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       productLaborStaffCount: Number(productStaffCount) > 0 ? Number(productStaffCount) : undefined,
       productLaborMinutes: Number(productMinutes) > 0 ? Number(productMinutes) : undefined,
       batchSpec: {
-        ingredients: syncedFlat,
-        outputWeight: lastStage?.outputWeight || undefined,
+        // Unscaled real full-batch quantities preserved separately from normalized `formula.ingredients`
+        ingredients: batchScaled.rawBatchIngredients,
+        outputWeight: batchScaled.finalOutputWeight || lastStage?.outputWeight || undefined,
+        targetWeight: batchScaled.effectiveTargetWeight,
+        wastagePercent: batchScaled.computedWastagePercent > 0 ? batchScaled.computedWastagePercent : undefined,
         updatedAt: new Date().toISOString(),
       },
     };
@@ -639,8 +740,8 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
 
     feedback.success(
       `فرمول «${selectedProduct.name}» با موفقیت ثبت شد (${
-        isUnitBased ? 'بهای هر ۱ عدد' : 'بهای هر کیلو'
-      }: ${formatWithCommas(Math.round(preview.unitTotalCost))} ریال).`
+        isUnitBased ? 'بهای تمام‌شده هر ۱ عدد' : 'بهای تمام‌شده هر کیلو'
+      }: ${formatWithCommas(fullUnitCogs)} ریال).`
     );
     onClose();
   };
@@ -659,10 +760,15 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
             <div className="text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums">
               {selectedProduct ? (
                 <span>
-                  بهای تمام‌شده {isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'}:{' '}
+                  بهای تمام‌شده کامل {isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'}:{' '}
                   <strong className="text-rose-600 dark:text-rose-400 text-sm">
-                    {formatWithCommas(Math.round(preview.unitTotalCost))} ریال
+                    {formatWithCommas(fullUnitCogs)} ریال
                   </strong>
+                  {!isUnitBased && effectiveTargetWeightGrams !== 1000 && (
+                    <span className="mr-2 text-slate-500 dark:text-slate-400">
+                      (برای {formatWithCommas(effectiveTargetWeightGrams)} گرم: {formatWithCommas(fullTargetCogs)} ریال)
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span>ابتدا محصول مورد نظر را انتخاب کنید</span>
@@ -710,18 +816,55 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                     />
                   </div>
                   {selectedProduct && (
-                    <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-                      <span>نوع محاسبه:</span>
-                      <span className="text-slate-900 dark:text-slate-100">
-                        {isTargetWip
-                          ? 'پایه مشترک / نیمه‌ساخته (بدون دستمزد)'
-                          : isUnitBased
-                            ? 'عددی (قیمت هر ۱ عدد)'
-                            : 'وزنی (قیمت هر کیلوگرم)'}
-                      </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
+                        <span>نوع محاسبه:</span>
+                        <span className="text-slate-900 dark:text-slate-100 truncate">
+                          {isTargetWip
+                            ? 'پایه مشترک (بدون دستمزد)'
+                            : isUnitBased
+                              ? 'عددی'
+                              : 'وزنی (کیلو)'}
+                        </span>
+                      </div>
+
+                      {isUnitBased ? (
+                        <div className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
+                          <span>مبنا: ۱ عدد</span>
+                          {batchTargetMeta.effectiveTargetWeight ? (
+                            <span className="tabular-nums text-[10px]">
+                              ({formatWithCommas(Math.round(batchTargetMeta.effectiveTargetWeight))} گرم/عدد)
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1">
+                          <label className="text-[10px] font-bold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            وزن هدف فرمول (گرم):
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            step="10"
+                            value={targetWeightInput}
+                            onChange={(e) => setTargetWeightInput(e.target.value)}
+                            className="w-20 h-7 px-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-black text-center tabular-nums"
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
+                {selectedProduct && batchTargetMeta.missingBasis && totalAddedIngredientWeight > 0 && (
+                  <div className="p-2.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-200 text-[11px] font-bold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      {batchTargetMeta.missingBasis === 'outputQty'
+                        ? 'برای محاسبه دقیق بهای هر ۱ عدد و مقیاس‌دهی خودکار فرمول، لطفاً «تعداد سالم خروجی» مرحله آخر را وارد کنید.'
+                        : `برای مقیاس‌دهی دقیق فرمول به ${formatWithCommas(effectiveTargetWeightGrams)} گرم و محاسبه افت پخت، لطفاً «وزن واقعی سالم پس از فر» مرحله آخر را وارد کنید.`}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Stages (defaults to a single calm stage) */}
@@ -1021,6 +1164,69 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                           </div>
                         </div>
                       )}
+
+                      {/* Live per-stage summary strip */}
+                      {stageCalc && (stageCalc.inputWeight > 0 || stageCalc.outputWeight > 0) && (() => {
+                        const hasOutputOverInput =
+                          stage.outputWeight !== undefined &&
+                          stage.outputWeight > 0 &&
+                          stageCalc.inputWeight > 0 &&
+                          stage.outputWeight > stageCalc.inputWeight;
+                        const accumCostPerKg =
+                          stageCalc.outputWeight > 0
+                            ? stageCalc.accumulatedMaterialCost / (stageCalc.outputWeight / 1000)
+                            : 0;
+                        return (
+                          <div className="space-y-1.5 pt-2 border-t border-dashed border-slate-200 dark:border-slate-700">
+                            {hasOutputOverInput && (
+                              <div className="p-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 text-[11px] font-bold flex items-center gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  وزن خروجی ({formatWithCommas(Math.round(stage.outputWeight || 0))} گرم) بیشتر از وزن ورودی ({formatWithCommas(Math.round(stageCalc.inputWeight))} گرم) است؛ لطفاً مقادیر را بررسی کنید.
+                                </span>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 rounded-lg bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 p-2 text-[10px] tabular-nums">
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">وزن ورودی</div>
+                                <div className="font-black text-slate-800 dark:text-slate-100">
+                                  {formatWithCommas(Math.round(stageCalc.inputWeight))} گرم
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">هزینه مواد مرحله</div>
+                                <div className="font-black text-slate-800 dark:text-slate-100">
+                                  {formatWithCommas(Math.round(stageCalc.addedMaterialCost))} ریال
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">خروجی سالم</div>
+                                <div className="font-black text-emerald-700 dark:text-emerald-400">
+                                  {formatWithCommas(Math.round(stageCalc.outputWeight))} گرم
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">افت طبیعی پخت</div>
+                                <div className="font-black text-sky-700 dark:text-sky-400">
+                                  {formatWithCommas(Math.round(stageCalc.naturalLossWeight))} گرم ({toPersianDigits(stageCalc.naturalLossPercent.toFixed(1))}٪)
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">خراب‌شده / شکسته</div>
+                                <div className="font-black text-amber-700 dark:text-amber-400">
+                                  {formatWithCommas(Math.round(stageCalc.scrapWeight))} گرم ({toPersianDigits(stageCalc.scrapPercent.toFixed(1))}٪)
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-slate-500 dark:text-slate-400">انباشته تا اینجا (کیلو)</div>
+                                <div className="font-black text-rose-700 dark:text-rose-400">
+                                  {accumCostPerKg > 0 ? `${formatWithCommas(Math.round(accumCostPerKg))} ریال` : '—'}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -1267,22 +1473,22 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                   ))}
                 </div>
 
-                {/* Totals */}
+                {/* Totals (batch & unit breakdown) */}
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5 text-xs">
                   <div className="flex justify-between text-slate-600 dark:text-slate-300">
-                    <span>جمع مواد اولیه:</span>
+                    <span>جمع مواد اولیه بچ:</span>
                     <span>{formatWithCommas(Math.round(preview.totalMaterialCostBatch - preview.packagingCost))} ریال</span>
                   </div>
                   {preview.packagingCost > 0 && (
                     <div className="flex justify-between text-slate-600 dark:text-slate-300">
-                      <span>بسته‌بندی (فقط ریالی):</span>
+                      <span>بسته‌بندی / لیبل (فقط ریالی):</span>
                       <span>{formatWithCommas(Math.round(preview.packagingCost))} ریال</span>
                     </div>
                   )}
                   <div className="flex justify-between text-slate-600 dark:text-slate-300">
                     <span className="flex items-center gap-1">
                       <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      دستمزد مستقیم:
+                      دستمزد مستقیم بچ:
                     </span>
                     <span>{formatWithCommas(Math.round(preview.totalLaborCostBatch))} ریال</span>
                   </div>
@@ -1292,8 +1498,31 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                     </div>
                   )}
                   <div className="flex justify-between font-black text-slate-900 dark:text-white pt-1.5 border-t border-slate-200 dark:border-slate-700">
-                    <span>جمع کل هزینه بچ:</span>
+                    <span>جمع مواد و دستمزد مستقیم بچ:</span>
                     <span>{formatWithCommas(Math.round(preview.totalCostBatch))} ریال</span>
+                  </div>
+
+                  {/* Per-unit (1 kg or 1 unit) complete COGS components */}
+                  <div className="mt-2 pt-2 border-t border-dashed border-slate-300 dark:border-slate-600 space-y-1 text-[11px]">
+                    <div className="font-black text-slate-700 dark:text-slate-200 mb-1">
+                      ترکیب بهای تمام‌شده ({isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'}):
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                      <span>مواد و بسته‌بندی:</span>
+                      <span>{formatWithCommas(Math.round(preview.unitMaterialCost))} ریال</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                      <span>دستمزد مستقیم:</span>
+                      <span>{formatWithCommas(Math.round(isTargetWip ? 0 : preview.unitLaborCost))} ریال</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                      <span>حقوق مشترک برآوردی (ماه جاری):</span>
+                      <span>{formatWithCommas(Math.round(poolEstimate.sharedLabor))} ریال</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                      <span>سربار برآوردی (ماه جاری):</span>
+                      <span>{formatWithCommas(Math.round(poolEstimate.overheadCost))} ریال</span>
+                    </div>
                   </div>
                 </div>
 
@@ -1301,17 +1530,54 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                 <div className="rounded-xl bg-rose-600 text-white p-3 text-center space-y-1">
                   <div className="text-[11px] font-bold opacity-90 flex items-center justify-center gap-1">
                     <Scale className="w-3.5 h-3.5" />
-                    <span>بهای تمام‌شده نهایی ({isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'})</span>
+                    <span>
+                      بهای تمام‌شده نهایی ({isUnitBased ? 'هر ۱ عدد' : `${formatWithCommas(effectiveTargetWeightGrams)} گرم`})
+                    </span>
                   </div>
                   <div className="text-xl font-black">
-                    {formatWithCommas(Math.round(preview.unitTotalCost))} <span className="text-xs font-bold">ریال</span>
+                    {formatWithCommas(fullTargetCogs)} <span className="text-xs font-bold">ریال</span>
                   </div>
+                  {!isUnitBased && effectiveTargetWeightGrams !== 1000 && (
+                    <div className="text-[10px] font-bold opacity-90">
+                      معادل هر کیلوگرم: {formatWithCommas(fullUnitCogs)} ریال
+                    </div>
+                  )}
                   <div className="text-[10px] opacity-85">
                     {isUnitBased
                       ? `مبنای تقسیم: ${toPersianDigits(preview.finalOutputQty || 0)} عدد سالم`
                       : `مبنای تقسیم: ${formatWithCommas(Math.round(preview.finalOutputWeight))} گرم سالم`}
                   </div>
                 </div>
+
+                {/* Current sale price & gross margin preview */}
+                {currentSalePrice > 0 && (
+                  <div
+                    className={`rounded-xl border p-2.5 text-[11px] space-y-1 ${
+                      grossMarginRial >= 0
+                        ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                        : 'bg-red-50/80 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                    }`}
+                  >
+                    <div className="flex justify-between font-bold">
+                      <span>قیمت فروش فعلی ({isUnitBased ? 'هر عدد' : 'هر کیلو'}):</span>
+                      <span>{formatWithCommas(currentSalePrice)} ریال</span>
+                    </div>
+                    <div className="flex justify-between font-black">
+                      <span>حاشیه سود ناخالص برآوردی:</span>
+                      <span>
+                        {formatWithCommas(grossMarginRial)} ریال ({toPersianDigits(grossMarginPercent.toFixed(1))}٪)
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {selectedProduct && !batchTargetMeta.missingBasis && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 text-center">
+                    {isUnitBased
+                      ? `تب فرمول به‌صورت خودکار به ۱ عدد مقیاس‌دهی می‌شود (ضریب ${toPersianDigits(batchTargetMeta.scaleFactor.toFixed(3))}).`
+                      : `تب فرمول به ${formatWithCommas(effectiveTargetWeightGrams)} گرم مقیاس‌دهی می‌شود؛ مقادیر واقعی بچ در مشخصات بچ محفوظ می‌ماند.`}
+                  </div>
+                )}
               </div>
             </aside>
           </div>

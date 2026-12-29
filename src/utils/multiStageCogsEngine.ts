@@ -1509,10 +1509,13 @@ export function resolveEffectiveLegacyIngredients(
         ? totalBatchWeightGrams
         : targetW;
     const wastageP = hasValidWastage ? Math.max(0, Number(bs.wastagePercent)) : 0;
+    const outputAlreadyReflectsLoss =
+      hasValidOutputWeight && totalBatchWeightGrams > 0 && Number(bs.outputWeight) < totalBatchWeightGrams;
+    const wastageMultiplier = outputAlreadyReflectsLoss ? 1 : 1 + wastageP / 100;
     return {
       ingredients: bs.ingredients,
       scaleFactor: batchOutW > 0 ? targetW / batchOutW : 1,
-      wastageMultiplier: 1 + wastageP / 100,
+      wastageMultiplier,
       usedBatchSpec: true,
     };
   }
@@ -1524,4 +1527,210 @@ export function resolveEffectiveLegacyIngredients(
     usedBatchSpec: false,
   };
 }
+
+// ================= SHARE-PERCENT PAYROLL PARTITIONING =================
+
+export interface PayrollAllocationSplit {
+  /** Direct allocations mapped to canonical non-shared department IDs. */
+  directShares: Array<{ departmentId: string; wage: number; hours: number; ratio: number }>;
+  /** Remaining or explicitly shared wage & hours going to the shared pool. */
+  sharedWage: number;
+  sharedHours: number;
+  sharedRatio: number;
+}
+
+/**
+ * Splits a single payroll item's cost and worked hours across ALL active
+ * `PersonnelAllocation` rows for that employee in the active period.
+ * - Uses explicit `sharePercent` when present.
+ * - Splits equally when all rows for the employee lack a positive `sharePercent`.
+ * - Normalizes sums > 100% so no payroll Rial is invented, and sends unassigned
+ *   remainders (< 100%) to the shared pool so no payroll Rial is lost.
+ */
+export function partitionPayrollByShareAllocations(params: {
+  allocations: PersonnelAllocation[];
+  totalWage: number;
+  empHours: number;
+  validDepartmentIds: Set<string>;
+  isSharedDeptId: (id?: string) => boolean;
+  resolveCanonicalCategoryId: (id?: string) => string;
+}): PayrollAllocationSplit {
+  const {
+    allocations,
+    totalWage,
+    empHours,
+    validDepartmentIds,
+    isSharedDeptId,
+    resolveCanonicalCategoryId,
+  } = params;
+
+  const safeWage = safeNum(totalWage);
+  const safeHours = safeNum(empHours);
+
+  if (!allocations || allocations.length === 0) {
+    return {
+      directShares: [],
+      sharedWage: safeWage,
+      sharedHours: safeHours,
+      sharedRatio: 1,
+    };
+  }
+
+  const allMissingShare = allocations.every((row) => !(Number(row.sharePercent) > 0));
+  const rawPcts = allocations.map((a) => {
+    const pct = allMissingShare && allocations.length > 1 ? 100 / allocations.length : getEffectiveSharePercent(a);
+    return Math.max(0, Math.min(100, safeNum(pct)));
+  });
+
+  const sumPct = rawPcts.reduce((s, v) => s + v, 0);
+  if (sumPct <= 0) {
+    return {
+      directShares: [],
+      sharedWage: safeWage,
+      sharedHours: safeHours,
+      sharedRatio: 1,
+    };
+  }
+
+  const divisor = sumPct > 100 ? sumPct : 100;
+  const directByDept = new Map<string, number>();
+  let sharedRatio = 0;
+
+  allocations.forEach((alloc, idx) => {
+    const ratio = rawPcts[idx] / divisor;
+    if (ratio <= 0) return;
+    if (!alloc.departmentCategoryId || isSharedDeptId(alloc.departmentCategoryId)) {
+      sharedRatio += ratio;
+      return;
+    }
+    const canon = resolveCanonicalCategoryId(alloc.departmentCategoryId);
+    if (validDepartmentIds.has(canon)) {
+      directByDept.set(canon, (directByDept.get(canon) || 0) + ratio);
+    } else {
+      sharedRatio += ratio;
+    }
+  });
+
+  if (sumPct < 100) {
+    sharedRatio += (100 - sumPct) / 100;
+  }
+
+  const directShares = Array.from(directByDept.entries()).map(([departmentId, ratio]) => ({
+    departmentId,
+    ratio,
+    wage: safeWage * ratio,
+    hours: safeHours * ratio,
+  }));
+
+  return {
+    directShares,
+    sharedWage: safeWage * sharedRatio,
+    sharedHours: safeHours * sharedRatio,
+    sharedRatio,
+  };
+}
+
+// ================= BATCHSPEC VS TARGET-WEIGHT FORMULA SCALING =================
+
+export interface BatchAndTargetFormulaData {
+  /** Unscaled real batch quantities saved into `batchSpec.ingredients`. */
+  rawBatchIngredients: ProductFormulaItem[];
+  /** Quantities scaled to `targetWeight` (weighted) or `1` unit (unit-based), saved into `formula.ingredients`. */
+  scaledFormulaIngredients: ProductFormulaItem[];
+  /** Scale multiplier applied to raw batch quantities for `formula.ingredients`. */
+  scaleFactor: number;
+  /** Target weight (grams) stored in `batchSpec.targetWeight`. */
+  effectiveTargetWeight: number | undefined;
+  /** Final healthy batch output weight (grams) stored in `batchSpec.outputWeight`. */
+  finalOutputWeight: number | undefined;
+  /** Computed total loss percent across input weight -> final healthy output weight. */
+  computedWastagePercent: number;
+  /** Indicates missing output basis needed for exact target-weight scaling. */
+  missingBasis: 'outputWeight' | 'outputQty' | null;
+}
+
+const roundFormulaQty = (val: number): number => Math.round(safeNum(val) * 10000) / 10000;
+
+/**
+ * Separates raw real batch quantities (`batchSpec.ingredients` & `stages`) from
+ * target-normalized BOM quantities (`formula.ingredients`) so that:
+ * - Weighted products (`کیلو`): `formula.ingredients` is scaled to `targetWeight` (default 1000 g).
+ * - Unit-based products (`عدد`): `formula.ingredients` is scaled to 1 unit (`1 / finalOutputQty`).
+ * - Packaging items remain marked `excludeFromBatchWeight: true`.
+ */
+export function buildBatchAndTargetFormulaData(params: {
+  stages: ProductFormulaStage[];
+  packagingItems: ProductFormulaItem[];
+  isUnitBased: boolean;
+  targetWeightInput?: number;
+  productWeight?: number;
+  totalAddedIngredientWeight: number;
+  finalOutputWeight: number;
+  finalOutputQty: number;
+}): BatchAndTargetFormulaData {
+  const {
+    stages,
+    packagingItems,
+    isUnitBased,
+    targetWeightInput,
+    productWeight,
+    totalAddedIngredientWeight,
+    finalOutputWeight,
+    finalOutputQty,
+  } = params;
+
+  const rawBatchIngredients = syncFlatIngredientsFromStages(stages, packagingItems);
+  const safeOutW = safeNum(finalOutputWeight);
+  const safeOutQ = safeNum(finalOutputQty);
+  const safeInW = safeNum(totalAddedIngredientWeight);
+
+  let scaleFactor = 1;
+  let effectiveTargetWeight: number | undefined;
+  let missingBasis: 'outputWeight' | 'outputQty' | null = null;
+
+  if (isUnitBased) {
+    if (safeOutQ > 0) {
+      scaleFactor = 1 / safeOutQ;
+      effectiveTargetWeight =
+        safeOutW > 0
+          ? Math.round((safeOutW / safeOutQ) * 100) / 100
+          : safeNum(productWeight) > 0
+            ? safeNum(productWeight)
+            : undefined;
+    } else {
+      missingBasis = 'outputQty';
+      effectiveTargetWeight = safeNum(productWeight) > 0 ? safeNum(productWeight) : undefined;
+    }
+  } else {
+    const tWeight = safeNum(targetWeightInput) > 0 ? safeNum(targetWeightInput) : 1000;
+    effectiveTargetWeight = tWeight;
+    if (safeOutW > 0) {
+      scaleFactor = tWeight / safeOutW;
+    } else {
+      missingBasis = 'outputWeight';
+    }
+  }
+
+  const scaledFormulaIngredients = rawBatchIngredients.map((item) => ({
+    ...item,
+    quantity: roundFormulaQty(safeNum(item.quantity) * scaleFactor),
+    ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {}),
+  }));
+
+  const computedWastagePercent =
+    safeInW > 0 && safeOutW > 0 && safeOutW < safeInW
+      ? Math.round(((safeInW - safeOutW) / safeInW) * 10000) / 100
+      : 0;
+
+  return {
+    rawBatchIngredients,
+    scaledFormulaIngredients,
+    scaleFactor,
+    effectiveTargetWeight,
+    finalOutputWeight: safeOutW > 0 ? safeOutW : undefined,
+    computedWastagePercent,
+    missingBasis,
+  };
+}
+
 

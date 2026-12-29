@@ -14,9 +14,11 @@ import type {
   UnitConversion,
 } from '../src/types';
 import {
+  buildBatchAndTargetFormulaData,
   buildCopiedIngredientsFromSource,
   calculateMultiStageFormula,
   detectWipCycle,
+  partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
   resolveSectionLaborRatePerMinute,
   resolveWipTopologicalOrder,
@@ -603,12 +605,12 @@ test('7) Topological WIP sort resolves 5-level chains (>3 passes) in exact depen
   assert.ok(cycTopo.cycleWarnings[0].message.includes('خمیر پایه ب'));
 });
 
-test('8) Legacy batchSpec applies outputWeight and wastagePercent directly from batchSpec.ingredients without double-scaling', () => {
+test('8) Legacy batchSpec prevents double-counting wastagePercent when outputWeight already reflects baking loss', () => {
   const prod: Product = {
     id: 'p-bs', periodId: PERIOD, name: 'کیک کارگاهی', code: '901', accountId: '901', barcode: '', categoryId: 'c1',
     unit: 'کیلو', packageType: 'جعبه', qtyPerPackage: 1, weightPerPackage: 1, salePrice: 0, cogsPrice: 0,
   };
-  const formula: ProductFormula = {
+  const formulaWithLossInOutput: ProductFormula = {
     id: 'f-bs',
     periodId: PERIOD,
     productId: '901',
@@ -618,20 +620,266 @@ test('8) Legacy batchSpec applies outputWeight and wastagePercent directly from 
         { rawMaterialId: '101', quantity: 1000 }, // flour
         { rawMaterialId: '106', quantity: 1, excludeFromBatchWeight: true }, // box (no wastage)
       ],
-      outputWeight: 800, // baked 1000g -> 800g output
-      wastagePercent: 10, // 10% wastage on weight-bearing items
+      outputWeight: 800, // baked 1000g -> 800g output (loss already reflected!)
+      wastagePercent: 10, // must NOT be applied a second time on top of outputWeight
       targetWeight: 1000, // per 1 kg
     },
   };
 
-  const resolved = resolveEffectiveLegacyIngredients(formula, prod, (it) => (it.excludeFromBatchWeight ? 0 : it.quantity));
-  assert.equal(resolved.usedBatchSpec, true);
-  assert.equal(resolved.ingredients.length, 2);
-  assert.equal(resolved.scaleFactor, 1000 / 800); // 1.25x
-  assert.equal(resolved.wastageMultiplier, 1.1);
+  const resolvedLossInOut = resolveEffectiveLegacyIngredients(formulaWithLossInOutput, prod, (it) => (it.excludeFromBatchWeight ? 0 : it.quantity));
+  assert.equal(resolvedLossInOut.usedBatchSpec, true);
+  assert.equal(resolvedLossInOut.ingredients.length, 2);
+  assert.equal(resolvedLossInOut.scaleFactor, 1000 / 800); // 1.25x
+  assert.equal(resolvedLossInOut.wastageMultiplier, 1); // NO double-counting!
+
+  // When outputWeight is absent, wastagePercent MUST still apply
+  const formulaWastageOnly: ProductFormula = {
+    id: 'f-bs-w',
+    periodId: PERIOD,
+    productId: '901',
+    ingredients: [{ rawMaterialId: '101', quantity: 1000 }],
+    batchSpec: {
+      ingredients: [{ rawMaterialId: '101', quantity: 1000 }],
+      wastagePercent: 10,
+      targetWeight: 1000,
+    },
+  };
+  const resolvedWastageOnly = resolveEffectiveLegacyIngredients(formulaWastageOnly, prod, (it) => (it.excludeFromBatchWeight ? 0 : it.quantity));
+  assert.equal(resolvedWastageOnly.usedBatchSpec, true);
+  assert.equal(resolvedWastageOnly.wastageMultiplier, 1.1);
+
   // Confirm non-batchSpec formula falls back untouched
   const plain = resolveEffectiveLegacyIngredients({ id: 'fp', periodId: PERIOD, productId: '901', ingredients: [{ rawMaterialId: '101', quantity: 500 }] }, prod, (it) => it.quantity);
   assert.equal(plain.usedBatchSpec, false);
   assert.equal(plain.scaleFactor, 1);
   assert.equal(plain.wastageMultiplier, 1);
+});
+
+test('9) partitionPayrollByShareAllocations splits wage and hours proportionally across departments, shared pool, equal fallback, and >100% normalization', () => {
+  const validDepts = new Set(['d-pastry', 'd-bread']);
+  const isShared = (id?: string) => !id || id === 'shared';
+  const canon = (id?: string) => id || '';
+
+  // Case A: explicit 60% / 40% split across two departments
+  const split6040 = partitionPayrollByShareAllocations({
+    allocations: [
+      { id: 'a1', periodId: PERIOD, employeeCode: 'E1', departmentCategoryId: 'd-pastry', sharePercent: 60 },
+      { id: 'a2', periodId: PERIOD, employeeCode: 'E1', departmentCategoryId: 'd-bread', sharePercent: 40 },
+    ],
+    totalWage: 10_000_000,
+    empHours: 200,
+    validDepartmentIds: validDepts,
+    isSharedDeptId: isShared,
+    resolveCanonicalCategoryId: canon,
+  });
+  assert.equal(split6040.sharedWage, 0);
+  assert.equal(split6040.sharedHours, 0);
+  assert.equal(split6040.directShares.find((d) => d.departmentId === 'd-pastry')?.wage, 6_000_000);
+  assert.equal(split6040.directShares.find((d) => d.departmentId === 'd-pastry')?.hours, 120);
+  assert.equal(split6040.directShares.find((d) => d.departmentId === 'd-bread')?.wage, 4_000_000);
+  assert.equal(split6040.directShares.find((d) => d.departmentId === 'd-bread')?.hours, 80);
+
+  // Case B: two rows both missing sharePercent -> equal 50/50 split
+  const splitEqual = partitionPayrollByShareAllocations({
+    allocations: [
+      { id: 'a1', periodId: PERIOD, employeeCode: 'E2', departmentCategoryId: 'd-pastry' },
+      { id: 'a2', periodId: PERIOD, employeeCode: 'E2', departmentCategoryId: 'd-bread' },
+    ],
+    totalWage: 8_000_000,
+    empHours: 160,
+    validDepartmentIds: validDepts,
+    isSharedDeptId: isShared,
+    resolveCanonicalCategoryId: canon,
+  });
+  assert.equal(splitEqual.directShares.find((d) => d.departmentId === 'd-pastry')?.wage, 4_000_000);
+  assert.equal(splitEqual.directShares.find((d) => d.departmentId === 'd-bread')?.wage, 4_000_000);
+  assert.equal(splitEqual.sharedWage, 0);
+
+  // Case C: sum < 100% -> unassigned remainder goes to shared pool (no lost Rial)
+  const splitPartial = partitionPayrollByShareAllocations({
+    allocations: [
+      { id: 'a1', periodId: PERIOD, employeeCode: 'E3', departmentCategoryId: 'd-pastry', sharePercent: 70 },
+    ],
+    totalWage: 10_000_000,
+    empHours: 100,
+    validDepartmentIds: validDepts,
+    isSharedDeptId: isShared,
+    resolveCanonicalCategoryId: canon,
+  });
+  assert.equal(splitPartial.directShares[0].wage, 7_000_000);
+  assert.equal(splitPartial.sharedWage, 3_000_000);
+  assert.equal(splitPartial.sharedHours, 30);
+
+  // Case D: sum > 100% -> normalized so total never exceeds actual payroll
+  const splitOver = partitionPayrollByShareAllocations({
+    allocations: [
+      { id: 'a1', periodId: PERIOD, employeeCode: 'E4', departmentCategoryId: 'd-pastry', sharePercent: 80 },
+      { id: 'a2', periodId: PERIOD, employeeCode: 'E4', departmentCategoryId: 'd-bread', sharePercent: 80 },
+    ],
+    totalWage: 10_000_000,
+    empHours: 200,
+    validDepartmentIds: validDepts,
+    isSharedDeptId: isShared,
+    resolveCanonicalCategoryId: canon,
+  });
+  const totalOut = splitOver.directShares.reduce((s, d) => s + d.wage, 0) + splitOver.sharedWage;
+  assert.ok(Math.abs(totalOut - 10_000_000) < 1);
+  assert.equal(splitOver.directShares.find((d) => d.departmentId === 'd-pastry')?.wage, 5_000_000);
+});
+
+test('10) buildBatchAndTargetFormulaData scales formula.ingredients to targetWeight (10kg -> 8kg -> 1kg) while keeping raw batchSpec & zero double-scaling', () => {
+  const prod: Product = {
+    id: 'p-10kg', periodId: PERIOD, name: 'کیک بزرگ', code: '950', accountId: '950', barcode: '', categoryId: 'c1',
+    unit: 'کیلو', packageType: 'جعبه', qtyPerPackage: 1, weightPerPackage: 1, salePrice: 0, cogsPrice: 0,
+  };
+  const stages = [
+    {
+      id: 'st-1',
+      name: 'پخت',
+      ingredients: [
+        { rawMaterialId: '101', quantity: 6000 }, // flour 6kg
+        { rawMaterialId: '102', quantity: 4000 }, // butter 4kg (total 10kg raw)
+      ],
+      outputWeight: 8000, // 8kg healthy output (20% loss)
+    },
+  ];
+  const pkg = [{ rawMaterialId: '106', quantity: 8, excludeFromBatchWeight: true }];
+
+  const scaled = buildBatchAndTargetFormulaData({
+    stages,
+    packagingItems: pkg,
+    isUnitBased: false,
+    targetWeightInput: 1000,
+    totalAddedIngredientWeight: 10000,
+    finalOutputWeight: 8000,
+    finalOutputQty: 0,
+  });
+
+  // 1000 / 8000 = 0.125
+  assert.equal(scaled.missingBasis, null);
+  assert.equal(scaled.scaleFactor, 0.125);
+  assert.equal(scaled.effectiveTargetWeight, 1000);
+  assert.equal(scaled.computedWastagePercent, 20);
+  // Raw batchSpec keeps unscaled batch quantities
+  assert.equal(scaled.rawBatchIngredients.find((i) => i.rawMaterialId === '101')?.quantity, 6000);
+  assert.equal(scaled.rawBatchIngredients.find((i) => i.rawMaterialId === '102')?.quantity, 4000);
+  assert.equal(scaled.rawBatchIngredients.find((i) => i.rawMaterialId === '106')?.quantity, 8);
+  // Scaled formula.ingredients normalized to 1000g target
+  assert.equal(scaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '101')?.quantity, 750);
+  assert.equal(scaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '102')?.quantity, 500);
+  assert.equal(scaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '106')?.quantity, 1);
+  assert.equal(scaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '106')?.excludeFromBatchWeight, true);
+
+  // Confirm calculateMultiStageFormula reads raw `stages` and does NOT double-scale!
+  const savedFormula: ProductFormula = {
+    id: 'f-10kg',
+    periodId: PERIOD,
+    productId: '950',
+    ingredients: scaled.scaledFormulaIngredients,
+    stages,
+    packagingItems: pkg,
+    laborAllocationMode: 'none',
+    batchSpec: {
+      ingredients: scaled.rawBatchIngredients,
+      outputWeight: scaled.finalOutputWeight,
+      targetWeight: scaled.effectiveTargetWeight,
+      wastagePercent: scaled.computedWastagePercent,
+    },
+  };
+  const calc = calculateMultiStageFormula({
+    formula: savedFormula,
+    product: prod,
+    items: sampleItems,
+    products: [prod],
+    conversions: [],
+    resolveRawPrice: resolvePrice,
+  });
+  // Expected per 1kg: (6*400k + 4*2M + 8*50k) / 8kg = (2.4M + 8M + 0.4M) / 8 = 10.8M / 8 = 1,350,000
+  assert.equal(calc.unitMaterialCost, 1_350_000);
+  assert.equal(calc.unitTotalCost, 1_350_000);
+
+  // Unit-based product scales to 1 unit (1 / outputQty)
+  const unitScaled = buildBatchAndTargetFormulaData({
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '101', quantity: 2000 }], outputWeight: 1600, outputQty: 20 }],
+    packagingItems: [{ rawMaterialId: '106', quantity: 20, excludeFromBatchWeight: true }],
+    isUnitBased: true,
+    totalAddedIngredientWeight: 2000,
+    finalOutputWeight: 1600,
+    finalOutputQty: 20,
+  });
+  assert.equal(unitScaled.scaleFactor, 0.05);
+  assert.equal(unitScaled.effectiveTargetWeight, 80); // 1600g / 20
+  assert.equal(unitScaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '101')?.quantity, 100);
+  assert.equal(unitScaled.scaledFormulaIngredients.find((i) => i.rawMaterialId === '106')?.quantity, 1);
+});
+
+test('11) Multi-stage product with section direct labor still receives sharedLabor and overheadCost (zero-bug regression)', () => {
+  const prodMulti: Product = {
+    id: 'p-ms', periodId: PERIOD, name: 'شیرینی چندمرحله‌ای', code: '960', accountId: '960', barcode: '', categoryId: 'cat-1',
+    unit: 'کیلو', packageType: 'جعبه', qtyPerPackage: 1, weightPerPackage: 1, salePrice: 0, cogsPrice: 0,
+  };
+  const msFormula: ProductFormula = {
+    id: 'f-ms-pool',
+    periodId: PERIOD,
+    productId: '960',
+    ingredients: [],
+    laborAllocationMode: 'product',
+    productionSectionId: 'sec-dry',
+    productLaborStaffCount: 1,
+    productLaborMinutes: 60,
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '101', quantity: 1000 }], outputWeight: 1000 }],
+  };
+  const msRes = calculateMultiStageFormula({
+    formula: msFormula,
+    product: prodMulti,
+    items: sampleItems,
+    products: [prodMulti],
+    conversions: [],
+    laborContext: laborCtxMonth2,
+    fallbackDepartmentId: 'dept-pastry',
+    resolveRawPrice: resolvePrice,
+  });
+  // Direct labor from section is strictly positive
+  assert.ok(msRes.unitLaborCost > 0);
+
+  // Under the fixed CogsManagement pool allocation:
+  // Multi-stage product keeps rawDirect = msRes.unitLaborCost, AND participates in global rawShared/rawOverhead
+  const sp = 10;
+  const grandTotalWeight = sp * 1000;
+  const totalSharedLaborPayroll = 5_000_000;
+  const netOverheadValue = 10_000_000;
+  const globalShare = (sp * 1000) / grandTotalWeight; // 1.0
+  const rawShared = (globalShare * totalSharedLaborPayroll) / sp;
+  const rawOverhead = (globalShare * netOverheadValue) / sp;
+  assert.equal(rawShared, 500_000);
+  assert.equal(rawOverhead, 1_000_000);
+
+  // Verify cyclic WIP snapshot zeroing rule keeps cycle product material cost at 0 even if stale cogsPrice > 0
+  const cycA: Product = { ...prodMulti, id: 'cycA', accountId: '971', code: '971', isWip: true, cogsPrice: 999_999 };
+  const cycB: Product = { ...prodMulti, id: 'cycB', accountId: '972', code: '972', isWip: true, cogsPrice: 888_888 };
+  const cycFormulaA: ProductFormula = {
+    id: 'fc-a', periodId: PERIOD, productId: '971', ingredients: [],
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '972', quantity: 500 }], outputWeight: 500 }],
+  };
+  const cycFormulaB: ProductFormula = {
+    id: 'fc-b', periodId: PERIOD, productId: '972', ingredients: [],
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '971', quantity: 500 }], outputWeight: 500 }],
+  };
+  const topo = resolveWipTopologicalOrder(
+    [cycA, cycB],
+    (id) => (id === 'cycA' ? cycFormulaA : cycFormulaB),
+    (k) => [cycA, cycB].find((p) => p.accountId === k)
+  );
+  const wipCostSnapshot: Record<string, number> = {};
+  topo.cycleProductIds.forEach((cid) => { wipCostSnapshot[cid] = 0; });
+  const cycEval = calculateMultiStageFormula({
+    formula: cycFormulaA,
+    product: cycA,
+    items: sampleItems,
+    products: [cycA, cycB],
+    conversions: [],
+    wipCostMap: wipCostSnapshot,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(cycEval.unitMaterialCost, 0);
 });

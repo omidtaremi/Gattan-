@@ -58,6 +58,7 @@ import WorkshopMultiStageFormulaModal from './cogs/WorkshopMultiStageFormulaModa
 import {
   calculateMultiStageFormula,
   hasMultiStageConfig,
+  partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
   resolveWipTopologicalOrder,
   type LaborRateContext,
@@ -1264,6 +1265,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const allocationLookupByEmpCode = useMemo(() => {
     const activeExactMap = new Map<string, PersonnelAllocation>();
     const activeStrippedMap = new Map<string, PersonnelAllocation>();
+    const activeListExactMap = new Map<string, PersonnelAllocation[]>();
+    const activeListStrippedMap = new Map<string, PersonnelAllocation[]>();
     const fallbackExactMap = new Map<string, PersonnelAllocation>();
     const fallbackStrippedMap = new Map<string, PersonnelAllocation>();
 
@@ -1287,11 +1290,23 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     };
 
+    const pushAllocList = (map: Map<string, PersonnelAllocation[]>, key: string, alloc: PersonnelAllocation) => {
+      if (!key) return;
+      const list = map.get(key);
+      if (!list) {
+        map.set(key, [alloc]);
+      } else if (!list.some(item => item.id === alloc.id)) {
+        list.push(alloc);
+      }
+    };
+
     allocations.forEach(a => {
       const c = normalizeEmpCode(a.employeeCode);
       if (!c) return;
       putBest(activeExactMap, c, a);
       putBest(activeStrippedMap, stripZeroEmpCode(c), a);
+      pushAllocList(activeListExactMap, c, a);
+      pushAllocList(activeListStrippedMap, stripZeroEmpCode(c), a);
     });
 
     // Strictly isolated to active period (no cross-period allocation or personnel fallback)
@@ -1378,7 +1393,39 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       return undefined;
     };
 
-    return { get };
+    const getAll = (empCode: any): PersonnelAllocation[] => {
+      const c = normalizeEmpCode(empCode);
+      if (!c) return [];
+      const matchedPerson = personByAnyCode.get(c) || personByAnyCode.get(stripZeroEmpCode(c));
+      const candidateCodes = matchedPerson
+        ? [c, matchedPerson.employeeCode, matchedPerson.attendanceCode, matchedPerson.accountCode, matchedPerson.id]
+        : [c];
+
+      const seenIds = new Set<string>();
+      const collected: PersonnelAllocation[] = [];
+      for (const cand of candidateCodes) {
+        const key = normalizeEmpCode(cand);
+        if (!key) continue;
+        const hits = activeListExactMap.get(key) || activeListStrippedMap.get(stripZeroEmpCode(key));
+        if (hits) {
+          for (const h of hits) {
+            if (!seenIds.has(h.id)) {
+              seenIds.add(h.id);
+              collected.push(h);
+            }
+          }
+        }
+      }
+      if (collected.length > 0) return collected;
+
+      for (const cand of candidateCodes) {
+        const hit = lookupInMaps(cand, sectionAllocByEmpCode, sectionAllocByEmpCode);
+        if (hit) return [hit];
+      }
+      return [];
+    };
+
+    return { get, getAll };
   }, [allocations, db.personnelAllocations, db.personnel, db.productionSections, db.shiftAssignments, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, isSharedDeptId, resolveCanonicalCategoryId]);
 
   const isDirectDeptAllocation = React.useCallback((alloc?: PersonnelAllocation): boolean => {
@@ -2935,6 +2982,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     const rawRequiredHours = targetSetting ? safeNum(targetSetting.requiredWorkHours) : 192;
     const requiredHours = rawRequiredHours > 0 ? rawRequiredHours : 192;
 
+    const validDeptIdSet = new Set<string>(departments.filter(d => !isSharedDeptId(d.id)).map(d => String(d.id)));
     let totalSharedLaborPayroll = 0;
     let totalSharedHours = 0;
     let totalActiveHours = 0;
@@ -2942,21 +2990,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       const totalWage = safeNum(getPayrollItemTotalCost(payItem));
       const empHours = safeNum(payItem.workedHours) > 0 ? safeNum(payItem.workedHours) : requiredHours;
       totalActiveHours += empHours;
-      const alloc = allocationLookupByEmpCode.get(payItem.employeeCode);
-      if (!alloc || isSharedDeptId(alloc.departmentCategoryId)) {
-        totalSharedLaborPayroll += totalWage;
-        totalSharedHours += empHours;
-        return;
-      }
-      const canonicalDeptId = resolveCanonicalCategoryId(alloc.departmentCategoryId);
-      const matchedDept = departments.find(d => !isSharedDeptId(d.id) && d.id === canonicalDeptId);
-      if (matchedDept) {
-        categoryDirectLaborMap[matchedDept.id] = (categoryDirectLaborMap[matchedDept.id] || 0) + totalWage;
-        categoryDirectHoursMap[matchedDept.id] = (categoryDirectHoursMap[matchedDept.id] || 0) + empHours;
-      } else {
-        totalSharedLaborPayroll += totalWage;
-        totalSharedHours += empHours;
-      }
+      const empAllocs = allocationLookupByEmpCode.getAll(payItem.employeeCode);
+      const split = partitionPayrollByShareAllocations({
+        allocations: empAllocs,
+        totalWage,
+        empHours,
+        validDepartmentIds: validDeptIdSet,
+        isSharedDeptId,
+        resolveCanonicalCategoryId,
+      });
+      split.directShares.forEach(share => {
+        categoryDirectLaborMap[share.departmentId] = (categoryDirectLaborMap[share.departmentId] || 0) + share.wage;
+        categoryDirectHoursMap[share.departmentId] = (categoryDirectHoursMap[share.departmentId] || 0) + share.hours;
+      });
+      totalSharedLaborPayroll += split.sharedWage;
+      totalSharedHours += split.sharedHours;
     });
 
     // 3. Aggregate selected month's Overheads (strictly finite to prevent NaN propagation)
@@ -3058,16 +3106,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       let rawShared = 0;
       let rawOverhead = 0;
 
-      if (!isPurchased && hasMultiStageLaborByProductId[p.id]) {
-        rawDirect = multiStageUnitLaborMap[p.id] || 0;
-      } else if (!isPurchased && hasFormula) {
-        // Case A: Produced goods WITH formula
+      if (!isPurchased && hasFormula) {
+        const useMultiStageDirect = Boolean(hasMultiStageLaborByProductId[p.id]);
+        // Case A: Produced goods WITH formula (multi-stage products keep their section-based direct labor while still receiving shared labor & overhead)
         if (sp > 0) {
           if (pUnitTime > 0) {
-            const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
-            const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
             const pUnitTimeInHours = pUnitTime / 60;
-            rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : (pUnitTimeInHours * hourlyWageDirect);
+            if (useMultiStageDirect) {
+              rawDirect = multiStageUnitLaborMap[p.id] || 0;
+            } else {
+              const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
+              const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
+              rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : (pUnitTimeInHours * hourlyWageDirect);
+            }
 
             const hourlyWageShared = totalActiveSharedHours > 0 ? (totalSharedLaborPayroll / totalActiveSharedHours) : 0;
             rawShared = pUnitTimeInHours * hourlyWageShared;
@@ -3075,7 +3126,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             const hourlyWageOverhead = totalActiveOverheadHours > 0 ? (netOverheadValue / totalActiveOverheadHours) : 0;
             rawOverhead = pUnitTimeInHours * hourlyWageOverhead;
           } else {
-            if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
+            if (useMultiStageDirect) {
+              rawDirect = multiStageUnitLaborMap[p.id] || 0;
+            } else if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
               const catWeight = catProducedWeightMap[pDeptId] || 0;
               const catNetSales = catProducedNetSalesMap[pDeptId] || 0;
               const catQty = catProducedSalesQtyMap[pDeptId] || 0;
@@ -3107,13 +3160,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         } else if (!p.isWip) {
           // Fallback for zero-sales formulated finished products (WIP stays pure material cost)
           if (pUnitTime > 0) {
-            const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
-            const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
-            rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : ((pUnitTime / 60) * hourlyWageDirect);
+            if (useMultiStageDirect) {
+              rawDirect = multiStageUnitLaborMap[p.id] || 0;
+            } else {
+              const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
+              const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
+              rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : ((pUnitTime / 60) * hourlyWageDirect);
+            }
             rawShared = totalActiveSharedHours > 0 ? (pUnitTime / 60) * (totalSharedLaborPayroll / totalActiveSharedHours) : 0;
             rawOverhead = totalActiveOverheadHours > 0 ? (pUnitTime / 60) * (netOverheadValue / totalActiveOverheadHours) : 0;
           } else {
-            if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
+            if (useMultiStageDirect) {
+              rawDirect = multiStageUnitLaborMap[p.id] || 0;
+            } else if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
               const catWeight = catProducedWeightMap[pDeptId] || 0;
               const catQty = catProducedSalesQtyMap[pDeptId] || 0;
               if (catWeight > 0 && prodWeight > 0) {
@@ -3298,6 +3357,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           const wipCostSnapshot: Record<string, number> = {};
           Object.keys(results).forEach(pid => {
             wipCostSnapshot[pid] = safeNum(results[pid].totalCOGSPrice);
+          });
+          // Explicitly zero out cyclic WIPs so evaluateFormulaItem never falls back to stale wip.cogsPrice
+          topoOrder.cycleProductIds.forEach(cid => {
+            wipCostSnapshot[cid] = 0;
           });
           const msRes = calculateMultiStageFormula({
             formula: recipe,
@@ -3572,21 +3635,22 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       categoryDirectLaborMap[dept.id] = 0;
     });
 
+    const validDeptIdSet = new Set<string>(departments.filter(d => !isSharedDeptId(d.id)).map(d => String(d.id)));
     let totalSharedLaborPayroll = 0;
     payrollItems.forEach(payItem => {
       const totalWage = getPayrollItemTotalCost(payItem);
-      const alloc = allocationLookupByEmpCode.get(payItem.employeeCode);
-      if (!alloc || isSharedDeptId(alloc.departmentCategoryId)) {
-        totalSharedLaborPayroll += totalWage;
-        return;
-      }
-      const canonicalDeptId = resolveCanonicalCategoryId(alloc.departmentCategoryId);
-      const matchedDept = departments.find(d => !isSharedDeptId(d.id) && d.id === canonicalDeptId);
-      if (matchedDept) {
-        categoryDirectLaborMap[matchedDept.id] = (categoryDirectLaborMap[matchedDept.id] || 0) + totalWage;
-      } else {
-        totalSharedLaborPayroll += totalWage;
-      }
+      const split = partitionPayrollByShareAllocations({
+        allocations: allocationLookupByEmpCode.getAll(payItem.employeeCode),
+        totalWage,
+        empHours: 0,
+        validDepartmentIds: validDeptIdSet,
+        isSharedDeptId,
+        resolveCanonicalCategoryId,
+      });
+      split.directShares.forEach(share => {
+        categoryDirectLaborMap[share.departmentId] = (categoryDirectLaborMap[share.departmentId] || 0) + share.wage;
+      });
+      totalSharedLaborPayroll += split.sharedWage;
     });
 
     // Aggregate Overheads
@@ -3969,17 +4033,23 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     });
 
-    // Aggregated real-ledger values for selected month
+    // Aggregated real-ledger values for selected month (respecting multi-row sharePercent)
+    const validDeptIdSetForPivot = new Set<string>(departments.filter(d => !isSharedDeptId(d.id)).map(d => String(d.id)));
     let actDirect = 0;
     let actShared = 0;
     payrollItems.forEach(pi => {
-      const alloc = allocationLookupByEmpCode.get(pi.employeeCode);
-      const val = getPayrollItemTotalCost(pi);
-      if (isDirectDeptAllocation(alloc)) {
-        actDirect += val;
-      } else {
-        actShared += val;
-      }
+      const split = partitionPayrollByShareAllocations({
+        allocations: allocationLookupByEmpCode.getAll(pi.employeeCode),
+        totalWage: getPayrollItemTotalCost(pi),
+        empHours: 0,
+        validDepartmentIds: validDeptIdSetForPivot,
+        isSharedDeptId,
+        resolveCanonicalCategoryId,
+      });
+      split.directShares.forEach(share => {
+        actDirect += share.wage;
+      });
+      actShared += split.sharedWage;
     });
 
     let actOverhead = 0;
@@ -5416,20 +5486,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     departments.forEach(dept => {
       map[dept.id] = 0;
     });
+    const validDeptIdSet = new Set<string>(departments.filter(d => !isSharedDeptId(d.id)).map(d => String(d.id)));
     payrollItems.forEach(payItem => {
-      const alloc = allocationLookupByEmpCode.get(payItem.employeeCode);
-      if (!alloc || !alloc.departmentCategoryId) return;
-      const cost = getPayrollItemTotalCost(payItem);
-      if (isSharedDeptId(alloc.departmentCategoryId)) {
-        map[sharedCanonicalCatId] = (map[sharedCanonicalCatId] || 0) + cost;
-        return;
-      }
-      const canonicalDeptId = resolveCanonicalCategoryId(alloc.departmentCategoryId);
-      const matchedDept = departments.find(d => !isSharedDeptId(d.id) && d.id === canonicalDeptId);
-      if (matchedDept) {
-        map[matchedDept.id] = (map[matchedDept.id] || 0) + cost;
-      } else {
-        map[sharedCanonicalCatId] = (map[sharedCanonicalCatId] || 0) + cost;
+      const split = partitionPayrollByShareAllocations({
+        allocations: allocationLookupByEmpCode.getAll(payItem.employeeCode),
+        totalWage: getPayrollItemTotalCost(payItem),
+        empHours: 0,
+        validDepartmentIds: validDeptIdSet,
+        isSharedDeptId,
+        resolveCanonicalCategoryId,
+      });
+      split.directShares.forEach(share => {
+        map[share.departmentId] = (map[share.departmentId] || 0) + share.wage;
+      });
+      if (split.sharedWage > 0) {
+        map[sharedCanonicalCatId] = (map[sharedCanonicalCatId] || 0) + split.sharedWage;
       }
     });
     return map;
@@ -11673,6 +11744,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         resolveRawPrice={resolveEffectiveRawPrice}
         wipCostMap={Object.fromEntries(
           Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { totalCOGSPrice: number }).totalCOGSPrice])
+        )}
+        estimatedPoolByProductId={Object.fromEntries(
+          Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => {
+            const entry = v as { sharedLabor: number; overheadCost: number };
+            return [pid, { sharedLabor: entry.sharedLabor, overheadCost: entry.overheadCost }];
+          })
         )}
         onUpdateDb={onUpdateDb}
       />
