@@ -288,6 +288,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const [analyticsCategoryFilter, setAnalyticsCategoryFilter] = useState<string>('all');
   const [pricingSearch, setPricingSearch] = useState('');
   const [pricingFilterMode, setPricingFilterMode] = useState<'all' | 'approved' | 'hasCost'>('all');
+  const [pricingDepartmentFilter, setPricingDepartmentFilter] = useState<string>('all');
+  const [pricingFormulaFilter, setPricingFormulaFilter] = useState<'all' | 'with_formula' | 'without_formula'>('all');
+  const [pricingGroupByDepartment, setPricingGroupByDepartment] = useState<boolean>(true);
 
   // Performance comparison tab state variables
   const [comparisonSearch, setComparisonSearch] = useState('');
@@ -3978,9 +3981,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           ? `تخصیص‌نیافته (${category.name})`
           : 'تخصیص‌نیافته (بدون دپارتمان)';
 
+      const meta = productFormulaMetaMap[p.id];
+      const activeRecipe = meta?.activeRecipe;
+      const hasMultiStage = Boolean(activeRecipe && hasMultiStageConfig(activeRecipe));
+      const hasFormula = Boolean(meta?.hasFormula || hasMultiStage);
+      const supplyType = meta?.supplyType ?? getProductSupplyType(p, hasFormula);
+
       return {
         product: p,
+        departmentId: pDeptId,
         categoryName,
+        hasFormula,
+        hasMultiStage,
+        supplyType,
         costPrice,
         margin,
         suggestedPrice,
@@ -3988,14 +4001,78 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         originalPrice,
       };
     });
-  }, [periodProducts, fullCalculatedCOGSMap, deptMargins, approvedPrices, originalPrices, departments, categoryByIdMap, resolveProductDepartmentId]);
+  }, [periodProducts, fullCalculatedCOGSMap, deptMargins, approvedPrices, originalPrices, departments, categoryByIdMap, resolveProductDepartmentId, productFormulaMetaMap, getProductSupplyType]);
+
+  // Per-department summary counts for target margin cards & dropdown filter
+  const pricingDepartmentStats = useMemo(() => {
+    const map: Record<string, { id: string; name: string; total: number; withFormula: number; withoutFormula: number; margin: number }> = {};
+    departments.forEach(d => {
+      map[d.id] = {
+        id: d.id,
+        name: d.name,
+        total: 0,
+        withFormula: 0,
+        withoutFormula: 0,
+        margin: deptMargins[d.id] ?? 20,
+      };
+    });
+    pricingData.forEach(item => {
+      const key = item.departmentId || UNASSIGNED_DEPT_ID;
+      if (!map[key]) {
+        map[key] = {
+          id: key,
+          name: key === UNASSIGNED_DEPT_ID ? 'تخصیص‌نیافته (بدون دپارتمان)' : item.categoryName,
+          total: 0,
+          withFormula: 0,
+          withoutFormula: 0,
+          margin: item.margin,
+        };
+      }
+      map[key].total += 1;
+      if (item.hasFormula) map[key].withFormula += 1;
+      else map[key].withoutFormula += 1;
+    });
+    return map;
+  }, [departments, pricingData, deptMargins]);
+
+  const pricingDeptFilterOptions = useMemo(() => {
+    const opts = departments.map(d => ({
+      id: d.id,
+      name: d.name,
+      count: pricingDepartmentStats[d.id]?.total || 0,
+    }));
+    const unassignedCount = pricingDepartmentStats[UNASSIGNED_DEPT_ID]?.total || 0;
+    if (unassignedCount > 0) {
+      opts.push({
+        id: UNASSIGNED_DEPT_ID,
+        name: 'تخصیص‌نیافته (بدون دپارتمان)',
+        count: unassignedCount,
+      });
+    }
+    return opts;
+  }, [departments, pricingDepartmentStats]);
+
+  // Dataset after department + formula separation (used to keep filter mode counts accurate)
+  const pricingScopeData = useMemo(() => {
+    let data = pricingData;
+    if (pricingDepartmentFilter !== 'all') {
+      data = data.filter(item => item.departmentId === pricingDepartmentFilter);
+    }
+    if (pricingFormulaFilter === 'with_formula') {
+      data = data.filter(item => item.hasFormula);
+    } else if (pricingFormulaFilter === 'without_formula') {
+      data = data.filter(item => !item.hasFormula);
+    }
+    return data;
+  }, [pricingData, pricingDepartmentFilter, pricingFormulaFilter]);
 
   const filteredPricingData = useMemo(() => {
-    let data = pricingData;
+    let data = pricingScopeData;
     if (pricingSearch) {
-      data = data.filter(item => 
-        matchPersianString(item.product.name, pricingSearch) || 
-        matchPersianString(item.product.code, pricingSearch)
+      data = data.filter(item =>
+        matchPersianString(item.product.name, pricingSearch) ||
+        matchPersianString(item.product.code, pricingSearch) ||
+        matchPersianString(item.product.accountId || '', pricingSearch)
       );
     }
     if (pricingFilterMode === 'approved') {
@@ -4004,13 +4081,75 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         return approvedVal > 0;
       });
     } else if (pricingFilterMode === 'hasCost') {
-      data = data.filter(item => 
-        item.costPrice > 0 && 
-        formulas.some(f => doesFormulaMatchProduct(f.productId, item.product) && f.ingredients.length > 0)
-      );
+      data = data.filter(item => item.costPrice > 0 && item.hasFormula);
     }
     return data;
-  }, [pricingData, pricingSearch, pricingFilterMode, approvedPrices, formulas]);
+  }, [pricingScopeData, pricingSearch, pricingFilterMode, approvedPrices]);
+
+  const groupedPricingData = useMemo(() => {
+    const groupsMap = new Map<
+      string,
+      {
+        departmentId: string;
+        departmentName: string;
+        margin: number;
+        items: typeof filteredPricingData;
+        withFormulaCount: number;
+        withoutFormulaCount: number;
+        avgActualMargin: number;
+        actualMarginSampleCount: number;
+      }
+    >();
+
+    const ensureGroup = (deptId: string, deptName: string, margin: number) => {
+      let g = groupsMap.get(deptId);
+      if (!g) {
+        g = {
+          departmentId: deptId,
+          departmentName: deptName,
+          margin,
+          items: [],
+          withFormulaCount: 0,
+          withoutFormulaCount: 0,
+          avgActualMargin: 0,
+          actualMarginSampleCount: 0,
+        };
+        groupsMap.set(deptId, g);
+      }
+      return g;
+    };
+
+    // Preserve canonical department order
+    departments.forEach(d => {
+      const hasItems = filteredPricingData.some(it => it.departmentId === d.id);
+      if (hasItems) {
+        ensureGroup(d.id, d.name, deptMargins[d.id] ?? 20);
+      }
+    });
+
+    filteredPricingData.forEach(item => {
+      const key = item.departmentId || UNASSIGNED_DEPT_ID;
+      const g = ensureGroup(
+        key,
+        key === UNASSIGNED_DEPT_ID ? 'تخصیص‌نیافته (بدون دپارتمان)' : item.categoryName,
+        item.margin
+      );
+      g.items.push(item);
+      if (item.hasFormula) g.withFormulaCount += 1;
+      else g.withoutFormulaCount += 1;
+      const activePrice = approvedPrices[item.product.id] ?? item.product.salePrice ?? 0;
+      if (activePrice > 0) {
+        const m = ((activePrice - item.costPrice) / activePrice) * 100;
+        g.avgActualMargin += m;
+        g.actualMarginSampleCount += 1;
+      }
+    });
+
+    return Array.from(groupsMap.values()).map(g => ({
+      ...g,
+      avgActualMargin: g.actualMarginSampleCount > 0 ? g.avgActualMargin / g.actualMarginSampleCount : 0,
+    }));
+  }, [filteredPricingData, departments, deptMargins, approvedPrices]);
 
   const {
     departmentCostAllocationPivot,
@@ -4187,11 +4326,24 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       newSalesRevenue += simulatedRevenue;
       newSalesCOGS += simulatedCOGS;
 
+      const refProdForMeta = currentProd || prevProd;
+      const pDeptId = resolveProductDepartmentId(refProdForMeta.categoryId);
+      const dept = pDeptId !== UNASSIGNED_DEPT_ID ? departments.find(d => d.id === pDeptId) : undefined;
+      const deptName = dept
+        ? dept.name
+        : 'تخصیص‌نیافته (بدون دپارتمان)';
+      const meta = currentProd ? productFormulaMetaMap[currentProd.id] : undefined;
+      const activeRec = meta?.activeRecipe;
+      const hasFormula = Boolean(meta?.hasFormula || (activeRec && hasMultiStageConfig(activeRec)));
+
       itemsSimulated.push({
         code: prevProd.code,
         accountId: prevProd.accountId,
         name: prevProd.name,
         unit: prevProd.unit,
+        departmentId: pDeptId,
+        departmentName: deptName,
+        hasFormula,
         qtySold: qty,
         oldSalePrice: prevProd.salePrice,
         oldRevenue: oldRev,
@@ -4221,7 +4373,106 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       profitDifference,
       items: itemsSimulated
     };
-  }, [previousPeriodInfo, db.productSales, db.products, periodProducts, approvedPrices, fullCalculatedCOGSMap]);
+  }, [previousPeriodInfo, db.productSales, db.products, periodProducts, approvedPrices, fullCalculatedCOGSMap, resolveProductDepartmentId, departments, productFormulaMetaMap]);
+
+  // Filtered profitability simulation respecting department + formula separation
+  const filteredPrevPeriodSimulation = useMemo(() => {
+    if (!prevPeriodSimulation.hasData) {
+      return {
+        ...prevPeriodSimulation,
+        departmentBreakdown: [] as Array<{
+          departmentId: string;
+          departmentName: string;
+          count: number;
+          withFormulaCount: number;
+          oldRevenue: number;
+          newRevenue: number;
+          oldProfit: number;
+          newProfit: number;
+          profitDifference: number;
+        }>,
+      };
+    }
+
+    let items = prevPeriodSimulation.items;
+    if (pricingDepartmentFilter !== 'all') {
+      items = items.filter((it: any) => it.departmentId === pricingDepartmentFilter);
+    }
+    if (pricingFormulaFilter === 'with_formula') {
+      items = items.filter((it: any) => it.hasFormula);
+    } else if (pricingFormulaFilter === 'without_formula') {
+      items = items.filter((it: any) => !it.hasFormula);
+    }
+
+    let totalQtySold = 0;
+    let oldSalesRevenue = 0;
+    let oldSalesCOGS = 0;
+    let oldProfit = 0;
+    let newSalesRevenue = 0;
+    let newSalesCOGS = 0;
+    let newProfit = 0;
+
+    const deptMap = new Map<string, {
+      departmentId: string;
+      departmentName: string;
+      count: number;
+      withFormulaCount: number;
+      oldRevenue: number;
+      newRevenue: number;
+      oldProfit: number;
+      newProfit: number;
+      profitDifference: number;
+    }>();
+
+    items.forEach((it: any) => {
+      totalQtySold += Number(it.qtySold) || 0;
+      oldSalesRevenue += Number(it.oldRevenue) || 0;
+      oldProfit += Number(it.oldProfit) || 0;
+      newSalesRevenue += Number(it.newRevenue) || 0;
+      newSalesCOGS += Number(it.newCOGS) || 0;
+      newProfit += Number(it.newProfit) || 0;
+      oldSalesCOGS += (Number(it.oldRevenue) || 0) - (Number(it.oldProfit) || 0);
+
+      const dKey = it.departmentId || UNASSIGNED_DEPT_ID;
+      let grp = deptMap.get(dKey);
+      if (!grp) {
+        grp = {
+          departmentId: dKey,
+          departmentName: it.departmentName || 'تخصیص‌نیافته (بدون دپارتمان)',
+          count: 0,
+          withFormulaCount: 0,
+          oldRevenue: 0,
+          newRevenue: 0,
+          oldProfit: 0,
+          newProfit: 0,
+          profitDifference: 0,
+        };
+        deptMap.set(dKey, grp);
+      }
+      grp.count += 1;
+      if (it.hasFormula) grp.withFormulaCount += 1;
+      grp.oldRevenue += Number(it.oldRevenue) || 0;
+      grp.newRevenue += Number(it.newRevenue) || 0;
+      grp.oldProfit += Number(it.oldProfit) || 0;
+      grp.newProfit += Number(it.newProfit) || 0;
+      grp.profitDifference = grp.newProfit - grp.oldProfit;
+    });
+
+    return {
+      hasData: prevPeriodSimulation.hasData,
+      prevPeriodName: prevPeriodSimulation.prevPeriodName,
+      totalQtySold,
+      oldSalesRevenue,
+      oldSalesCOGS,
+      oldProfit,
+      newSalesRevenue,
+      newSalesCOGS,
+      newProfit,
+      profitDifference: newProfit - oldProfit,
+      items,
+      departmentBreakdown: Array.from(deptMap.values()),
+    };
+  }, [prevPeriodSimulation, pricingDepartmentFilter, pricingFormulaFilter]);
 
   const handleSavePricesToDb = () => {
     const nowIso = new Date().toISOString();
@@ -10053,31 +10304,140 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 <code className="mx-2 bg-slate-900 px-1.5 py-0.5 rounded font-mono text-indigo-300">قیمت فروش پیشنهادی = قیمت تمام شده / (۱ - درصد سود)</code>. این بدین معنی است که سود حاصل از هر فروش دقیقاً سهم درصد دلخواه شما از کل نقدینگی فروش نهایی خواهد بود.
               </div>
             </div>
+
+            {/* Unified Department & Formula Separation Bar (controls both Simulator & Pricing Table) */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-900/70 p-3.5 rounded-2xl border border-slate-800">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-black text-slate-300 flex items-center gap-1.5">
+                  <Building className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>تفکیک دپارتمان:</span>
+                </span>
+                <select
+                  value={pricingDepartmentFilter}
+                  onChange={(e) => setPricingDepartmentFilter(e.target.value)}
+                  className="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-slate-100 outline-none focus:border-indigo-500 cursor-pointer"
+                >
+                  <option value="all">همه دپارتمان‌ها ({toPersianDigits(pricingData.length)})</option>
+                  {pricingDeptFilterOptions.map(opt => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name} ({toPersianDigits(opt.count)})
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setPricingGroupByDepartment(prev => !prev)}
+                  className={`h-9 px-3 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                    pricingGroupByDepartment
+                      ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>گروه‌بندی دپارتمانی</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-black text-slate-300">تفکیک فرمول:</span>
+                <div className="inline-flex bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPricingFormulaFilter('all')}
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
+                      pricingFormulaFilter === 'all'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    همه ({toPersianDigits(pricingDepartmentFilter === 'all' ? pricingData.length : pricingData.filter(i => i.departmentId === pricingDepartmentFilter).length)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPricingFormulaFilter('with_formula')}
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
+                      pricingFormulaFilter === 'with_formula'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    دارای فرمول ({toPersianDigits((pricingDepartmentFilter === 'all' ? pricingData : pricingData.filter(i => i.departmentId === pricingDepartmentFilter)).filter(i => i.hasFormula).length)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPricingFormulaFilter('without_formula')}
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
+                      pricingFormulaFilter === 'without_formula'
+                        ? 'bg-amber-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    فاقد فرمول ({toPersianDigits((pricingDepartmentFilter === 'all' ? pricingData : pricingData.filter(i => i.departmentId === pricingDepartmentFilter)).filter(i => !i.hasFormula).length)})
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Grid of Department targets and Profitability simulation inside previous period sales volume */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             
-            {/* 1. Department margins targets manager (4 cols) */}
+            {/* 1. Department margins targets manager (5 cols) */}
             <div className="lg:col-span-5 bg-slate-950 p-5 rounded-3xl border border-slate-800 space-y-4">
-              <div className="border-b border-slate-900 pb-3">
-                <h4 className="text-xs font-black text-white flex items-center gap-1.5">
-                  <Building className="h-4 w-4 text-emerald-400" />
-                  تعیین درصد سود هدف دپارتمان‌ها (گروه فرآورده‌ها)
-                </h4>
-                <p className="text-[10px] text-slate-500 mt-1">نرخ سود ترجیحی حاصل از فروش کالاها به تفکیک رده کارگاهی</p>
+              <div className="border-b border-slate-900 pb-3 flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black text-white flex items-center gap-1.5">
+                    <Building className="h-4 w-4 text-emerald-400" />
+                    تعیین درصد سود هدف دپارتمان‌ها (گروه فرآورده‌ها)
+                  </h4>
+                  <p className="text-[10px] text-slate-500 mt-1">برای فیلتر سریع شبیه‌ساز و جدول قیمت‌گذاری، روی نام دپارتمان کلیک کنید</p>
+                </div>
+                {pricingDepartmentFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setPricingDepartmentFilter('all')}
+                    className="text-[10px] font-bold text-indigo-400 hover:text-indigo-300 cursor-pointer whitespace-nowrap"
+                  >
+                    نمایش همه
+                  </button>
+                )}
               </div>
 
-              <div className="space-y-3 max-h-[300px] overflow-y-auto pr-1">
+              <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
                 {departments.length === 0 ? (
                   <div className="text-xs text-slate-500 italic py-4 text-center">هیچ دپارتمان یا دسته‌بندی فعالی ثبت نشده است.</div>
                 ) : (
                   departments.map(dept => {
                     const currentMargin = deptMargins[dept.id] ?? 20;
+                    const stat = pricingDepartmentStats[dept.id];
+                    const isSelected = pricingDepartmentFilter === dept.id;
                     return (
-                      <div key={dept.id} className="flex items-center justify-between p-3 bg-slate-900/60 border border-slate-800 rounded-2xl hover:border-slate-800 transition-all">
-                        <span className="text-xs font-bold text-slate-300">{dept.name}</span>
-                        <div className="flex items-center gap-2">
+                      <div
+                        key={dept.id}
+                        className={`flex items-center justify-between gap-2 p-3 border rounded-2xl transition-all ${
+                          isSelected
+                            ? 'bg-indigo-950/35 border-indigo-500/60 ring-1 ring-indigo-500/30'
+                            : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setPricingDepartmentFilter(prev => (prev === dept.id ? 'all' : dept.id))}
+                          className="text-right flex-1 min-w-0 cursor-pointer"
+                        >
+                          <span className="text-xs font-bold text-slate-100 block truncate">{dept.name}</span>
+                          {stat && (
+                            <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">
+                              {toPersianDigits(stat.total)} کالا ·{' '}
+                              <span className="text-emerald-400">{toPersianDigits(stat.withFormula)} دارای فرمول</span>
+                              {stat.withoutFormula > 0 && (
+                                <span className="text-amber-400"> · {toPersianDigits(stat.withoutFormula)} فاقد فرمول</span>
+                              )}
+                            </span>
+                          )}
+                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
                           <input
                             type="number"
                             min="0"
@@ -10086,7 +10446,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             value={currentMargin}
                             onChange={(e) => handleDeptMarginChange(dept.id, Math.min(99, Math.max(0, parseInt(e.target.value) || 0)))}
                           />
-                          <span className="text-xs text-slate-500 font-bold">% حاشیه سود</span>
+                          <span className="text-[11px] text-slate-500 font-bold">% حاشیه سود</span>
                         </div>
                       </div>
                     );
@@ -10112,75 +10472,108 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 )}
               </div>
 
-              {!prevPeriodSimulation.hasData ? (
+              {!filteredPrevPeriodSimulation.hasData ? (
                 <div className="flex flex-col items-center justify-center p-8 text-center space-y-2">
                   <AlertCircle className="h-8 w-8 text-slate-500/80" />
                   <p className="text-xs text-slate-500">هیچ سابقه فاکتور یا دوره موازی قبلی برای شبیه‌سازی آماری حجم فروش یافت نشد.</p>
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {/* Stats Grid */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {/* Stats Grid (reflects active department + formula filter) */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 tabular-nums">
                     <div className="bg-slate-900 p-3 rounded-2xl border border-slate-800 text-center font-mono space-y-1">
                       <span className="text-[10px] text-slate-500 font-sans block">سودآوری واقعی دوره گذشته</span>
-                      <strong className="text-xs text-slate-300 font-extrabold block">{formatWithCommas(Math.round(prevPeriodSimulation.oldProfit * 100) / 100)} ریال</strong>
-                      <span className="text-[9px] text-slate-500 font-sans block">فروش: {formatWithCommas(Math.round(prevPeriodSimulation.oldSalesRevenue * 100) / 100)} ریال</span>
+                      <strong className="text-xs text-slate-300 font-extrabold block">{formatWithCommas(Math.round(filteredPrevPeriodSimulation.oldProfit * 100) / 100)} ریال</strong>
+                      <span className="text-[9px] text-slate-500 font-sans block">فروش: {formatWithCommas(Math.round(filteredPrevPeriodSimulation.oldSalesRevenue * 100) / 100)} ریال</span>
                     </div>
 
                     <div className="bg-slate-900 p-3 rounded-2xl border border-indigo-950/60 ring-1 ring-indigo-500/10 text-center font-mono space-y-1">
                       <span className="text-[10px] text-indigo-300 font-sans block">سود شبیه‌سازی شده جدید</span>
-                      <strong className="text-xs text-indigo-400 font-black block">{formatWithCommas(Math.round(prevPeriodSimulation.newProfit * 100) / 100)} ریال</strong>
-                      <span className="text-[9px] text-slate-500 font-sans block">درآمد فرضی: {formatWithCommas(Math.round(prevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</span>
+                      <strong className="text-xs text-indigo-400 font-black block">{formatWithCommas(Math.round(filteredPrevPeriodSimulation.newProfit * 100) / 100)} ریال</strong>
+                      <span className="text-[9px] text-slate-500 font-sans block">درآمد فرضی: {formatWithCommas(Math.round(filteredPrevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</span>
                     </div>
 
                     <div className={`p-3 rounded-2xl border text-center font-mono flex flex-col justify-center space-y-1 ${
-                      prevPeriodSimulation.profitDifference >= 0 
+                      filteredPrevPeriodSimulation.profitDifference >= 0 
                         ? 'bg-emerald-950/15 border-emerald-900/30 text-emerald-400 ring-1 ring-emerald-500/15' 
                         : 'bg-rose-950/15 border-rose-900/30 text-rose-400 ring-1 ring-rose-500/15'
                     }`}>
                       <span className="text-[10px] text-slate-400 font-sans block">پیش‌بینی رشد سود ناخالص</span>
                       <strong className="text-xs font-black flex items-center justify-center gap-1">
-                        {prevPeriodSimulation.profitDifference >= 0 ? '+' : ''}{formatWithCommas(Math.round(prevPeriodSimulation.profitDifference * 100) / 100)}
+                        {filteredPrevPeriodSimulation.profitDifference >= 0 ? '+' : ''}{formatWithCommas(Math.round(filteredPrevPeriodSimulation.profitDifference * 100) / 100)}
                       </strong>
-                      <span className="text-[8px] font-sans block text-slate-500">مجموعه کل کارگاهی و ساخت</span>
+                      <span className="text-[8px] font-sans block text-slate-500">
+                        {pricingDepartmentFilter === 'all' ? 'مجموعه انتخاب‌شده' : (pricingDepartmentStats[pricingDepartmentFilter]?.name || '')}
+                        {pricingFormulaFilter === 'with_formula' ? ' • دارای فرمول' : pricingFormulaFilter === 'without_formula' ? ' • فاقد فرمول' : ''}
+                      </span>
                     </div>
                   </div>
 
                   {/* Profitability progress bar comparison */}
                   <div className="p-3.5 bg-slate-900/50 rounded-2xl border border-slate-800 space-y-2">
                     <div className="flex justify-between text-[11px] font-black text-slate-300">
-                      <span>مقایسه نرخ حاشیه سود کل مجموعه:</span>
+                      <span>مقایسه نرخ حاشیه سود:</span>
                       <div className="flex gap-4">
-                        <span className="text-slate-400">نرخ واقعی قبل: <strong className="text-slate-300 font-mono">{(prevPeriodSimulation.oldSalesRevenue > 0 ? (prevPeriodSimulation.oldProfit / prevPeriodSimulation.oldSalesRevenue * 100) : 0).toFixed(2)}%</strong></span>
-                        <span className="text-indigo-400">نرخ فرضی نوین: <strong className="font-mono">{(prevPeriodSimulation.newSalesRevenue > 0 ? (prevPeriodSimulation.newProfit / prevPeriodSimulation.newSalesRevenue * 100) : 0).toFixed(2)}%</strong></span>
+                        <span className="text-slate-400">نرخ واقعی قبل: <strong className="text-slate-300 font-mono">{(filteredPrevPeriodSimulation.oldSalesRevenue > 0 ? (filteredPrevPeriodSimulation.oldProfit / filteredPrevPeriodSimulation.oldSalesRevenue * 100) : 0).toFixed(2)}%</strong></span>
+                        <span className="text-indigo-400">نرخ فرضی نوین: <strong className="font-mono">{(filteredPrevPeriodSimulation.newSalesRevenue > 0 ? (filteredPrevPeriodSimulation.newProfit / filteredPrevPeriodSimulation.newSalesRevenue * 100) : 0).toFixed(2)}%</strong></span>
                       </div>
                     </div>
                     
                     <div className="w-full bg-slate-950 h-3 rounded-full overflow-hidden flex gap-0.5 p-0.5 border border-slate-800">
-                      {/* Past */}
                       <div 
                         title="سابقه سود درصد کل"
                         className="bg-slate-700 h-full rounded-l-full transition-all" 
-                        style={{ width: `${Math.max(2, Math.min(100, prevPeriodSimulation.oldSalesRevenue > 0 ? (prevPeriodSimulation.oldProfit / prevPeriodSimulation.oldSalesRevenue * 100) : 0))}%` }} 
+                        style={{ width: `${Math.max(2, Math.min(100, filteredPrevPeriodSimulation.oldSalesRevenue > 0 ? (filteredPrevPeriodSimulation.oldProfit / filteredPrevPeriodSimulation.oldSalesRevenue * 100) : 0))}%` }} 
                       />
-                      {/* Improvement or drop */}
                       <div 
                         title="اختلاف سود و فرآوری"
-                        className={`h-full rounded-r-full transition-all ${prevPeriodSimulation.profitDifference >= 0 ? 'bg-indigo-500' : 'bg-rose-700'}`} 
-                        style={{ width: `${Math.max(2, Math.min(100, Math.abs(prevPeriodSimulation.newProfit - prevPeriodSimulation.oldProfit) / (prevPeriodSimulation.oldSalesRevenue || 1) * 105))}%` }} 
+                        className={`h-full rounded-r-full transition-all ${filteredPrevPeriodSimulation.profitDifference >= 0 ? 'bg-indigo-500' : 'bg-rose-700'}`} 
+                        style={{ width: `${Math.max(2, Math.min(100, Math.abs(filteredPrevPeriodSimulation.newProfit - filteredPrevPeriodSimulation.oldProfit) / (filteredPrevPeriodSimulation.oldSalesRevenue || 1) * 105))}%` }} 
                       />
                     </div>
-                    <span className="text-[9px] text-slate-500 block leading-relaxed font-sans">شبیه‌سازی بر اساس کاتالوگ فروش فرآورده در ماه گذشته به میزان {toPersianDigits(prevPeriodSimulation.items.length)} ردیف کالای فروش‌رفته فعال تطبیق داده شده است.</span>
+                    <span className="text-[9px] text-slate-500 block leading-relaxed font-sans">شبیه‌سازی بر اساس کاتالوگ فروش دوره گذشته شامل {toPersianDigits(filteredPrevPeriodSimulation.items.length)} ردیف کالای منطبق با فیلتر فعال.</span>
                   </div>
+
+                  {/* Per-department simulation breakdown strip */}
+                  {pricingGroupByDepartment && filteredPrevPeriodSimulation.departmentBreakdown.length > 1 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2 tabular-nums">
+                      {filteredPrevPeriodSimulation.departmentBreakdown.map((dg: any) => (
+                        <button
+                          key={dg.departmentId}
+                          type="button"
+                          onClick={() => setPricingDepartmentFilter(prev => (prev === dg.departmentId ? 'all' : dg.departmentId))}
+                          className="text-right p-2.5 rounded-xl bg-slate-900/70 hover:bg-slate-900 border border-slate-800 hover:border-indigo-500/40 transition-colors cursor-pointer space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-black text-slate-200 truncate">{dg.departmentName}</span>
+                            <span className="text-[9.5px] text-slate-500 shrink-0">{toPersianDigits(dg.count)} کالا</span>
+                          </div>
+                          <div className="flex justify-between text-[10px]">
+                            <span className="text-slate-400">سود جدید:</span>
+                            <span className={dg.newProfit >= 0 ? 'text-indigo-400 font-bold' : 'text-rose-400 font-bold'}>
+                              {formatWithCommas(Math.round(dg.newProfit))}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-[10px]">
+                            <span className="text-slate-400">تغییر نسبت به قبل:</span>
+                            <span className={dg.profitDifference >= 0 ? 'text-emerald-400 font-black' : 'text-rose-400 font-black'}>
+                              {dg.profitDifference >= 0 ? '+' : ''}{formatWithCommas(Math.round(dg.profitDifference))}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Detailed Simulated Products Table */}
                   <div className="pt-4 border-t border-slate-900 space-y-3">
-                    <h5 className="text-[11px] font-black text-slate-300">جزئیات شبیه‌سازی سودآوری بر تک‌تک محصولات (شامل سرجمع و مقایسه با سود/زیان قبلی)</h5>
+                    <h5 className="text-[11px] font-black text-slate-300">جزئیات شبیه‌سازی سودآوری بر تک‌تک محصولات (شامل تفکیک دپارتمان و وضعیت فرمول)</h5>
                     <div className="border border-slate-800 rounded-2xl bg-slate-900/50 max-h-[300px] overflow-auto">
                       <table className="min-w-full text-right text-[10.5px]">
                         <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
                             <th className="px-3 py-2 text-slate-300">نام فرآورده</th>
+                            <th className="px-3 py-2 text-center text-slate-300">دپارتمان</th>
                             <th className="px-3 py-2 text-center text-slate-300">تعداد فروش</th>
                             <th className="px-3 py-2 text-center text-slate-300">قیمت مصوب جدید</th>
                             <th className="px-3 py-2 text-center text-slate-300">درآمد جدید</th>
@@ -10190,46 +10583,64 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800 font-medium">
-                          {prevPeriodSimulation.items.map((item: any, idx: number) => {
-                            const qtyRounded = Math.round(item.qtySold * 100) / 100;
-                            const newSalePriceRounded = Math.round(item.newSalePrice * 100) / 100;
-                            const newRevenueRounded = Math.round(item.newRevenue * 100) / 100;
-                            const oldProfitRounded = Math.round(item.oldProfit * 100) / 100;
-                            const newProfitRounded = Math.round(item.newProfit * 100) / 100;
-                            const diffRounded = Math.round((item.newProfit - item.oldProfit) * 100) / 100;
-                            return (
-                              <tr key={`${item.code || item.name}-${idx}`} className="hover:bg-slate-900/40 transition-colors">
-                                <td className="px-3 py-2 text-white font-bold">{item.name}</td>
-                                <td className="px-3 py-2 text-center font-mono text-slate-300">{formatWithCommas(qtyRounded)}</td>
-                                <td className="px-3 py-2 text-center font-mono text-zinc-300">{formatWithCommas(newSalePriceRounded)} ریال</td>
-                                <td className="px-3 py-2 text-center font-mono text-slate-400">{formatWithCommas(newRevenueRounded)} ریال</td>
-                                <td className={`px-3 py-2 text-center font-mono ${oldProfitRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                  {formatWithCommas(oldProfitRounded)} ریال
-                                </td>
-                                <td className={`px-3 py-2 text-center font-mono ${newProfitRounded >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
-                                  {formatWithCommas(newProfitRounded)} ریال
-                                </td>
-                                <td className={`px-3 py-2 text-left font-mono font-black ${diffRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                  {diffRounded >= 0 ? '+' : ''}{formatWithCommas(diffRounded)} ریال
-                                </td>
-                              </tr>
-                            );
-                          })}
+                          {filteredPrevPeriodSimulation.items.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="px-3 py-6 text-center text-slate-500 italic">
+                                هیچ کالای فروش‌رفته‌ای در دوره قبل مطابق فیلتر انتخاب‌شده یافت نشد.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredPrevPeriodSimulation.items.map((item: any, idx: number) => {
+                              const qtyRounded = Math.round(item.qtySold * 100) / 100;
+                              const newSalePriceRounded = Math.round(item.newSalePrice * 100) / 100;
+                              const newRevenueRounded = Math.round(item.newRevenue * 100) / 100;
+                              const oldProfitRounded = Math.round(item.oldProfit * 100) / 100;
+                              const newProfitRounded = Math.round(item.newProfit * 100) / 100;
+                              const diffRounded = Math.round((item.newProfit - item.oldProfit) * 100) / 100;
+                              return (
+                                <tr key={`${item.code || item.name}-${idx}`} className="hover:bg-slate-900/40 transition-colors">
+                                  <td className="px-3 py-2 text-white font-bold">
+                                    <span>{item.name}</span>
+                                    <span className={`mr-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                                      item.hasFormula
+                                        ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-800/60'
+                                        : 'bg-amber-950/40 text-amber-400 border border-amber-800/50'
+                                    }`}>
+                                      {item.hasFormula ? 'دارای فرمول' : 'فاقد فرمول'}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-2 text-center text-slate-400">{item.departmentName}</td>
+                                  <td className="px-3 py-2 text-center font-mono text-slate-300">{formatWithCommas(qtyRounded)}</td>
+                                  <td className="px-3 py-2 text-center font-mono text-zinc-300">{formatWithCommas(newSalePriceRounded)} ریال</td>
+                                  <td className="px-3 py-2 text-center font-mono text-slate-400">{formatWithCommas(newRevenueRounded)} ریال</td>
+                                  <td className={`px-3 py-2 text-center font-mono ${oldProfitRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {formatWithCommas(oldProfitRounded)} ریال
+                                  </td>
+                                  <td className={`px-3 py-2 text-center font-mono ${newProfitRounded >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
+                                    {formatWithCommas(newProfitRounded)} ریال
+                                  </td>
+                                  <td className={`px-3 py-2 text-left font-mono font-black ${diffRounded >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {diffRounded >= 0 ? '+' : ''}{formatWithCommas(diffRounded)} ریال
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
                         </tbody>
                         <tfoot className="bg-slate-950/90 font-black border-t border-slate-800 sticky bottom-0 z-10 text-slate-200 text-xs">
                           <tr>
-                            <td className="px-3 py-2.5 font-extrabold text-slate-300">سرجمع شبیه‌سازی:</td>
-                            <td className="px-3 py-2.5 text-center font-mono text-slate-300">{formatWithCommas(Math.round(prevPeriodSimulation.totalQtySold * 100) / 100)}</td>
+                            <td colSpan={2} className="px-3 py-2.5 font-extrabold text-slate-300">سرجمع شبیه‌سازی:</td>
+                            <td className="px-3 py-2.5 text-center font-mono text-slate-300">{formatWithCommas(Math.round(filteredPrevPeriodSimulation.totalQtySold * 100) / 100)}</td>
                             <td className="px-3 py-2.5 text-center text-slate-500 font-sans">-</td>
-                            <td className="px-3 py-2.5 text-center font-mono text-indigo-300">{formatWithCommas(Math.round(prevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</td>
-                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.oldProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                              {formatWithCommas(Math.round(prevPeriodSimulation.oldProfit * 100) / 100)} ریال
+                            <td className="px-3 py-2.5 text-center font-mono text-indigo-300">{formatWithCommas(Math.round(filteredPrevPeriodSimulation.newSalesRevenue * 100) / 100)} ریال</td>
+                            <td className={`px-3 py-2.5 text-center font-mono ${filteredPrevPeriodSimulation.oldProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {formatWithCommas(Math.round(filteredPrevPeriodSimulation.oldProfit * 100) / 100)} ریال
                             </td>
-                            <td className={`px-3 py-2.5 text-center font-mono ${prevPeriodSimulation.newProfit >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
-                              {formatWithCommas(Math.round(prevPeriodSimulation.newProfit * 100) / 100)} ریال
+                            <td className={`px-3 py-2.5 text-center font-mono ${filteredPrevPeriodSimulation.newProfit >= 0 ? 'text-indigo-400' : 'text-rose-400'}`}>
+                              {formatWithCommas(Math.round(filteredPrevPeriodSimulation.newProfit * 100) / 100)} ریال
                             </td>
-                            <td className={`px-3 py-2.5 text-left font-mono font-black ${prevPeriodSimulation.profitDifference >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                              {prevPeriodSimulation.profitDifference >= 0 ? '+' : ''}{formatWithCommas(Math.round(prevPeriodSimulation.profitDifference * 100) / 100)} ریال
+                            <td className={`px-3 py-2.5 text-left font-mono font-black ${filteredPrevPeriodSimulation.profitDifference >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {filteredPrevPeriodSimulation.profitDifference >= 0 ? '+' : ''}{formatWithCommas(Math.round(filteredPrevPeriodSimulation.profitDifference * 100) / 100)} ریال
                             </td>
                           </tr>
                         </tfoot>
@@ -10275,29 +10686,29 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[10px] text-slate-400 font-bold ml-1">فیلتر نمایش:</span>
+                <span className="text-[10px] text-slate-400 font-bold ml-1">فیلتر وضعیت:</span>
                 <div className="flex bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
                   <button
                     type="button"
                     onClick={() => setPricingFilterMode('all')}
-                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
                       pricingFilterMode === 'all' 
                         ? 'bg-rose-600 text-white' 
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    کل فرآورده‌ها ({toPersianDigits(pricingData.length)})
+                    همه در این فیلتر ({toPersianDigits(pricingScopeData.length)})
                   </button>
                   <button
                     type="button"
                     onClick={() => setPricingFilterMode('approved')}
-                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
                       pricingFilterMode === 'approved' 
                         ? 'bg-rose-600 text-white' 
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    فقط قیمت‌های تایید شده ({toPersianDigits(pricingData.filter(item => {
+                    فقط قیمت‌های تایید شده ({toPersianDigits(pricingScopeData.filter(item => {
                       const approvedVal = approvedPrices[item.product.id] || item.product.approvedPrice || 0;
                       return approvedVal > 0;
                     }).length)})
@@ -10305,22 +10716,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                   <button
                     type="button"
                     onClick={() => setPricingFilterMode('hasCost')}
-                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
+                    className={`px-3 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
                       pricingFilterMode === 'hasCost' 
                         ? 'bg-rose-600 text-white' 
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    فقط دارای بهای تمام شده ({toPersianDigits(pricingData.filter(item => 
-                      item.costPrice > 0 && 
-                      formulas.some(f => doesFormulaMatchProduct(f.productId, item.product) && f.ingredients.length > 0)
-                    ).length)})
+                    دارای بهای تمام شده و فرمول ({toPersianDigits(pricingScopeData.filter(item => item.costPrice > 0 && item.hasFormula).length)})
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Table data */}
+            {/* Table data (optionally grouped by department) */}
             <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950 overflow-x-auto">
               <table className="min-w-full text-right text-xs">
                 <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 text-[10px] font-bold">
@@ -10342,79 +10750,135 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       <td colSpan={9} className="px-4 py-8 text-center text-slate-500 italic">هیچ موردی منطبق بر فیلتر جستجو یا معیارهای گزینش شما یافت نشد.</td>
                     </tr>
                   ) : (
-                    filteredPricingData.map((item) => {
-                      const currentApprovedPrice = approvedPrices[item.product.id] ?? item.product.salePrice ?? 0;
-                      const achievementMargin = currentApprovedPrice > 0 
-                        ? ((currentApprovedPrice - item.costPrice) / currentApprovedPrice * 100) 
-                        : 0;
+                    (pricingGroupByDepartment
+                      ? groupedPricingData
+                      : [{
+                          departmentId: '__flat__',
+                          departmentName: '',
+                          margin: 0,
+                          items: filteredPricingData,
+                          withFormulaCount: 0,
+                          withoutFormulaCount: 0,
+                          avgActualMargin: 0,
+                          actualMarginSampleCount: 0,
+                        }]
+                    ).map(group => (
+                      <React.Fragment key={group.departmentId}>
+                        {pricingGroupByDepartment && (
+                          <tr className="bg-slate-900/90 border-t border-b border-slate-700/80">
+                            <td colSpan={9} className="px-4 py-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                                <div className="flex items-center gap-2">
+                                  <Building className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                  <span className="font-black text-white">{group.departmentName}</span>
+                                  <span className="text-slate-400">({toPersianDigits(group.items.length)} کالا)</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 text-[10px] font-bold">
+                                    {toPersianDigits(group.withFormulaCount)} دارای فرمول
+                                  </span>
+                                  {group.withoutFormulaCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-950/50 border border-amber-800/50 text-amber-300 text-[10px] font-bold">
+                                      {toPersianDigits(group.withoutFormulaCount)} فاقد فرمول
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-3 text-[10.5px]">
+                                  <span className="text-emerald-400 font-bold">
+                                    سود هدف: {toPersianDigits(group.margin)}٪
+                                  </span>
+                                  {group.actualMarginSampleCount > 0 && (
+                                    <span className="text-slate-300">
+                                      میانگین سود مصوب فعلی: <strong className="font-mono text-indigo-300">{toPersianDigits(group.avgActualMargin.toFixed(1))}٪</strong>
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                        {group.items.map((item) => {
+                          const currentApprovedPrice = approvedPrices[item.product.id] ?? item.product.salePrice ?? 0;
+                          const achievementMargin = currentApprovedPrice > 0 
+                            ? ((currentApprovedPrice - item.costPrice) / currentApprovedPrice * 100) 
+                            : 0;
+                          const isMarginMet = achievementMargin >= item.margin - 0.5;
 
-                      // Check correctness vs target margin
-                      const isMarginMet = achievementMargin >= item.margin - 0.5;
+                          return (
+                            <tr key={item.product.id} className="hover:bg-slate-900/40 transition-colors font-medium">
+                              <td className="px-4 py-3.5 font-mono text-slate-500 font-bold text-[10px]">{item.product.code}</td>
+                              <td className="px-4 py-3 border-l border-slate-900">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-extrabold text-slate-100">{item.product.name}</span>
+                                  {item.hasFormula ? (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/60">
+                                      {item.hasMultiStage ? 'فرمول چندمرحله‌ای' : 'دارای فرمول'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-950/50 text-amber-300 border border-amber-800/50">
+                                      فاقد فرمول
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[9px] text-slate-500 block">کد معین: {item.product.accountId || 'فاقد کد حسابداری'}</span>
+                              </td>
+                              <td className="px-4 py-2 text-center text-slate-400 font-bold">{item.categoryName}</td>
+                              <td className="px-4 py-2 text-left font-mono font-bold text-slate-300">{formatWithCommas(item.costPrice)}</td>
+                              <td className="px-4 py-3 text-center font-mono text-emerald-400 font-extrabold">{toPersianDigits(item.margin)}%</td>
+                              <td className="px-4 py-2 text-left font-mono font-black text-indigo-400 bg-indigo-950/10">
+                                {formatWithCommas(item.suggestedPrice)}
+                              </td>
+                              <td className="px-4 py-2 text-center font-mono text-slate-400">{formatWithCommas(item.originalPrice)}</td>
+                              
+                              {/* Live Input editable field */}
+                              <td className="px-4 py-2 text-right bg-slate-900/30">
+                                <div className="flex items-center justify-end gap-2">
+                                  <input
+                                    type="text"
+                                    onFocus={handleFocus}
+                                    className="w-28 p-1.5 border border-slate-800 rounded-lg text-xs bg-slate-950 text-white font-mono font-extrabold text-center outline-none focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
+                                    value={formatWithCommas(approvedPrices[item.product.id] ?? 0)}
+                                    onChange={(e) => {
+                                      const parsed = parseNumber(e.target.value);
+                                      setApprovedPrices(prev => ({ ...prev, [item.product.id]: parsed }));
+                                    }}
+                                    onBlur={() => {
+                                      const parsed = approvedPrices[item.product.id] ?? 0;
+                                      const updatedProducts = db.products.map(p => {
+                                        if (p.id === item.product.id) {
+                                          return { ...p, approvedPrice: parsed };
+                                        }
+                                        return p;
+                                      });
+                                      onUpdateDb({
+                                        ...db,
+                                        products: updatedProducts
+                                      });
+                                    }}
+                                  />
+                                  <span className="text-[9px] text-slate-500 font-sans">{item.product.unit}</span>
+                                </div>
+                              </td>
 
-                      return (
-                        <tr key={item.product.id} className="hover:bg-slate-900/40 transition-colors font-medium">
-                          <td className="px-4 py-3.5 font-mono text-slate-500 font-bold text-[10px]">{item.product.code}</td>
-                          <td className="px-4 py-3 border-l border-slate-900">
-                            <span className="font-extrabold text-slate-100 block">{item.product.name}</span>
-                            <span className="text-[9px] text-slate-500 block">کد معین: {item.product.accountId || 'فاقد کد حسابداری'}</span>
-                          </td>
-                          <td className="px-4 py-2 text-center text-slate-400 font-bold">{item.categoryName}</td>
-                          <td className="px-4 py-2 text-left font-mono font-bold text-slate-300">{formatWithCommas(item.costPrice)}</td>
-                          <td className="px-4 py-3 text-center font-mono text-emerald-400 font-extrabold">{toPersianDigits(item.margin)}%</td>
-                          <td className="px-4 py-2 text-left font-mono font-black text-indigo-400 bg-indigo-950/10">
-                            {formatWithCommas(item.suggestedPrice)}
-                          </td>
-                          <td className="px-4 py-2 text-center font-mono text-slate-400">{formatWithCommas(item.originalPrice)}</td>
-                          
-                          {/* Live Input editable field */}
-                          <td className="px-4 py-2 text-right bg-slate-900/30">
-                            <div className="flex items-center justify-end gap-2">
-                              <input
-                                type="text"
-                                onFocus={handleFocus}
-                                className="w-28 p-1.5 border border-slate-800 rounded-lg text-xs bg-slate-950 text-white font-mono font-extrabold text-center outline-none focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
-                                value={formatWithCommas(approvedPrices[item.product.id] ?? 0)}
-                                onChange={(e) => {
-                                  const parsed = parseNumber(e.target.value);
-                                  setApprovedPrices(prev => ({ ...prev, [item.product.id]: parsed }));
-                                }}
-                                onBlur={() => {
-                                  const parsed = approvedPrices[item.product.id] ?? 0;
-                                  const updatedProducts = db.products.map(p => {
-                                    if (p.id === item.product.id) {
-                                      return { ...p, approvedPrice: parsed };
-                                    }
-                                    return p;
-                                  });
-                                  onUpdateDb({
-                                    ...db,
-                                    products: updatedProducts
-                                  });
-                                }}
-                              />
-                              <span className="text-[9px] text-slate-500 font-sans">{item.product.unit}</span>
-                            </div>
-                          </td>
-
-                          {/* Status and Margin indicators only */}
-                          <td className="px-4 py-2 text-center">
-                            <div className="flex items-center justify-center gap-1.5 font-sans">
-                              {currentApprovedPrice > 0 ? (
-                                <span className={`px-2 py-1 rounded text-[10px] font-sans font-extrabold ${
-                                  isMarginMet 
-                                    ? 'bg-emerald-900/20 text-emerald-400 border border-emerald-900/30' 
-                                    : 'bg-rose-900/20 text-rose-400 border border-rose-900/30'
-                                }`} title={`حاشیه سود فرضی فعال: ${achievementMargin.toFixed(0)}%`}>
-                                  {achievementMargin.toFixed(0)}% سود مصوب
-                                </span>
-                              ) : (
-                                <span className="text-[10px] text-slate-500 italic block">منتظر قیمت تایید شده</span>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
+                              {/* Status and Margin indicators only */}
+                              <td className="px-4 py-2 text-center">
+                                <div className="flex items-center justify-center gap-1.5 font-sans">
+                                  {currentApprovedPrice > 0 ? (
+                                    <span className={`px-2 py-1 rounded text-[10px] font-sans font-extrabold ${
+                                      isMarginMet 
+                                        ? 'bg-emerald-900/20 text-emerald-400 border border-emerald-900/30' 
+                                        : 'bg-rose-900/20 text-rose-400 border border-rose-900/30'
+                                    }`} title={`حاشیه سود فرضی فعال: ${achievementMargin.toFixed(0)}%`}>
+                                      {achievementMargin.toFixed(0)}% سود مصوب
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-slate-500 italic block">منتظر قیمت تایید شده</span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </React.Fragment>
+                    ))
                   )}
                 </tbody>
               </table>
