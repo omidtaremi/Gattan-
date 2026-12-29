@@ -8,9 +8,13 @@ import type {
   MaintenanceAsset,
   MaintenanceAssetStatus,
   MaintenanceCriticality,
+  MaintenanceCostType,
   MaintenancePartMovement,
   MaintenancePmCadence,
   MaintenancePmPlan,
+  MaintenancePurchaseRequest,
+  MaintenancePurchaseRequestStatus,
+  MaintenancePurchaseSource,
   MaintenanceRequest,
   MaintenanceRequestStatus,
   MaintenanceSparePart,
@@ -103,6 +107,38 @@ export const PART_MOVEMENT_LABELS: Record<MaintenancePartMovement['type'], strin
   adjustment_in: 'تعدیل افزایشی',
   adjustment_out: 'تعدیل کاهشی',
 };
+
+export const PURCHASE_SOURCE_LABELS: Record<MaintenancePurchaseSource, string> = {
+  petty_cash: 'تنخواه فنی‌کار',
+  personal_reimbursement: 'پرداخت شخصی فنی‌کار (جهت تسویه)',
+  company_procurement: 'خرید تدارکات شرکت',
+};
+
+export const PURCHASE_STATUS_LABELS: Record<MaintenancePurchaseRequestStatus, string> = {
+  requested: 'درخواست‌شده',
+  pending_manager_approval: 'در انتظار تأیید مدیر (عبور از سقف اضطراری)',
+  purchased: 'خریداری‌شده',
+  pending_accounting: 'در صف بررسی مالی حسابداری',
+  accounting_approved: 'تأیید‌شده توسط حسابداری',
+  rejected: 'برگشت‌خورده / نیازمند اصلاح',
+  settled: 'تسویه‌شده / شارژ تنخواه',
+  approved: 'تأیید‌شده',
+  ordered: 'سفارش‌داده‌شده',
+  received: 'تحویل‌گرفته‌شده',
+  cancelled: 'لغوشده',
+};
+
+export const COST_TYPE_LABELS: Record<MaintenanceCostType, string> = {
+  expense: 'هزینه جاری تعمیرات',
+  capital: 'بهسازی / افزایش ارزش دارایی ثابت',
+};
+
+/**
+ * Default emergency direct purchase limit (20,000,000 Rials = 2,000,000 Tomans).
+ * Any direct technician purchase exceeding this amount routes to `pending_manager_approval`
+ * unless explicitly pre-approved by a manager/admin.
+ */
+export const DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL = 20_000_000;
 
 // ============================================================================
 // Pure Period Filter Helper (strictly periodId-scoped)
@@ -470,6 +506,480 @@ export function getLowStockSpareParts(parts: MaintenanceSparePart[]): Maintenanc
   return parts.filter(
     (p) => p.isActive !== false && Number(p.currentStock || 0) <= Number(p.reorderPoint || 0)
   );
+}
+
+// ============================================================================
+// Direct Technician Purchase & Accounting Review Engine (No Auto Vouchers)
+// ============================================================================
+
+export interface RecordDirectPurchaseInput {
+  periodId: string;
+  sparePartId: string;
+  quantity: number;
+  actualAmount: number; // total invoice amount in Rials
+  purchaseSource: MaintenancePurchaseSource;
+  vendorName?: string;
+  invoiceNo?: string;
+  invoiceDate?: string;
+  invoiceImageUrl?: string;
+  partPhotoUrl?: string;
+  workOrderId?: string;
+  departmentId?: string;
+  urgency?: MaintenanceUrgency;
+  reason?: string;
+  notes?: string;
+  consumeImmediately?: boolean;
+  submitForAccounting?: boolean;
+  requestedBy?: string;
+  emergencyLimitRial?: number;
+  preApprovedByManager?: boolean;
+  managerApprovedBy?: string;
+}
+
+export interface RecordDirectPurchaseResult {
+  updatedDb: AppDatabase;
+  purchaseRequest: MaintenancePurchaseRequest;
+  requiresManagerApproval: boolean;
+  inboundMovement?: MaintenancePartMovement;
+  outboundMovement?: MaintenancePartMovement;
+  updatedWorkOrder?: MaintenanceWorkOrder;
+}
+
+/**
+ * Records a direct technician CMMS purchase strictly separate from `Procurement_Orders`.
+ * - If `actualAmount > emergencyLimitRial` and not pre-approved, status becomes
+ *   `pending_manager_approval` and no stock movements are recorded yet.
+ * - If `submitForAccounting` is true, `invoiceImageUrl` is strictly mandatory.
+ * - If `consumeImmediately && workOrderId` is true (and purchase is executed), BOTH inbound
+ *   (`purchase`) AND outbound (`work_order`) movements are recorded atomically so net stock
+ *   stays exact and cost hits the linked work order / asset / department.
+ * - NEVER creates or posts any accounting voucher automatically.
+ */
+export function recordDirectMaintenancePurchase(
+  db: AppDatabase,
+  input: RecordDirectPurchaseInput
+): RecordDirectPurchaseResult {
+  const pid = String(input.periodId || '');
+  const parts = Array.isArray(db.maintenanceSpareParts) ? db.maintenanceSpareParts : [];
+  const part = parts.find((p) => p.id === input.sparePartId && p.periodId === pid);
+  if (!part) {
+    throw new Error('قطعه یدکی انتخاب‌شده در این دوره مالی یافت نشد.');
+  }
+
+  const qty = Math.max(0, Number(input.quantity || 0));
+  if (qty <= 0) {
+    throw new Error('تعداد / مقدار خرید باید بزرگ‌تر از صفر باشد.');
+  }
+
+  const actualAmount = Math.max(0, Math.round(Number(input.actualAmount || 0)));
+  if (actualAmount <= 0) {
+    throw new Error('مبلغ واقعی فاکتور باید بزرگ‌تر از صفر باشد.');
+  }
+
+  const emergencyLimit =
+    typeof input.emergencyLimitRial === 'number' && input.emergencyLimitRial >= 0
+      ? Math.round(input.emergencyLimitRial)
+      : DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL;
+
+  const exceedsEmergencyLimit =
+    input.purchaseSource !== 'company_procurement' &&
+    actualAmount > emergencyLimit &&
+    !input.preApprovedByManager;
+
+  const invoiceImageUrl = String(input.invoiceImageUrl || '').trim() || undefined;
+  const partPhotoUrl = String(input.partPhotoUrl || '').trim() || undefined;
+
+  if (input.submitForAccounting && !exceedsEmergencyLimit && !invoiceImageUrl) {
+    throw new Error('برای ارسال خرید جهت بررسی و تسویه مالی حسابداری، بارگذاری تصویر فاکتور الزامی است.');
+  }
+
+  const workOrders = Array.isArray(db.maintenanceWorkOrders) ? [...db.maintenanceWorkOrders] : [];
+  const assets = Array.isArray(db.maintenanceAssets) ? db.maintenanceAssets : [];
+  const linkedWoIdx = input.workOrderId
+    ? workOrders.findIndex((w) => w.id === input.workOrderId && w.periodId === pid)
+    : -1;
+  const linkedWo = linkedWoIdx >= 0 ? workOrders[linkedWoIdx] : undefined;
+  const linkedAsset = linkedWo ? assets.find((a) => a.id === linkedWo.assetId && a.periodId === pid) : undefined;
+  const resolvedDepartmentId =
+    input.departmentId || linkedWo?.departmentId || linkedAsset?.departmentId || undefined;
+
+  const nowIso = new Date().toISOString();
+  const invoiceDate =
+    normalizeJalaliDate(toEnglishDigits(input.invoiceDate || getTodayJalali())) || getTodayJalali();
+  const unitCost = Math.round(actualAmount / qty);
+
+  let workingDb: AppDatabase = { ...db };
+  let inboundMovement: MaintenancePartMovement | undefined;
+  let outboundMovement: MaintenancePartMovement | undefined;
+  let updatedWorkOrder: MaintenanceWorkOrder | undefined;
+
+  const shouldRecordStockMovements = !exceedsEmergencyLimit;
+  const shouldConsumeNow = shouldRecordStockMovements && Boolean(input.consumeImmediately && linkedWo);
+
+  if (shouldRecordStockMovements) {
+    const inRes = applyPartMovementToDatabase(workingDb, {
+      periodId: pid,
+      sparePartId: part.id,
+      type: 'purchase',
+      quantity: qty,
+      unitCost,
+      date: invoiceDate,
+      workOrderId: linkedWo?.id,
+      referenceNo: input.invoiceNo,
+      notes: input.consumeImmediately
+        ? `خرید مستقیم (${PURCHASE_SOURCE_LABELS[input.purchaseSource]}) و مصرف فوری${linkedWo ? ` در دستور کار ${linkedWo.workOrderNumber || linkedWo.id}` : ''}`
+        : `خرید مستقیم (${PURCHASE_SOURCE_LABELS[input.purchaseSource]})${input.vendorName ? ` از ${input.vendorName}` : ''}`,
+      createdBy: input.requestedBy,
+    });
+    workingDb = inRes.updatedDb;
+    inboundMovement = inRes.movement;
+
+    if (shouldConsumeNow && linkedWo) {
+      const outRes = applyPartMovementToDatabase(workingDb, {
+        periodId: pid,
+        sparePartId: part.id,
+        type: 'work_order',
+        quantity: qty,
+        date: invoiceDate,
+        workOrderId: linkedWo.id,
+        referenceNo: input.invoiceNo,
+        notes: `مصرف فوری از خرید مستقیم${input.invoiceNo ? ` (فاکتور ${input.invoiceNo})` : ''}`,
+        createdBy: input.requestedBy,
+      });
+      workingDb = outRes.updatedDb;
+      outboundMovement = outRes.movement;
+
+      const curWos = Array.isArray(workingDb.maintenanceWorkOrders)
+        ? [...workingDb.maintenanceWorkOrders]
+        : [];
+      const wIdx = curWos.findIndex((w) => w.id === linkedWo.id && w.periodId === pid);
+      if (wIdx >= 0) {
+        const curWo = curWos[wIdx];
+        const nextConsumed = [
+          ...(curWo.consumedParts || []),
+          {
+            id: `ln-${outRes.movement.id}`,
+            movementId: outRes.movement.id,
+            sparePartId: part.id,
+            partCode: part.code,
+            partName: part.name,
+            unit: part.unit,
+            quantity: qty,
+            unitCost: outRes.movement.unitCost,
+            totalCost: outRes.movement.totalCost,
+          },
+        ];
+        const totals = computeWorkOrderTotals({
+          consumedParts: nextConsumed,
+          laborCost: curWo.laborCost,
+          vendorCost: curWo.vendorCost,
+        });
+        updatedWorkOrder = {
+          ...curWo,
+          consumedParts: nextConsumed,
+          partsCost: totals.partsCost,
+          totalCost: totals.totalCost,
+          updatedAt: nowIso,
+        };
+        curWos[wIdx] = updatedWorkOrder;
+        workingDb = { ...workingDb, maintenanceWorkOrders: curWos };
+      }
+    }
+  }
+
+  const purchaseList = Array.isArray(workingDb.maintenancePurchaseRequests)
+    ? [...workingDb.maintenancePurchaseRequests]
+    : [];
+  const genPrId = createSimpleIdGenerator(purchaseList, 'mpr');
+
+  let status: MaintenancePurchaseRequestStatus = 'purchased';
+  if (exceedsEmergencyLimit) {
+    status = 'pending_manager_approval';
+  } else if (input.submitForAccounting) {
+    status = 'pending_accounting';
+  }
+
+  const purchaseRequest: MaintenancePurchaseRequest = {
+    id: genPrId(),
+    periodId: pid,
+    sparePartId: part.id,
+    partName: part.name,
+    unit: part.unit,
+    requestedQty: qty,
+    estimatedUnitCost: unitCost,
+    urgency: input.urgency || (input.consumeImmediately ? 'urgent' : 'normal'),
+    reason: input.reason || (linkedWo ? `مصرف در دستور کار ${linkedWo.workOrderNumber || linkedWo.id}` : 'خرید مستقیم نت'),
+    requestedBy: input.requestedBy,
+    requestedAt: nowIso,
+    status,
+    purchaseSource: input.purchaseSource,
+    vendorName: String(input.vendorName || '').trim() || undefined,
+    invoiceNo: String(input.invoiceNo || '').trim() || undefined,
+    invoiceDate,
+    actualAmount,
+    invoiceImageUrl,
+    partPhotoUrl,
+    workOrderId: linkedWo?.id,
+    consumeImmediately: Boolean(input.consumeImmediately && linkedWo),
+    emergencyApprovalRequired: exceedsEmergencyLimit,
+    emergencyLimitAtRequest: emergencyLimit,
+    managerApprovedBy: input.preApprovedByManager ? input.managerApprovedBy : undefined,
+    managerApprovedAt: input.preApprovedByManager ? nowIso : undefined,
+    departmentId: resolvedDepartmentId,
+    isSettled: false,
+    notes: input.notes,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  purchaseList.push(purchaseRequest);
+  workingDb = {
+    ...workingDb,
+    maintenancePurchaseRequests: purchaseList,
+  };
+
+  return {
+    updatedDb: workingDb,
+    purchaseRequest,
+    requiresManagerApproval: exceedsEmergencyLimit,
+    inboundMovement,
+    outboundMovement,
+    updatedWorkOrder,
+  };
+}
+
+export function approveMaintenancePurchaseByManager(
+  db: AppDatabase,
+  input: {
+    periodId: string;
+    purchaseRequestId: string;
+    approvedBy: string;
+    markPurchasedWithMovements?: boolean;
+    invoiceImageUrl?: string;
+    notes?: string;
+  }
+): AppDatabase {
+  const list = Array.isArray(db.maintenancePurchaseRequests)
+    ? [...db.maintenancePurchaseRequests]
+    : [];
+  const idx = list.findIndex((r) => r.id === input.purchaseRequestId && r.periodId === input.periodId);
+  if (idx === -1) {
+    throw new Error('درخواست خرید نت در این دوره مالی یافت نشد.');
+  }
+  const req = list[idx];
+  const nowIso = new Date().toISOString();
+
+  let workingDb: AppDatabase = { ...db };
+  let nextStatus: MaintenancePurchaseRequestStatus = 'approved';
+
+  if (input.markPurchasedWithMovements && req.status === 'pending_manager_approval') {
+    const qty = Math.max(0.001, Number(req.requestedQty || 0));
+    const unitCost = Math.round(Number(req.actualAmount || 0) / qty) || Math.round(Number(req.estimatedUnitCost || 0));
+    const date = req.invoiceDate || getTodayJalali();
+    const inRes = applyPartMovementToDatabase(workingDb, {
+      periodId: input.periodId,
+      sparePartId: req.sparePartId,
+      type: 'purchase',
+      quantity: qty,
+      unitCost,
+      date,
+      workOrderId: req.workOrderId,
+      referenceNo: req.invoiceNo,
+      notes: `خرید پس از تأیید مدیر${req.vendorName ? ` از ${req.vendorName}` : ''}`,
+      createdBy: input.approvedBy,
+    });
+    workingDb = inRes.updatedDb;
+
+    if (req.consumeImmediately && req.workOrderId) {
+      const outRes = applyPartMovementToDatabase(workingDb, {
+        periodId: input.periodId,
+        sparePartId: req.sparePartId,
+        type: 'work_order',
+        quantity: qty,
+        date,
+        workOrderId: req.workOrderId,
+        referenceNo: req.invoiceNo,
+        notes: 'مصرف فوری پس از تأیید مدیر',
+        createdBy: input.approvedBy,
+      });
+      workingDb = outRes.updatedDb;
+      const curWos = Array.isArray(workingDb.maintenanceWorkOrders)
+        ? [...workingDb.maintenanceWorkOrders]
+        : [];
+      const wIdx = curWos.findIndex((w) => w.id === req.workOrderId && w.periodId === input.periodId);
+      if (wIdx >= 0) {
+        const curWo = curWos[wIdx];
+        const nextConsumed = [
+          ...(curWo.consumedParts || []),
+          {
+            id: `ln-${outRes.movement.id}`,
+            movementId: outRes.movement.id,
+            sparePartId: req.sparePartId,
+            partCode: (workingDb.maintenanceSpareParts || []).find((p) => p.id === req.sparePartId)?.code,
+            partName: req.partName,
+            unit: req.unit || '',
+            quantity: qty,
+            unitCost: outRes.movement.unitCost,
+            totalCost: outRes.movement.totalCost,
+          },
+        ];
+        const totals = computeWorkOrderTotals({
+          consumedParts: nextConsumed,
+          laborCost: curWo.laborCost,
+          vendorCost: curWo.vendorCost,
+        });
+        curWos[wIdx] = {
+          ...curWo,
+          consumedParts: nextConsumed,
+          partsCost: totals.partsCost,
+          totalCost: totals.totalCost,
+          updatedAt: nowIso,
+        };
+        workingDb = { ...workingDb, maintenanceWorkOrders: curWos };
+      }
+    }
+    nextStatus = input.invoiceImageUrl || req.invoiceImageUrl ? 'pending_accounting' : 'purchased';
+  }
+
+  const nextList = Array.isArray(workingDb.maintenancePurchaseRequests)
+    ? [...workingDb.maintenancePurchaseRequests]
+    : [];
+  const nIdx = nextList.findIndex((r) => r.id === req.id && r.periodId === input.periodId);
+  if (nIdx >= 0) {
+    nextList[nIdx] = {
+      ...nextList[nIdx],
+      status: nextStatus,
+      emergencyApprovalRequired: false,
+      managerApprovedBy: input.approvedBy,
+      managerApprovedAt: nowIso,
+      invoiceImageUrl: input.invoiceImageUrl || nextList[nIdx].invoiceImageUrl,
+      notes: input.notes ?? nextList[nIdx].notes,
+      updatedAt: nowIso,
+    };
+  }
+
+  return { ...workingDb, maintenancePurchaseRequests: nextList };
+}
+
+export function submitMaintenancePurchaseForAccounting(
+  db: AppDatabase,
+  input: {
+    periodId: string;
+    purchaseRequestId: string;
+    invoiceImageUrl?: string;
+    partPhotoUrl?: string;
+    invoiceNo?: string;
+    invoiceDate?: string;
+    actualAmount?: number;
+    vendorName?: string;
+    notes?: string;
+  }
+): AppDatabase {
+  const list = Array.isArray(db.maintenancePurchaseRequests)
+    ? [...db.maintenancePurchaseRequests]
+    : [];
+  const idx = list.findIndex((r) => r.id === input.purchaseRequestId && r.periodId === input.periodId);
+  if (idx === -1) {
+    throw new Error('درخواست خرید نت در این دوره مالی یافت نشد.');
+  }
+  const req = list[idx];
+  const finalInvoiceImg = String(input.invoiceImageUrl ?? req.invoiceImageUrl ?? '').trim();
+  if (!finalInvoiceImg) {
+    throw new Error('برای ارسال جهت بررسی و تسویه مالی، تصویر فاکتور الزامی است.');
+  }
+  list[idx] = {
+    ...req,
+    status: 'pending_accounting',
+    invoiceImageUrl: finalInvoiceImg,
+    partPhotoUrl: String(input.partPhotoUrl ?? req.partPhotoUrl ?? '').trim() || undefined,
+    invoiceNo: String(input.invoiceNo ?? req.invoiceNo ?? '').trim() || undefined,
+    invoiceDate:
+      normalizeJalaliDate(toEnglishDigits(input.invoiceDate || req.invoiceDate || getTodayJalali())) ||
+      getTodayJalali(),
+    actualAmount:
+      typeof input.actualAmount === 'number' && input.actualAmount > 0
+        ? Math.round(input.actualAmount)
+        : req.actualAmount,
+    vendorName: String(input.vendorName ?? req.vendorName ?? '').trim() || undefined,
+    rejectionReason: undefined,
+    notes: input.notes ?? req.notes,
+    updatedAt: new Date().toISOString(),
+  };
+  return { ...db, maintenancePurchaseRequests: list };
+}
+
+export function reviewMaintenancePurchaseAccounting(
+  db: AppDatabase,
+  input: {
+    periodId: string;
+    purchaseRequestId: string;
+    action: 'approve' | 'settle' | 'reject';
+    reviewerName: string;
+    costType?: MaintenanceCostType;
+    departmentId?: string;
+    accountingNote?: string;
+    rejectionReason?: string;
+  }
+): AppDatabase {
+  const list = Array.isArray(db.maintenancePurchaseRequests)
+    ? [...db.maintenancePurchaseRequests]
+    : [];
+  const idx = list.findIndex((r) => r.id === input.purchaseRequestId && r.periodId === input.periodId);
+  if (idx === -1) {
+    throw new Error('درخواست خرید نت در این دوره مالی یافت نشد.');
+  }
+  const req = list[idx];
+  const nowIso = new Date().toISOString();
+
+  if (input.action === 'reject') {
+    const reason = String(input.rejectionReason || '').trim();
+    if (!reason) {
+      throw new Error('ثبت دلیل رد / برگشت برای اصلاح توسط فنی‌کار الزامی است.');
+    }
+    list[idx] = {
+      ...req,
+      status: 'rejected',
+      rejectionReason: reason,
+      accountingNote: input.accountingNote ?? req.accountingNote,
+      accountingReviewedBy: input.reviewerName,
+      accountingReviewedAt: nowIso,
+      isSettled: false,
+      updatedAt: nowIso,
+    };
+    return { ...db, maintenancePurchaseRequests: list };
+  }
+
+  if (input.action === 'approve') {
+    list[idx] = {
+      ...req,
+      status: 'accounting_approved',
+      costType: input.costType || req.costType || 'expense',
+      departmentId: input.departmentId ?? req.departmentId,
+      accountingNote: input.accountingNote ?? req.accountingNote,
+      accountingReviewedBy: input.reviewerName,
+      accountingReviewedAt: nowIso,
+      rejectionReason: undefined,
+      updatedAt: nowIso,
+    };
+    return { ...db, maintenancePurchaseRequests: list };
+  }
+
+  // settle
+  list[idx] = {
+    ...req,
+    status: 'settled',
+    costType: input.costType || req.costType || 'expense',
+    departmentId: input.departmentId ?? req.departmentId,
+    accountingNote: input.accountingNote ?? req.accountingNote,
+    accountingReviewedBy: req.accountingReviewedBy || input.reviewerName,
+    accountingReviewedAt: req.accountingReviewedAt || nowIso,
+    isSettled: true,
+    settledAt: nowIso,
+    settledBy: input.reviewerName,
+    rejectionReason: undefined,
+    updatedAt: nowIso,
+  };
+  return { ...db, maintenancePurchaseRequests: list };
 }
 
 // ============================================================================

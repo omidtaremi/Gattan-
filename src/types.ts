@@ -459,12 +459,36 @@ export interface ProductFormulaBatchSpec {
   updatedAt?: string;
 }
 
+export type FormulaLaborMode = 'none' | 'product' | 'per_stage';
+
+export interface ProductFormulaStage {
+  id: string;
+  name: string;                          // مثلاً: «پخت بیسکویت»، «مربا و شکلات»، «تزیین و روکش»
+  ingredients: ProductFormulaItem[];     // مواد خام یا ارجاع به نیمه‌ساخته (با excludeFromBatchWeight برای بسته‌بندی)
+  outputWeight?: number;                 // وزن واقعی سالم خروجی این مرحله (گرم)
+  outputQty?: number;                    // تعداد سالم خروجی (برای محصولات عددی مثل نان)
+  scrapWeight?: number;                  // وزن خراب‌شده/شکسته/سوخته (گرم - اختیاری)
+  scrapQty?: number;                     // تعداد خراب‌شده/شکسته (اختیاری)
+  saveAsWip?: boolean;                   // آیا این مرحله در محصولات دیگر هم مصرف می‌شود یا انبار می‌شود؟
+  linkedWipProductId?: string;           // شناسه کالای نیمه‌ساخته متصل در صورت saveAsWip
+  laborSectionId?: string;               // زیربخش تولید (ProductionSection) برای حالت per_stage
+  laborStaffCount?: number;              // تعداد پرسنل درگیر این مرحله
+  laborMinutes?: number;                 // مدت زمان این مرحله (دقیقه)
+  notes?: string;
+}
+
 export interface ProductFormula {
   id: string;
   periodId: string;
   productId: string; // کد حسابداری محصول (یا شناسه در صورت نبود کد)
   ingredients: ProductFormulaItem[];
   batchSpec?: ProductFormulaBatchSpec; // اطلاعات ذخیره‌شده بچ تولید اختصاصی همین فرمول
+  stages?: ProductFormulaStage[];
+  laborAllocationMode?: FormulaLaborMode;
+  productionSectionId?: string;
+  productLaborStaffCount?: number;
+  productLaborMinutes?: number;
+  packagingItems?: ProductFormulaItem[];
   name?: string;
   isActive?: boolean;
 }
@@ -586,6 +610,7 @@ export interface PersonnelContract {
   calculatedUnemploymentPremium3?: number; // بیمه بیکاری ۳٪
   calculatedTotalEmployerPremium23?: number; // مجموع سهم کارفرما و بیکاری ۲۳٪
   role: string;
+  positionId?: string; // ارجاع ساختاریافته به OrgPosition در همان دوره مالی (اختیاری جهت سازگاری با قراردادهای قدیمی)
   // Metadata & notes:
   notes?: string;
   createdAt?: string;
@@ -609,6 +634,28 @@ export interface PersonnelContract {
   contract?: any; // Nested contract object to save salary & wage info
   salaryBaseRateId?: string; // شناسه دوره ثوابت و نرخ پایه دستمزد متناظر قرارداد
   isActive?: boolean; // وضعیت فعال بودن قرارداد (همیشه آخرین قرارداد هر پرسنل فعال است)
+}
+
+export type OrgPositionCostType =
+  | 'direct_production'    // تولیدی مستقیم
+  | 'indirect_production'  // تولیدی غیرمستقیم / سرپرستی کارگاه
+  | 'admin_sales';         // اداری، مالی و فروش
+
+export interface OrgPosition {
+  id: string;
+  periodId: string;
+  code?: string;                              // کد اختیاری سمت (مثلاً POS-101)
+  title: string;                              // عنوان سمت (مثلاً «استادکار خشک‌کاری»)
+  parentId?: string;                          // سمت مافوق جهت چیدمان درختی خودکار
+  departmentId?: string;                      // ارجاع به Department
+  productionSectionId?: string;               // ارجاع به ProductionSection (زیربخش تولید)
+  costType: OrgPositionCostType;              // نوع شغل برای حسابداری و بهای تمام‌شده
+  headcountCapacity: number;                  // ظرفیت مصوب نفرات (حداقل 1)
+  jobSummary?: string;                        // شرح وظایف کوتاه جهت درج خودکار در قرارداد
+  defaultResponsibilityAllowance?: number;    // حق مسئولیت/سرپرستی پیش‌فرض (اختیاری)
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 
@@ -774,8 +821,11 @@ export interface PersonnelAllocation {
   id: string;
   periodId: string;
   employeeCode: string;
-  departmentCategoryId: string; // ProductCategory ID
-  salaryShare?: number; // Specific salary if specified, otherwise split evenly
+  departmentCategoryId: string; // Department / ProductCategory ID
+  productionSectionId?: string; // زیربخش مستقل تولید (مثلاً «خشک‌کاری» زیرمجموعه «شیرینی»)
+  sharePercent?: number;        // سهم درصدی (پیش‌فرض 100؛ برای پرسنل مشترک بین چند بخش)
+  salaryShare?: number;         // Specific salary if specified, otherwise split evenly
+  updatedAt?: string;
 }
 
 export interface PeriodOverhead {
@@ -973,6 +1023,8 @@ export interface AppDatabase {
   digitalMenu?: import('./shared/digitalMenu').DigitalMenuConfig;
   digitalMenuByPeriod?: Record<string, any>;
   contractTemplatesByPeriod?: Record<string, any>;
+  // Org Chart & Positions — strictly isolated per fiscal period (periodId)
+  orgPositions?: OrgPosition[];
   // Maintenance / CMMS (نت) — strictly isolated per fiscal period (periodId)
   maintenanceAssetCategories?: MaintenanceAssetCategory[];
   maintenanceAssets?: MaintenanceAsset[];
@@ -2278,10 +2330,25 @@ export interface MaintenanceVendor {
 
 export type MaintenancePurchaseRequestStatus =
   | 'requested'
+  | 'pending_manager_approval'
+  | 'purchased'
+  | 'pending_accounting'
+  | 'accounting_approved'
+  | 'rejected'
+  | 'settled'
   | 'approved'
   | 'ordered'
   | 'received'
   | 'cancelled';
+
+export type MaintenancePurchaseSource =
+  | 'petty_cash' // تنخواه فنی‌کار
+  | 'personal_reimbursement' // پرداخت شخصی فنی‌کار جهت تسویه
+  | 'company_procurement'; // خرید تدارکات شرکت
+
+export type MaintenanceCostType =
+  | 'expense' // هزینه جاری تعمیرات
+  | 'capital'; // بهسازی / افزایش ارزش دارایی ثابت
 
 export interface MaintenancePurchaseRequest {
   id: string;
@@ -2298,6 +2365,30 @@ export interface MaintenancePurchaseRequest {
   status: MaintenancePurchaseRequestStatus;
   procurementOrderId?: string;
   notes?: string;
+  // Direct technician purchase fields (strictly separate from Procurement_Orders)
+  purchaseSource?: MaintenancePurchaseSource;
+  vendorName?: string;
+  invoiceNo?: string;
+  invoiceDate?: string; // Jalali YYYY/MM/DD
+  actualAmount?: number; // مبلغ واقعی فاکتور (ریال)
+  invoiceImageUrl?: string; // تصویر فاکتور (الزامی هنگام ارسال برای تسویه مالی)
+  partPhotoUrl?: string; // تصویر قطعه جدید یا قطعه خراب (داغی)
+  workOrderId?: string; // دستور کار مرتبط
+  consumeImmediately?: boolean; // خرید و مصرف فوری در همین دستور کار
+  emergencyApprovalRequired?: boolean; // عبور مبلغ از سقف مجاز خرید اضطراری
+  emergencyLimitAtRequest?: number;
+  managerApprovedBy?: string;
+  managerApprovedAt?: string;
+  // Accounting review & settlement fields (no auto-posted final voucher)
+  costType?: MaintenanceCostType;
+  departmentId?: string;
+  isSettled?: boolean;
+  settledAt?: string;
+  settledBy?: string;
+  accountingNote?: string;
+  accountingReviewedBy?: string;
+  accountingReviewedAt?: string;
+  rejectionReason?: string;
   createdAt: string;
   updatedAt?: string;
 }

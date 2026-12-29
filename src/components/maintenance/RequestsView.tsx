@@ -8,10 +8,8 @@ import {
   AlertTriangle,
   ArrowRightCircle,
   CheckCircle2,
-  Plus,
-  Search,
+  Siren,
   Trash2,
-  X,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -27,6 +25,18 @@ import {
 } from '../../utils/maintenanceEngine';
 import { createSimpleIdGenerator } from '../../utils/simpleId';
 import { getTodayJalali, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
+import {
+  EmptyPeriodState,
+  ErpButton,
+  StatusText,
+  UNIFIED_FILTER_LABEL_CLASS,
+  UNIFIED_FILTER_SELECT_CLASS,
+  UnifiedFilterBar,
+  UnifiedModal,
+  UnifiedToolbar,
+  type StatusTone,
+} from '../ui/UnifiedErpUi';
+import { SearchableSelect } from '../SearchableSelect';
 import { useErpFeedback } from '../ui/ToastContext';
 
 interface RequestsViewProps {
@@ -40,6 +50,13 @@ interface RequestsViewProps {
   onUpdateDatabase: (updatedDb: AppDatabase) => void;
   onOpenWorkOrder?: (workOrderId: string) => void;
 }
+
+const REQ_STATUS_TONE: Record<MaintenanceRequest['status'], StatusTone> = {
+  new: 'warning',
+  converted: 'info',
+  resolved: 'success',
+  rejected: 'danger',
+};
 
 export const RequestsView: React.FC<RequestsViewProps> = ({
   db,
@@ -72,14 +89,24 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
     }
   }, [initialAssetId]);
 
-  const selectedAsset = slice.assets.find((a) => a.id === assetId);
-  const warrantyInfo = checkAssetWarranty(selectedAsset);
-
+  const deptName = (id?: string) => slice.departments.find((d) => d.id === id)?.name || '—';
   const assetName = (id: string) => {
     const a = slice.assets.find((x) => x.id === id);
     return a ? `${a.name} (${toPersianDigits(a.assetCode)})` : '—';
   };
-  const deptName = (id?: string) => slice.departments.find((d) => d.id === id)?.name || '—';
+
+  const assetOptions = useMemo(
+    () =>
+      slice.assets.map((a) => ({
+        value: a.id,
+        label: a.name,
+        subLabel: `${toPersianDigits(a.assetCode)} · ${deptName(a.departmentId)}`,
+      })),
+    [slice.assets, slice.departments]
+  );
+
+  const selectedAsset = slice.assets.find((a) => a.id === assetId);
+  const warrantyInfo = checkAssetWarranty(selectedAsset);
 
   const filteredRequests = useMemo(() => {
     return [...slice.requests]
@@ -105,8 +132,7 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = () => {
     if (isPeriodLocked) {
       toast.error('دوره مالی قفل است.');
       return;
@@ -140,7 +166,6 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
       updatedAt: nowIso,
     };
 
-    // Flag asset status when critical
     const nextAssets = (db.maintenanceAssets || []).map((a) =>
       a.id === assetId && urgency === 'critical'
         ? { ...a, status: 'out_of_service' as const, updatedAt: nowIso }
@@ -231,22 +256,26 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1">
-          <div className="relative flex-1 min-w-[200px] max-w-xs">
-            <Search className="h-4 w-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="جستجو در درخواست‌های خرابی..."
-              className="w-full pr-9 pl-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
-            />
-          </div>
+      <UnifiedToolbar
+        searchValue={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="جستجو در درخواست‌های خرابی..."
+        hasActiveFilters={Boolean(search || statusFilter)}
+        onClearFilters={() => {
+          setSearch('');
+          setStatusFilter('');
+        }}
+        onAdd={!isPeriodLocked ? () => setShowForm(true) : undefined}
+        addLabel="گزارش خرابی جدید"
+      />
+
+      <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2">
+        <div>
+          <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت درخواست</label>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+            className={UNIFIED_FILTER_SELECT_CLASS}
           >
             <option value="">همه وضعیت‌ها</option>
             {Object.entries(REQUEST_STATUS_LABELS).map(([k, v]) => (
@@ -254,50 +283,44 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
             ))}
           </select>
         </div>
-        <button
-          type="button"
-          disabled={isPeriodLocked}
-          onClick={() => setShowForm(true)}
-          className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-        >
-          <Plus className="h-4 w-4" />
-          <span>گزارش خرابی جدید</span>
-        </button>
-      </div>
+      </UnifiedFilterBar>
 
-      {/* Fast Mobile-First Cards List */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {filteredRequests.length === 0 ? (
-          <div className="md:col-span-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl py-12 text-center text-xs text-slate-500">
-            درخواست خرابی در این دوره ثبت نشده است.
-          </div>
-        ) : (
-          filteredRequests.map((req) => {
+      {filteredRequests.length === 0 ? (
+        <EmptyPeriodState
+          icon={Siren}
+          title="درخواست خرابی در این دوره ثبت نشده است"
+          description="با ثبت گزارش خرابی، تجهیز برای تیم نت ارسال می‌شود و می‌توان آن را به دستور کار تبدیل کرد."
+          onAdd={!isPeriodLocked ? () => setShowForm(true) : undefined}
+          addLabel="گزارش خرابی جدید"
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {filteredRequests.map((req) => {
             const asset = slice.assets.find((a) => a.id === req.assetId);
             const isWarranty = checkAssetWarranty(asset).isActive;
-            const urgencyColor =
+            const urgencyBorder =
               req.urgency === 'critical'
                 ? 'border-r-4 border-r-rose-500'
                 : req.urgency === 'urgent'
                   ? 'border-r-4 border-r-amber-500'
-                  : 'border-r-4 border-r-sky-500';
+                  : 'border-r-4 border-r-cyan-500';
             return (
               <div
                 key={req.id}
-                className={`bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-4 space-y-2.5 ${urgencyColor}`}
+                className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2.5 shadow-xs ${urgencyBorder}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-xs font-black text-slate-900 dark:text-zinc-100">
+                    <div className="text-xs font-black text-slate-900 dark:text-slate-100">
                       {assetName(req.assetId)}
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums mt-0.5">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                       {toPersianDigits(req.requestNumber || req.id)} · {deptName(req.departmentId)} · {URGENCY_LABELS[req.urgency]}
                     </div>
                   </div>
-                  <span className="text-[11px] font-bold text-slate-600 dark:text-zinc-300 whitespace-nowrap">
+                  <StatusText tone={REQ_STATUS_TONE[req.status]}>
                     {REQUEST_STATUS_LABELS[req.status]}
-                  </span>
+                  </StatusText>
                 </div>
 
                 {isWarranty && (
@@ -307,7 +330,7 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
                   </div>
                 )}
 
-                <p className="text-xs text-slate-700 dark:text-zinc-300 leading-5 whitespace-pre-wrap">
+                <p className="text-xs text-slate-700 dark:text-slate-300 leading-5 whitespace-pre-wrap">
                   {req.description}
                 </p>
 
@@ -315,171 +338,147 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
                   <img
                     src={req.photoUrl}
                     alt="خرابی"
-                    className="h-28 w-full object-cover rounded-lg border border-slate-200 dark:border-zinc-700"
+                    className="h-28 w-full object-cover rounded-xl border border-slate-200 dark:border-slate-700"
                   />
                 )}
 
-                <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-zinc-800 text-[11px] text-slate-500 dark:text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
                   <span className="tabular-nums">
                     گزارش‌دهنده: {req.reportedBy || '—'} · {toPersianDigits(req.reportedAt)}
                   </span>
                   <div className="flex items-center gap-1.5">
                     {canConvertToWorkOrder && !req.workOrderId && !isPeriodLocked && req.status === 'new' && (
-                      <button
-                        type="button"
+                      <ErpButton
+                        variant="primary"
+                        size="sm"
+                        icon={<ArrowRightCircle className="w-3.5 h-3.5" />}
                         onClick={() => handleConvertToWorkOrder(req)}
-                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                       >
-                        <ArrowRightCircle className="h-3.5 w-3.5" />
-                        <span>تبدیل به دستور کار</span>
-                      </button>
+                        تبدیل به دستور کار
+                      </ErpButton>
                     )}
                     {req.workOrderId && onOpenWorkOrder && (
-                      <button
-                        type="button"
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />}
                         onClick={() => onOpenWorkOrder(req.workOrderId!)}
-                        className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-400 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>مشاهده دستور کار</span>
-                      </button>
+                        مشاهده دستور کار
+                      </ErpButton>
                     )}
                     {!isPeriodLocked && req.status === 'new' && (
                       <button
                         type="button"
                         onClick={() => handleDelete(req)}
-                        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                        className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
                         title="حذف"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
                     )}
                   </div>
                 </div>
               </div>
             );
-          })
-        )}
-      </div>
-
-      {/* Quick Breakdown Report Modal */}
-      {showForm && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSubmit}
-            className="w-full max-w-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl overflow-hidden"
-          >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-zinc-800">
-              <h3 className="text-sm font-black">ثبت سریع درخواست خرابی</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowForm(false);
-                  onClearInitialAsset?.();
-                }}
-                className="text-slate-400 cursor-pointer"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <div className="p-4 space-y-3 text-xs">
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">انتخاب تجهیز *</label>
-                <select
-                  required
-                  value={assetId}
-                  onChange={(e) => setAssetId(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  <option value="">انتخاب کنید...</option>
-                  {slice.assets.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.assetCode}) — {deptName(a.departmentId)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {warrantyInfo.isActive && (
-                <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-black">تجهیز دارای گارانتی معتبر است</div>
-                    <div className="text-[11px] opacity-90">
-                      تا تاریخ {toPersianDigits(warrantyInfo.warrantyEndDate || '')} ({toPersianDigits(warrantyInfo.remainingDays)} روز باقی‌مانده). پیش از دستکاری دستگاه با نمایندگی ({selectedAsset?.vendorName || 'فروشنده'}) هماهنگ کنید.
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">درجه فوریت</label>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['critical', 'urgent', 'normal'] as MaintenanceUrgency[]).map((u) => (
-                    <button
-                      key={u}
-                      type="button"
-                      onClick={() => setUrgency(u)}
-                      className={`py-2.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                        urgency === u
-                          ? u === 'critical'
-                            ? 'bg-rose-600 text-white border-rose-600'
-                            : u === 'urgent'
-                              ? 'bg-amber-500 text-white border-amber-500'
-                              : 'bg-sky-600 text-white border-sky-600'
-                          : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
-                      }`}
-                    >
-                      {u === 'critical' ? 'بحرانی' : u === 'urgent' ? 'فوری' : 'معمولی'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">شرح ایراد و خرابی *</label>
-                <textarea
-                  required
-                  rows={3}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder="مثلاً دمای فر بالا نمی‌رود / نشتی آب زیر دستگاه اسپرسو..."
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">زمان شروع توقف (اختیاری)</label>
-                <input
-                  value={downtimeStart}
-                  onChange={(e) => setDowntimeStart(e.target.value)}
-                  placeholder="مثلاً 1404/02/10 08:30"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">عکس خرابی (اختیاری)</label>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={(e) => handlePhotoUpload(e.target.files?.[0] || null)}
-                  className="text-[11px]"
-                />
-                {photoUrl && <img src={photoUrl} alt="preview" className="mt-2 h-24 rounded-lg object-cover border" />}
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-slate-200 dark:border-zinc-800">
-              <button type="button" onClick={() => setShowForm(false)} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">
-                انصراف
-              </button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer">
-                ثبت درخواست
-              </button>
-            </div>
-          </form>
+          })}
         </div>
       )}
+
+      {/* Quick Breakdown Report Modal */}
+      <UnifiedModal
+        open={showForm}
+        onClose={() => {
+          setShowForm(false);
+          onClearInitialAsset?.();
+        }}
+        title="ثبت سریع درخواست خرابی"
+        icon={Siren}
+        maxWidth="md"
+        onSave={handleSubmit}
+        saveLabel="ثبت درخواست"
+      >
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">انتخاب تجهیز *</label>
+            <SearchableSelect
+              options={assetOptions}
+              value={assetId}
+              onChange={setAssetId}
+              placeholder="انتخاب تجهیز..."
+              searchPlaceholder="جستجوی نام یا کد اموال..."
+            />
+          </div>
+
+          {warrantyInfo.isActive && (
+            <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-black">تجهیز دارای گارانتی معتبر است</div>
+                <div className="text-[11px] opacity-90">
+                  تا تاریخ {toPersianDigits(warrantyInfo.warrantyEndDate || '')} ({toPersianDigits(warrantyInfo.remainingDays)} روز باقی‌مانده). پیش از دستکاری دستگاه با نمایندگی ({selectedAsset?.vendorName || 'فروشنده'}) هماهنگ کنید.
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">درجه فوریت</label>
+            <div className="grid grid-cols-3 gap-2">
+              {(['critical', 'urgent', 'normal'] as MaintenanceUrgency[]).map((u) => (
+                <button
+                  key={u}
+                  type="button"
+                  onClick={() => setUrgency(u)}
+                  className={`py-2.5 rounded-xl border text-[11px] font-bold cursor-pointer transition-colors ${
+                    urgency === u
+                      ? u === 'critical'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : u === 'urgent'
+                          ? 'bg-amber-500 text-white border-amber-500'
+                          : 'bg-cyan-600 text-white border-cyan-600'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {u === 'critical' ? 'بحرانی' : u === 'urgent' ? 'فوری' : 'معمولی'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">شرح ایراد و خرابی *</label>
+            <textarea
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="مثلاً دمای فر بالا نمی‌رود / نشتی آب زیر دستگاه اسپرسو..."
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">زمان شروع توقف (اختیاری)</label>
+            <input
+              value={downtimeStart}
+              onChange={(e) => setDowntimeStart(e.target.value)}
+              placeholder="مثلاً 1404/02/10 08:30"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+            />
+          </div>
+
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">عکس خرابی (اختیاری)</label>
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(e) => handlePhotoUpload(e.target.files?.[0] || null)}
+              className="text-[11px]"
+            />
+            {photoUrl && <img src={photoUrl} alt="preview" className="mt-2 h-24 rounded-lg object-cover border border-slate-200 dark:border-slate-700" />}
+          </div>
+        </div>
+      </UnifiedModal>
     </div>
   );
 };

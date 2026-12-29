@@ -7,14 +7,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
-  Edit3,
   ExternalLink,
   History,
-  Plus,
   Printer,
   QrCode,
-  Search,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -37,6 +35,19 @@ import {
 } from '../../utils/maintenanceEngine';
 import { createSimpleIdGenerator } from '../../utils/simpleId';
 import { formatWithCommas, getTodayJalali, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
+import {
+  EmptyPeriodState,
+  ErpButton,
+  RowActions,
+  StatusText,
+  UNIFIED_FILTER_LABEL_CLASS,
+  UNIFIED_FILTER_SELECT_CLASS,
+  UnifiedFilterBar,
+  UnifiedModal,
+  UnifiedToolbar,
+  type StatusTone,
+} from '../ui/UnifiedErpUi';
+import { SearchableSelect } from '../SearchableSelect';
 import { useErpFeedback } from '../ui/ToastContext';
 import type { MaintenancePrintJob } from './MaintenancePrintViews';
 
@@ -70,6 +81,13 @@ const EMPTY_FORM: Omit<MaintenanceAsset, 'id' | 'periodId' | 'createdAt'> = {
   manualUrl: '',
   notes: '',
   isActive: true,
+};
+
+const ASSET_TONE: Record<MaintenanceAssetStatus, StatusTone> = {
+  healthy: 'success',
+  needs_check: 'warning',
+  in_repair: 'info',
+  out_of_service: 'danger',
 };
 
 export const AssetsView: React.FC<AssetsViewProps> = ({
@@ -114,9 +132,7 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
         a.assetCode.toLowerCase() === focusAssetCode.toLowerCase() ||
         a.id.toLowerCase() === focusAssetCode.toLowerCase()
     );
-    if (match) {
-      setHistoryAsset(match);
-    }
+    if (match) setHistoryAsset(match);
   }, [focusAssetCode, slice.assets]);
 
   useEffect(() => {
@@ -164,6 +180,30 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
 
   const deptName = (id?: string) => slice.departments.find((d) => d.id === id)?.name || '—';
   const catName = (id?: string) => slice.categories.find((c) => c.id === id)?.name || '—';
+
+  const categoryOptions = useMemo(
+    () => [
+      { value: '', label: 'بدون دسته‌بندی' },
+      ...slice.categories.map((c) => ({ value: c.id, label: c.name, subLabel: c.code })),
+    ],
+    [slice.categories]
+  );
+
+  const deptOptions = useMemo(
+    () => [
+      { value: '', label: 'نامشخص' },
+      ...slice.departments.map((d) => ({ value: d.id, label: d.name })),
+    ],
+    [slice.departments]
+  );
+
+  const vendorOptions = useMemo(
+    () => [
+      { value: '', label: 'ندارد' },
+      ...slice.vendors.map((v) => ({ value: v.id, label: v.name, subLabel: v.specialty })),
+    ],
+    [slice.vendors]
+  );
 
   const filteredAssets = useMemo(() => {
     return slice.assets.filter((a) => {
@@ -225,8 +265,7 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = () => {
     if (isPeriodLocked) {
       toast.error('دوره مالی قفل است و امکان ویرایش وجود ندارد.');
       return;
@@ -326,42 +365,59 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
     });
   };
 
-  const statusTone = (status: MaintenanceAssetStatus) => {
-    if (status === 'healthy') return 'text-emerald-700 dark:text-emerald-400';
-    if (status === 'needs_check') return 'text-amber-700 dark:text-amber-400';
-    if (status === 'in_repair') return 'text-sky-700 dark:text-sky-400';
-    return 'text-rose-700 dark:text-rose-400';
-  };
-
   return (
     <div className="space-y-4">
-      {/* Toolbar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1">
-          <div className="relative flex-1 min-w-[200px] max-w-xs">
-            <Search className="h-4 w-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="جستجوی نام، کد اموال یا سریال..."
-              className="w-full pr-9 pl-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-            />
-          </div>
+      <UnifiedToolbar
+        searchValue={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="جستجوی نام، کد اموال یا سریال..."
+        hasActiveFilters={Boolean(search || deptFilter || statusFilter)}
+        onClearFilters={() => {
+          setSearch('');
+          setDeptFilter('');
+          setStatusFilter('');
+        }}
+        extraSecondaryActions={
+          <>
+            <ErpButton variant="secondary" size="md" onClick={() => setShowCatModal(true)}>
+              دسته‌بندی‌ها ({toPersianDigits(slice.categories.length)})
+            </ErpButton>
+            {canManageQr && slice.assets.length > 0 && (
+              <ErpButton
+                variant="secondary"
+                size="md"
+                icon={<QrCode className="w-4 h-4 text-rose-600 dark:text-rose-400" />}
+                onClick={() => setQrSheetOpen(true)}
+              >
+                چاپ برگه QR
+              </ErpButton>
+            )}
+          </>
+        }
+        onAdd={!isPeriodLocked ? handleOpenNew : undefined}
+        addLabel="ثبت تجهیز جدید"
+      />
+
+      <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2">
+        <div>
+          <label className={UNIFIED_FILTER_LABEL_CLASS}>بخش / دپارتمان</label>
           <select
             value={deptFilter}
             onChange={(e) => setDeptFilter(e.target.value)}
-            className="px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200"
+            className={UNIFIED_FILTER_SELECT_CLASS}
           >
             <option value="">همه بخش‌ها</option>
             {slice.departments.map((d) => (
               <option key={d.id} value={d.id}>{d.name}</option>
             ))}
           </select>
+        </div>
+        <div>
+          <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت تجهیز</label>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200"
+            className={UNIFIED_FILTER_SELECT_CLASS}
           >
             <option value="">همه وضعیت‌ها</option>
             {(Object.keys(ASSET_STATUS_LABELS) as MaintenanceAssetStatus[]).map((st) => (
@@ -369,65 +425,37 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
             ))}
           </select>
         </div>
+      </UnifiedFilterBar>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowCatModal(true)}
-            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 cursor-pointer"
-          >
-            دسته‌بندی‌ها ({toPersianDigits(slice.categories.length)})
-          </button>
-          {canManageQr && slice.assets.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setQrSheetOpen(true)}
-              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              <QrCode className="h-3.5 w-3.5 text-emerald-600" />
-              <span>چاپ برگه QR</span>
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={isPeriodLocked}
-            onClick={handleOpenNew}
-            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="h-4 w-4" />
-            <span>ثبت تجهیز جدید</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Assets Table */}
-      <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 text-slate-600 dark:text-zinc-400">
-                <th className="py-3 px-3 font-bold">کد اموال</th>
-                <th className="py-3 px-3 font-bold">نام تجهیز / مدل</th>
-                <th className="py-3 px-3 font-bold">بخش / دسته</th>
-                <th className="py-3 px-3 font-bold">بحرانیت</th>
-                <th className="py-3 px-3 font-bold">وضعیت</th>
-                <th className="py-3 px-3 font-bold">گارانتی</th>
-                <th className="py-3 px-3 font-bold text-left">عملیات</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/80">
-              {filteredAssets.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-500 dark:text-zinc-400">
-                    هیچ تجهیزی در این دوره ثبت نشده است. برای شروع روی «ثبت تجهیز جدید» کلیک کنید یا از عملیات ابتدای دوره منتقل نمایید.
-                  </td>
+      {filteredAssets.length === 0 ? (
+        <EmptyPeriodState
+          icon={Wrench}
+          title="تجهیزی در این دوره ثبت نشده است"
+          description="برای شروع روی «ثبت تجهیز جدید» کلیک کنید یا شناسنامه تجهیزات را از عملیات ابتدای دوره منتقل نمایید."
+          onAdd={!isPeriodLocked ? handleOpenNew : undefined}
+          addLabel="ثبت تجهیز جدید"
+        />
+      ) : (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-right">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400">
+                  <th className="py-3 px-3 font-bold">کد اموال</th>
+                  <th className="py-3 px-3 font-bold">نام تجهیز / مدل</th>
+                  <th className="py-3 px-3 font-bold">بخش / دسته</th>
+                  <th className="py-3 px-3 font-bold">بحرانیت</th>
+                  <th className="py-3 px-3 font-bold">وضعیت</th>
+                  <th className="py-3 px-3 font-bold">گارانتی</th>
+                  <th className="py-3 px-3 font-bold text-left">عملیات</th>
                 </tr>
-              ) : (
-                filteredAssets.map((asset) => {
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredAssets.map((asset) => {
                   const warranty = checkAssetWarranty(asset);
                   return (
-                    <tr key={asset.id} className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/40 transition-colors">
-                      <td className="py-3 px-3 font-black text-slate-800 dark:text-zinc-100 tabular-nums whitespace-nowrap">
+                    <tr key={asset.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
+                      <td className="py-3 px-3 font-black text-slate-800 dark:text-slate-100 tabular-nums whitespace-nowrap">
                         {toPersianDigits(asset.assetCode)}
                       </td>
                       <td className="py-3 px-3">
@@ -436,346 +464,282 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                             <img
                               src={asset.imageUrl}
                               alt={asset.name}
-                              className="h-9 w-9 rounded-lg object-cover border border-slate-200 dark:border-zinc-700 shrink-0"
+                              className="h-9 w-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
                             />
                           ) : null}
                           <div>
-                            <div className="font-bold text-slate-900 dark:text-zinc-100">{asset.name}</div>
-                            <div className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">{asset.name}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                               {[asset.model, asset.serialNumber && `سریال: ${asset.serialNumber}`].filter(Boolean).join(' · ') || '—'}
                             </div>
                           </div>
                         </div>
                       </td>
-                      <td className="py-3 px-3 text-slate-600 dark:text-zinc-300">
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-300">
                         <div>{deptName(asset.departmentId)}</div>
-                        <div className="text-[11px] text-slate-400 dark:text-zinc-500">{catName(asset.categoryId)}</div>
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500">{catName(asset.categoryId)}</div>
                       </td>
-                      <td className="py-3 px-3 font-bold tabular-nums">
-                        <span className={asset.criticality === 'A' ? 'text-rose-600 dark:text-rose-400' : asset.criticality === 'B' ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-zinc-400'}>
+                      <td className="py-3 px-3 tabular-nums">
+                        <StatusText tone={asset.criticality === 'A' ? 'danger' : asset.criticality === 'B' ? 'warning' : 'neutral'}>
                           {CRITICALITY_LABELS[asset.criticality]}
-                        </span>
+                        </StatusText>
                       </td>
-                      <td className={`py-3 px-3 font-bold ${statusTone(asset.status)}`}>
-                        {ASSET_STATUS_LABELS[asset.status]}
+                      <td className="py-3 px-3">
+                        <StatusText tone={ASSET_TONE[asset.status]}>
+                          {ASSET_STATUS_LABELS[asset.status]}
+                        </StatusText>
                       </td>
                       <td className="py-3 px-3 tabular-nums text-[11px]">
                         {warranty.isActive ? (
-                          <span className="text-emerald-700 dark:text-emerald-400 font-bold">
-                            معتبر تا {toPersianDigits(warranty.warrantyEndDate || '')}
-                          </span>
+                          <StatusText tone="success">معتبر تا {toPersianDigits(warranty.warrantyEndDate || '')}</StatusText>
                         ) : warranty.hasWarranty ? (
-                          <span className="text-slate-400 dark:text-zinc-500">
+                          <span className="text-slate-400 dark:text-slate-500">
                             منقضی ({toPersianDigits(warranty.warrantyEndDate || '')})
                           </span>
                         ) : (
-                          <span className="text-slate-400 dark:text-zinc-600">—</span>
+                          <span className="text-slate-400 dark:text-slate-600">—</span>
                         )}
                       </td>
-                      <td className="py-3 px-3">
-                        <div className="flex items-center justify-end gap-1">
-                          {canManageQr && (
-                            <button
-                              type="button"
-                              onClick={() => setQrAsset(asset)}
-                              title="برچسب QR"
-                              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 cursor-pointer"
-                            >
-                              <QrCode className="h-4 w-4" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setHistoryAsset(asset)}
-                            title="سابقه و کارت فنی"
-                            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 cursor-pointer"
-                          >
-                            <History className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onPrint({ type: 'asset_history', asset })}
-                            title="چاپ کارت سابقه"
-                            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 cursor-pointer"
-                          >
-                            <Printer className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isPeriodLocked}
-                            onClick={() => handleEdit(asset)}
-                            title="ویرایش"
-                            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-sky-600 dark:text-sky-400 disabled:opacity-40 cursor-pointer"
-                          >
-                            <Edit3 className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isPeriodLocked}
-                            onClick={() => handleDelete(asset)}
-                            title="حذف"
-                            className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 disabled:opacity-40 cursor-pointer"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
+                      <td className="py-3 px-3 text-left">
+                        <RowActions
+                          onDetails={() => setHistoryAsset(asset)}
+                          detailsTitle="سابقه و کارت فنی"
+                          onPrint={() => onPrint({ type: 'asset_history', asset })}
+                          onEdit={!isPeriodLocked ? () => handleEdit(asset) : undefined}
+                          onDelete={!isPeriodLocked ? () => handleDelete(asset) : undefined}
+                          extra={
+                            canManageQr ? (
+                              <button
+                                type="button"
+                                onClick={() => setQrAsset(asset)}
+                                title="برچسب QR"
+                                className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <QrCode className="h-4 w-4" />
+                              </button>
+                            ) : undefined
+                          }
+                        />
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Add/Edit Asset Modal */}
-      {showForm && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <form
-            onSubmit={handleSave}
-            className="w-full max-w-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl overflow-hidden my-auto"
-          >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800">
-              <h3 className="text-sm font-black text-slate-900 dark:text-zinc-100">
-                {editingId ? 'ویرایش شناسنامه تجهیز' : 'ثبت تجهیز / دستگاه جدید'}
-              </h3>
-              <button type="button" onClick={() => setShowForm(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer">
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-h-[75vh] overflow-y-auto text-xs">
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">کد یکتای اموال *</label>
-                <input
-                  required
-                  value={form.assetCode}
-                  onChange={(e) => setForm({ ...form, assetCode: e.target.value })}
-                  placeholder="مثلاً EQ-001"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">نام تجهیز / دستگاه *</label>
-                <input
-                  required
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="مثلاً فر دوار ۱۶ دیس کارگاه"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">دسته‌بندی</label>
-                <select
-                  value={form.categoryId}
-                  onChange={(e) => setForm({ ...form, categoryId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  <option value="">انتخاب کنید...</option>
-                  {slice.categories.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">بخش / دپارتمان</label>
-                <select
-                  value={form.departmentId}
-                  onChange={(e) => setForm({ ...form, departmentId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  <option value="">انتخاب کنید...</option>
-                  {slice.departments.map((d) => (
-                    <option key={d.id} value={d.id}>{d.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">مدل</label>
-                <input
-                  value={form.model}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">شماره سریال</label>
-                <input
-                  value={form.serialNumber}
-                  onChange={(e) => setForm({ ...form, serialNumber: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">تاریخ خرید (شمسی)</label>
-                <input
-                  value={form.purchaseDate}
-                  onChange={(e) => setForm({ ...form, purchaseDate: e.target.value })}
-                  placeholder="1404/01/15"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">تاریخ پایان گارانتی (شمسی)</label>
-                <input
-                  value={form.warrantyEndDate}
-                  onChange={(e) => setForm({ ...form, warrantyEndDate: e.target.value })}
-                  placeholder="1406/01/15"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">درجه بحرانی</label>
-                <select
-                  value={form.criticality}
-                  onChange={(e) => setForm({ ...form, criticality: e.target.value as MaintenanceCriticality })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  <option value="A">A — بحرانی</option>
-                  <option value="B">B — مهم</option>
-                  <option value="C">C — عادی</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">وضعیت فعلی</label>
-                <select
-                  value={form.status}
-                  onChange={(e) => setForm({ ...form, status: e.target.value as MaintenanceAssetStatus })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  {(Object.keys(ASSET_STATUS_LABELS) as MaintenanceAssetStatus[]).map((st) => (
-                    <option key={st} value={st}>{ASSET_STATUS_LABELS[st]}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">تأمین‌کننده / نمایندگی</label>
-                <select
-                  value={form.vendorId}
-                  onChange={(e) => setForm({ ...form, vendorId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                >
-                  <option value="">انتخاب پیمانکار/نمایندگی...</option>
-                  {slice.vendors.map((v) => (
-                    <option key={v.id} value={v.id}>{v.name} ({v.specialty})</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">لینک دفترچه راهنما</label>
-                <input
-                  value={form.manualUrl}
-                  onChange={(e) => setForm({ ...form, manualUrl: e.target.value })}
-                  placeholder="https://..."
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 ltr text-left"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">تصویر تجهیز</label>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={(e) => handleImageUpload(e.target.files?.[0] || null)}
-                    className="text-[11px]"
-                  />
-                  {form.imageUrl && (
-                    <img src={form.imageUrl} alt="preview" className="h-12 w-12 rounded-lg object-cover border border-slate-300" />
-                  )}
-                </div>
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block font-bold text-slate-600 dark:text-zinc-400 mb-1">توضیحات فنی / موقعیت نصب</label>
-                <textarea
-                  rows={2}
-                  value={form.notes}
-                  onChange={(e) => setForm({ ...form, notes: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40">
-              <button
-                type="button"
-                onClick={() => setShowForm(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-              >
-                ذخیره تجهیز
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Categories Modal */}
-      {showCatModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-zinc-800">
-              <h3 className="text-sm font-black">دسته‌بندی تجهیزات (دوره جاری)</h3>
-              <button type="button" onClick={() => setShowCatModal(false)} className="text-slate-400 cursor-pointer"><X className="h-5 w-5" /></button>
-            </div>
-            <div className="p-4 space-y-3 text-xs">
-              {!isPeriodLocked && (
-                <form onSubmit={handleAddCategory} className="flex gap-2">
-                  <input
-                    value={newCatCode}
-                    onChange={(e) => setNewCatCode(e.target.value)}
-                    placeholder="کد"
-                    className="w-20 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                  />
-                  <input
-                    required
-                    value={newCatName}
-                    onChange={(e) => setNewCatName(e.target.value)}
-                    placeholder="نام دسته‌بندی (مثلاً فر و تنور، برودت، کافه...)"
-                    className="flex-1 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                  />
-                  <button type="submit" className="px-3 py-2 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">
-                    افزودن
-                  </button>
-                </form>
-              )}
-              <div className="divide-y divide-slate-100 dark:divide-zinc-800 max-h-60 overflow-y-auto">
-                {slice.categories.length === 0 ? (
-                  <p className="py-4 text-center text-slate-500">دسته‌بندی ثبت نشده است.</p>
-                ) : slice.categories.map((c) => (
-                  <div key={c.id} className="flex items-center justify-between py-2">
-                    <div>
-                      <span className="font-bold">{c.name}</span>
-                      <span className="text-slate-400 mr-2 tabular-nums text-[11px]">{c.code}</span>
-                    </div>
-                    {!isPeriodLocked && (
-                      <button type="button" onClick={() => handleDeleteCategory(c.id)} className="text-rose-500 hover:text-rose-700 cursor-pointer">
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
+                })}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
 
+      {/* Add/Edit Asset Modal */}
+      <UnifiedModal
+        open={showForm}
+        onClose={() => setShowForm(false)}
+        title={editingId ? 'ویرایش شناسنامه تجهیز' : 'ثبت تجهیز / دستگاه جدید'}
+        icon={Wrench}
+        maxWidth="2xl"
+        onSave={handleSave}
+        saveLabel="ذخیره تجهیز"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">کد یکتای اموال *</label>
+            <input
+              value={form.assetCode}
+              onChange={(e) => setForm({ ...form, assetCode: e.target.value })}
+              placeholder="مثلاً EQ-001"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">نام تجهیز / دستگاه *</label>
+            <input
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              placeholder="مثلاً فر دوار ۱۶ دیس کارگاه"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">دسته‌بندی</label>
+            <SearchableSelect
+              options={categoryOptions}
+              value={form.categoryId || ''}
+              onChange={(val) => setForm({ ...form, categoryId: val })}
+              placeholder="انتخاب دسته‌بندی..."
+              searchPlaceholder="جستجوی دسته‌بندی..."
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">بخش / دپارتمان</label>
+            <SearchableSelect
+              options={deptOptions}
+              value={form.departmentId || ''}
+              onChange={(val) => setForm({ ...form, departmentId: val })}
+              placeholder="انتخاب بخش..."
+              searchPlaceholder="جستجوی بخش..."
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">مدل</label>
+            <input
+              value={form.model}
+              onChange={(e) => setForm({ ...form, model: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">شماره سریال</label>
+            <input
+              value={form.serialNumber}
+              onChange={(e) => setForm({ ...form, serialNumber: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">تاریخ خرید (شمسی)</label>
+            <input
+              value={form.purchaseDate}
+              onChange={(e) => setForm({ ...form, purchaseDate: e.target.value })}
+              placeholder="1404/01/15"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">تاریخ پایان گارانتی (شمسی)</label>
+            <input
+              value={form.warrantyEndDate}
+              onChange={(e) => setForm({ ...form, warrantyEndDate: e.target.value })}
+              placeholder="1406/01/15"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">درجه بحرانی</label>
+            <select
+              value={form.criticality}
+              onChange={(e) => setForm({ ...form, criticality: e.target.value as MaintenanceCriticality })}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              <option value="A">A — بحرانی</option>
+              <option value="B">B — مهم</option>
+              <option value="C">C — عادی</option>
+            </select>
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">وضعیت فعلی</label>
+            <select
+              value={form.status}
+              onChange={(e) => setForm({ ...form, status: e.target.value as MaintenanceAssetStatus })}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {(Object.keys(ASSET_STATUS_LABELS) as MaintenanceAssetStatus[]).map((st) => (
+                <option key={st} value={st}>{ASSET_STATUS_LABELS[st]}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">تأمین‌کننده / نمایندگی</label>
+            <SearchableSelect
+              options={vendorOptions}
+              value={form.vendorId || ''}
+              onChange={(val) => setForm({ ...form, vendorId: val })}
+              placeholder="انتخاب نمایندگی..."
+              searchPlaceholder="جستجوی پیمانکار..."
+            />
+          </div>
+          <div>
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">لینک دفترچه راهنما</label>
+            <input
+              value={form.manualUrl}
+              onChange={(e) => setForm({ ...form, manualUrl: e.target.value })}
+              placeholder="https://..."
+              dir="ltr"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">تصویر تجهیز</label>
+            <div className="flex items-center gap-3">
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(e) => handleImageUpload(e.target.files?.[0] || null)}
+                className="text-[11px]"
+              />
+              {form.imageUrl && (
+                <img src={form.imageUrl} alt="preview" className="h-12 w-12 rounded-lg object-cover border border-slate-300" />
+              )}
+            </div>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block font-bold text-slate-600 dark:text-slate-400 mb-1">توضیحات فنی / موقعیت نصب</label>
+            <textarea
+              rows={2}
+              value={form.notes}
+              onChange={(e) => setForm({ ...form, notes: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Categories Modal */}
+      <UnifiedModal
+        open={showCatModal}
+        onClose={() => setShowCatModal(false)}
+        title="دسته‌بندی تجهیزات (دوره جاری)"
+        maxWidth="md"
+      >
+        <div className="space-y-3 text-xs">
+          {!isPeriodLocked && (
+            <form onSubmit={handleAddCategory} className="flex gap-2">
+              <input
+                value={newCatCode}
+                onChange={(e) => setNewCatCode(e.target.value)}
+                placeholder="کد"
+                className="w-20 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+              <input
+                required
+                value={newCatName}
+                onChange={(e) => setNewCatName(e.target.value)}
+                placeholder="نام دسته‌بندی (مثلاً فر و تنور، برودت...)"
+                className="flex-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+              <ErpButton variant="primary" size="sm" type="submit">
+                افزودن
+              </ErpButton>
+            </form>
+          )}
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
+            {slice.categories.length === 0 ? (
+              <p className="py-4 text-center text-slate-500">دسته‌بندی ثبت نشده است.</p>
+            ) : slice.categories.map((c) => (
+              <div key={c.id} className="flex items-center justify-between py-2">
+                <div>
+                  <span className="font-bold">{c.name}</span>
+                  <span className="text-slate-400 mr-2 tabular-nums text-[11px]">{c.code}</span>
+                </div>
+                {!isPeriodLocked && (
+                  <button type="button" onClick={() => handleDeleteCategory(c.id)} className="text-rose-500 hover:text-rose-700 cursor-pointer">
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </UnifiedModal>
+
       {/* Single QR Code Label Modal */}
       {qrAsset && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 print:bg-white print:p-0">
-          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl p-5 text-center space-y-4">
+        <div className="fixed inset-0 z-[200] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 print:bg-white print:p-0">
+          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl p-5 text-center space-y-4">
             <div className="flex items-center justify-between print:hidden">
               <h3 className="text-sm font-black">برچسب QR تجهیز</h3>
               <button type="button" onClick={() => setQrAsset(null)} className="text-slate-400 cursor-pointer"><X className="h-5 w-5" /></button>
             </div>
-            <div className="border-2 border-dashed border-slate-300 dark:border-zinc-700 rounded-xl p-4 bg-white text-slate-900 space-y-2">
+            <div className="border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-4 bg-white text-slate-900 space-y-2">
               <div className="text-[11px] font-black text-slate-500">مجموعه گاتان · نت (CMMS)</div>
               {qrDataUrl && <img src={qrDataUrl} alt="QR Code" className="mx-auto w-44 h-44" />}
               <div className="text-sm font-black">{qrAsset.name}</div>
@@ -783,26 +747,21 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
               <div className="text-[10px] text-slate-500">برای گزارش خرابی و مشاهده سابقه اسکن کنید</div>
             </div>
             <div className="flex gap-2 justify-center print:hidden">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Printer className="h-4 w-4" />
-                <span>چاپ برچسب</span>
-              </button>
+              <ErpButton variant="primary" size="md" icon={<Printer className="w-4 h-4" />} onClick={() => window.print()}>
+                چاپ برچسب
+              </ErpButton>
               {onQuickReport && !isPeriodLocked && (
-                <button
-                  type="button"
+                <ErpButton
+                  variant="secondary"
+                  size="md"
                   onClick={() => {
                     const id = qrAsset.id;
                     setQrAsset(null);
                     onQuickReport(id);
                   }}
-                  className="px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer"
                 >
                   ثبت خرابی سریع
-                </button>
+                </ErpButton>
               )}
             </div>
           </div>
@@ -811,14 +770,16 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
 
       {/* Batch Printable QR Sheet */}
       {qrSheetOpen && (
-        <div className="fixed inset-0 z-[100] bg-slate-900/70 backdrop-blur-sm overflow-y-auto p-4 print:static print:bg-white print:p-0">
-          <div className="max-w-[210mm] mx-auto mb-3 flex items-center justify-between bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-xl px-4 py-2.5 print:hidden">
+        <div className="fixed inset-0 z-[200] bg-slate-950/75 backdrop-blur-sm overflow-y-auto p-4 print:static print:bg-white print:p-0">
+          <div className="max-w-[210mm] mx-auto mb-3 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 print:hidden">
             <span className="text-sm font-black">چاپ دسته‌ای برچسب QR تجهیزات ({toPersianDigits(slice.assets.length)})</span>
             <div className="flex gap-2">
-              <button type="button" onClick={() => window.print()} className="px-4 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer">
-                <Printer className="h-4 w-4" /><span>چاپ A4</span>
-              </button>
-              <button type="button" onClick={() => setQrSheetOpen(false)} className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">بستن</button>
+              <ErpButton variant="primary" size="sm" icon={<Printer className="w-4 h-4" />} onClick={() => window.print()}>
+                چاپ A4
+              </ErpButton>
+              <ErpButton variant="secondary" size="sm" onClick={() => setQrSheetOpen(false)}>
+                بستن
+              </ErpButton>
             </div>
           </div>
           <div className="max-w-[210mm] mx-auto bg-white text-slate-900 p-6 rounded-lg grid grid-cols-3 gap-4 print:shadow-none print:p-2">
@@ -841,11 +802,11 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
         const totalCost = wos.reduce((s, w) => s + Number(w.totalCost || 0), 0);
         const totalDowntime = wos.reduce((s, w) => s + Number(w.downtimeMinutes || 0), 0);
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex justify-end">
-            <div className="w-full max-w-lg bg-white dark:bg-zinc-900 h-full shadow-2xl border-r border-slate-200 dark:border-zinc-800 flex flex-col">
-              <div className="px-5 py-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
+          <div className="fixed inset-0 z-[200] bg-slate-950/55 backdrop-blur-sm flex justify-end">
+            <div className="w-full max-w-lg bg-white dark:bg-slate-900 h-full shadow-2xl border-r border-slate-200 dark:border-slate-800 flex flex-col">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                 <div>
-                  <h3 className="text-sm font-black text-slate-900 dark:text-zinc-100">{historyAsset.name}</h3>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">{historyAsset.name}</h3>
                   <div className="text-[11px] text-slate-500 tabular-nums">
                     کد اموال: {toPersianDigits(historyAsset.assetCode)} · {deptName(historyAsset.departmentId)} · {ASSET_STATUS_LABELS[historyAsset.status]}
                   </div>
@@ -869,7 +830,7 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-3 gap-2 text-center border border-slate-200 dark:border-zinc-800 rounded-xl p-3 tabular-nums">
+                <div className="grid grid-cols-3 gap-2 text-center border border-slate-200 dark:border-slate-800 rounded-xl p-3 tabular-nums">
                   <div>
                     <div className="text-[10px] text-slate-500">تعداد کار</div>
                     <div className="text-sm font-black">{toPersianDigits(wos.length)}</div>
@@ -889,7 +850,7 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                     href={historyAsset.manualUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-bold hover:underline"
+                    className="flex items-center gap-1.5 text-rose-600 dark:text-rose-400 font-bold hover:underline"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
                     <span>باز کردن دفترچه راهنما</span>
@@ -897,11 +858,14 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                 )}
 
                 <div className="space-y-2">
-                  <div className="font-black text-slate-700 dark:text-zinc-200">سوابق خرابی و تعمیرات در این دوره</div>
+                  <div className="font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                    سوابق خرابی و تعمیرات در این دوره
+                  </div>
                   {wos.length === 0 ? (
                     <p className="text-slate-500 py-4 text-center">سابقه‌ای در این دوره ثبت نشده است.</p>
                   ) : wos.map((w) => (
-                    <div key={w.id} className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 space-y-1">
+                    <div key={w.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1">
                       <div className="flex items-center justify-between font-bold">
                         <span>{w.title}</span>
                         <span className="text-[11px] text-slate-500">{WO_STATUS_LABELS[w.status]}</span>
@@ -913,28 +877,27 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                   ))}
                 </div>
               </div>
-              <div className="p-4 border-t border-slate-200 dark:border-zinc-800 flex items-center gap-2">
+              <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
                 {onQuickReport && !isPeriodLocked && (
-                  <button
-                    type="button"
+                  <ErpButton
+                    variant="primary"
+                    className="flex-1"
                     onClick={() => {
                       const id = historyAsset.id;
                       setHistoryAsset(null);
                       onQuickReport(id);
                     }}
-                    className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
                   >
                     ثبت سریع خرابی
-                  </button>
+                  </ErpButton>
                 )}
-                <button
-                  type="button"
+                <ErpButton
+                  variant="secondary"
+                  icon={<Printer className="w-4 h-4" />}
                   onClick={() => onPrint({ type: 'asset_history', asset: historyAsset })}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Printer className="h-4 w-4" />
-                  <span>چاپ کارت</span>
-                </button>
+                  چاپ کارت
+                </ErpButton>
               </div>
             </div>
           </div>

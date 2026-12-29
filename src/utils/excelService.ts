@@ -323,6 +323,12 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     productId: f.productId,
     ingredients: JSON.stringify(f.ingredients || []),
     batchSpec: f.batchSpec ? JSON.stringify(f.batchSpec) : '',
+    stages: f.stages && f.stages.length > 0 ? JSON.stringify(f.stages) : '',
+    laborAllocationMode: f.laborAllocationMode || '',
+    productionSectionId: f.productionSectionId || '',
+    productLaborStaffCount: f.productLaborStaffCount !== undefined ? f.productLaborStaffCount : '',
+    productLaborMinutes: f.productLaborMinutes !== undefined ? f.productLaborMinutes : '',
+    packagingItems: f.packagingItems && f.packagingItems.length > 0 ? JSON.stringify(f.packagingItems) : '',
     name: f.name || '',
     isActive: f.isActive || false
   }));
@@ -610,7 +616,10 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     periodId: r.periodId,
     employeeCode: r.employeeCode,
     departmentCategoryId: r.departmentCategoryId,
-    salaryShare: r.salaryShare
+    productionSectionId: r.productionSectionId || '',
+    sharePercent: r.sharePercent !== undefined ? r.sharePercent : '',
+    salaryShare: r.salaryShare,
+    updatedAt: r.updatedAt || '',
   }));
   addSheet(allocationsExport, "Personnel_Allocations");
 
@@ -959,6 +968,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     contractSeniorityBase: (c as any).contractSeniorityBase || 0,
     isActive: c.isActive !== undefined ? (c.isActive ? 'بله' : 'خیر') : 'بله',
     role: c.role,
+    positionId: c.positionId || '',
     notes: c.notes || '',
     createdAt: c.createdAt || '',
     fullName: c.fullName || '',
@@ -1680,6 +1690,27 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   addPayloadCollectionSheet(db.maintenanceWorkOrders, "Maint_Work_Orders");
   addPayloadCollectionSheet(db.maintenancePurchaseRequests, "Maint_Purchase_Reqs");
 
+  // 82c. Org Chart & Positions (چارت سازمانی و سمت‌ها) — strictly isolated per periodId
+  const orgPositionsExport = (db.orgPositions || []).map((pos) => ({
+    id: pos.id,
+    periodId: pos.periodId,
+    code: pos.code || '',
+    title: pos.title,
+    parentId: pos.parentId || '',
+    departmentId: pos.departmentId || '',
+    productionSectionId: pos.productionSectionId || '',
+    costType: pos.costType || 'direct_production',
+    headcountCapacity: Math.max(1, Number(pos.headcountCapacity || 1)),
+    jobSummary: pos.jobSummary || '',
+    defaultResponsibilityAllowance: pos.defaultResponsibilityAllowance ?? '',
+    isActive: pos.isActive !== false ? 'بله' : 'خیر',
+    createdAt: pos.createdAt || '',
+    updatedAt: pos.updatedAt || '',
+  }));
+  if (orgPositionsExport.length > 0) {
+    addSheet(orgPositionsExport, "Org_Positions");
+  }
+
   // 83. Period-Scoped Extra Configs (قابلیت‌های پرسنل، قالب قرارداد و قوانین حقوق به تفکیک دوره)
   const hasPeriodScopedConfigs =
     (db.personnelCapabilitiesByPeriod && Object.keys(db.personnelCapabilitiesByPeriod).length > 0) ||
@@ -2024,15 +2055,30 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   // 10. Product Formulas
   const formulasRows = getSheetData("Product_Formulas");
   if (formulasRows) {
-    result.productFormulas = formulasRows.map(r => ({
-      id: String(r.id || ''),
-      periodId: String(r.periodId || ''),
-      productId: String(r.productId || ''),
-      ingredients: parseJSON(r.ingredients, []),
-      batchSpec: r.batchSpec ? parseJSON(r.batchSpec, undefined) : undefined,
-      name: r.name ? String(r.name) : undefined,
-      isActive: r.isActive === true || r.isActive === 'true' || r.isActive === 1 || r.isActive === '1' ? true : undefined,
-    })).filter(x => x.id);
+    result.productFormulas = formulasRows.map(r => {
+      const parsedStages = r.stages ? parseJSON(r.stages, undefined) : undefined;
+      const parsedPackaging = r.packagingItems ? parseJSON(r.packagingItems, undefined) : undefined;
+      const rawLaborMode = r.laborAllocationMode ? String(r.laborAllocationMode).trim() : '';
+      const validLaborMode: 'none' | 'product' | 'per_stage' | undefined =
+        rawLaborMode === 'none' || rawLaborMode === 'product' || rawLaborMode === 'per_stage'
+          ? rawLaborMode
+          : undefined;
+      return {
+        id: String(r.id || ''),
+        periodId: String(r.periodId || ''),
+        productId: String(r.productId || ''),
+        ingredients: parseJSON(r.ingredients, []),
+        batchSpec: r.batchSpec ? parseJSON(r.batchSpec, undefined) : undefined,
+        stages: Array.isArray(parsedStages) ? parsedStages : undefined,
+        laborAllocationMode: validLaborMode,
+        productionSectionId: r.productionSectionId ? String(r.productionSectionId) : undefined,
+        productLaborStaffCount: r.productLaborStaffCount !== undefined && r.productLaborStaffCount !== '' ? parseNumber(r.productLaborStaffCount) : undefined,
+        productLaborMinutes: r.productLaborMinutes !== undefined && r.productLaborMinutes !== '' ? parseNumber(r.productLaborMinutes) : undefined,
+        packagingItems: Array.isArray(parsedPackaging) ? parsedPackaging : undefined,
+        name: r.name ? String(r.name) : undefined,
+        isActive: r.isActive === true || r.isActive === 'true' || r.isActive === 1 || r.isActive === '1' ? true : undefined,
+      };
+    }).filter(x => x.id);
   }
 
   // 11. Personnel
@@ -2212,7 +2258,10 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       periodId: String(r.periodId || ''),
       employeeCode: String(r.employeeCode || ''),
       departmentCategoryId: String(r.departmentCategoryId || ''),
-      salaryShare: r.salaryShare !== undefined ? parseNumber(r.salaryShare) : undefined,
+      productionSectionId: r.productionSectionId ? String(r.productionSectionId).trim() : undefined,
+      sharePercent: r.sharePercent !== undefined && r.sharePercent !== '' ? parseNumber(r.sharePercent) : undefined,
+      salaryShare: r.salaryShare !== undefined && r.salaryShare !== '' ? parseNumber(r.salaryShare) : undefined,
+      updatedAt: r.updatedAt ? String(r.updatedAt) : undefined,
     })).filter(x => x.id);
   }
 
@@ -2621,6 +2670,7 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
         contractBaseSalary: parseNumber(r.contractBaseSalary),
         contractSeniorityBase: parseNumber(r.contractSeniorityBase),
         role: String(r.role || 'کارگر خط تولید'),
+        positionId: r.positionId ? String(r.positionId).trim() : undefined,
         notes: r.notes ? String(r.notes) : undefined,
         createdAt: r.createdAt ? String(r.createdAt) : undefined,
         fullName: r.fullName ? String(r.fullName) : undefined,
@@ -3375,6 +3425,44 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   result.maintenanceRequests = restorePayloadCollection("Maint_Requests", currentDb.maintenanceRequests || []);
   result.maintenanceWorkOrders = restorePayloadCollection("Maint_Work_Orders", currentDb.maintenanceWorkOrders || []);
   result.maintenancePurchaseRequests = restorePayloadCollection("Maint_Purchase_Reqs", currentDb.maintenancePurchaseRequests || []);
+
+  // 78c. Org Chart & Positions (backward-compatible with older Excel backups lacking Org_Positions)
+  const orgPositionsRows = getSheetData("Org_Positions");
+  if (orgPositionsRows) {
+    result.orgPositions = orgPositionsRows
+      .map((r) => {
+        const rawCost = String(r.costType || '').trim();
+        const costType: 'direct_production' | 'indirect_production' | 'admin_sales' =
+          rawCost === 'indirect_production' || rawCost === 'admin_sales' ? rawCost : 'direct_production';
+        const rawActive = r.isActive;
+        const isActive =
+          rawActive === undefined || rawActive === ''
+            ? true
+            : rawActive === true || rawActive === 'true' || rawActive === 1 || rawActive === '1' || rawActive === 'بله';
+        return {
+          id: String(r.id || ''),
+          periodId: String(r.periodId || ''),
+          code: r.code ? String(r.code).trim() : undefined,
+          title: String(r.title || '').trim(),
+          parentId: r.parentId ? String(r.parentId).trim() : undefined,
+          departmentId: r.departmentId ? String(r.departmentId).trim() : undefined,
+          productionSectionId: r.productionSectionId ? String(r.productionSectionId).trim() : undefined,
+          costType,
+          headcountCapacity: Math.max(1, parseNumber(r.headcountCapacity) || 1),
+          jobSummary: r.jobSummary ? String(r.jobSummary) : undefined,
+          defaultResponsibilityAllowance:
+            r.defaultResponsibilityAllowance !== undefined && r.defaultResponsibilityAllowance !== ''
+              ? parseNumber(r.defaultResponsibilityAllowance)
+              : undefined,
+          isActive,
+          createdAt: r.createdAt ? String(r.createdAt) : undefined,
+          updatedAt: r.updatedAt ? String(r.updatedAt) : undefined,
+        };
+      })
+      .filter((x) => x.id && x.title);
+  } else {
+    result.orgPositions = currentDb.orgPositions || [];
+  }
   if (!dailyDeptOrdersRows) {
     const legacyDailyDeptRows = getSheetData("Daily_Department_Orders");
     if (legacyDailyDeptRows) {

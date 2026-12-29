@@ -81,6 +81,7 @@ const MaintenanceManagement = lazyWithRetry(
 );
 import { OfflineErpQueueBanner } from './components/erp/OfflineErpQueueBanner';
 import {
+  canAccessMaintenanceAccountingQueue,
   canAccessTab,
   getFirstAllowedTab,
   isAdminUser,
@@ -3035,14 +3036,18 @@ function ErpApplication({
     { id: 'payroll', label: 'حقوق و دستمزد', shortLabel: 'حقوق و دستمزد', icon: <GraduationCap className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
-    { id: 'maintenance', label: 'تعمیرات و نگهداری (نت / CMMS)', shortLabel: 'تعمیرات و نگهداری', icon: <Wrench className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'maintenance', label: 'تعمیرات و نگهداری (نت / CMMS)', shortLabel: 'تعمیرات و نگهداری', icon: <Wrench className="h-4.5 w-4.5 text-rose-400 shrink-0" /> },
     { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'sepidar_pos', label: 'مدیریت سرویس صندوق سپیدار', shortLabel: 'سرویس صندوق سپیدار', icon: <Database className="h-4.5 w-4.5 text-cyan-400 shrink-0" /> },
     { id: 'saman_accounting', label: 'مدیریت اطلاعات حسابداری Saman', shortLabel: 'حسابداری Saman', icon: <HardDrive className="h-4.5 w-4.5 text-indigo-400 shrink-0" /> },
     { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
   ];
 
-  const accessibleNavItems = navItems.filter((item) => canAccessTab(currentUser, item.id));
+  const accessibleNavItems = navItems.filter((item) =>
+    item.id === 'maintenance'
+      ? canAccessTab(currentUser, 'maintenance') || canAccessMaintenanceAccountingQueue(currentUser)
+      : canAccessTab(currentUser, item.id)
+  );
   const navGroups: Array<{ id: string; title: string; items: typeof navItems }> = [
     { id: 'sales_customers', title: 'فروش و مشتریان', ids: ['sales', 'customers', 'online_store', 'dibal_scale'] as SystemTabId[] },
     { id: 'inventory_production', title: 'انبار، تولید و نت', ids: ['items', 'production_planning', 'daily_waste_surplus', 'cogs', 'maintenance'] as SystemTabId[] },

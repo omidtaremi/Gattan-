@@ -1,0 +1,1338 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Digital Workshop Formulation Entry Modal ("ورود سریع فرم کارگاهی / فرمولاسیون چندمرحله‌ای")
+ * Mirrors the simplified A4 printable workshop sheet with Progressive Disclosure:
+ * - Default view is calm and single-stage.
+ * - Advanced features (+ افزودن مرحله دیگر, مقدار خراب‌شده / شکسته, ذخیره به‌عنوان پایه مشترک,
+ *   بسته‌بندی مصرف‌شده در بچ, + افزودن از فرمول یا مرحله دیگر) open cleanly on click.
+ * - Live transparent preview panel shows input weight, natural baking loss, scrap, material &
+ *   packaging cost, section-based labor rate source (with 3-tier fallback warning), and final unit cost.
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Plus,
+  Trash2,
+  Copy,
+  Layers,
+  AlertTriangle,
+  Package,
+  Clock,
+  Lock,
+  Sparkles,
+  CheckCircle2,
+  Scale,
+  Users,
+} from 'lucide-react';
+import type {
+  AppDatabase,
+  Department,
+  FormulaLaborMode,
+  Item,
+  Product,
+  ProductCategory,
+  ProductFormula,
+  ProductFormulaItem,
+  ProductFormulaStage,
+  ProductionSection,
+} from '../../types';
+import { UnifiedModal, ErpButton } from '../ui/UnifiedErpUi';
+import SearchableSelect from '../SearchableSelect';
+import { RialInput } from '../ui/RialInput';
+import { useErpFeedback } from '../ui/ToastContext';
+import { nextSimpleId } from '../../utils/simpleId';
+import {
+  calculateMultiStageFormula,
+  hasMultiStageConfig,
+  syncFlatIngredientsFromStages,
+  type LaborRateContext,
+} from '../../utils/multiStageCogsEngine';
+import {
+  doesFormulaMatchProduct,
+  formatWithCommas,
+  getMaterialFormulaKey,
+  getProductFormulaKey,
+  toPersianDigits,
+} from '../../utils/persianUtils';
+import CopyFormulaOrStageModal from './CopyFormulaOrStageModal';
+
+export interface WorkshopMultiStageFormulaModalProps {
+  open: boolean;
+  onClose: () => void;
+  db: AppDatabase;
+  activePeriodId: string;
+  selectedYear: number;
+  selectedMonth: number;
+  isPeriodLocked?: boolean;
+  initialProductId?: string;
+  payrollPeriodIdsByYearMonth?: Record<string, Set<string>>;
+  defaultYear?: number;
+  defaultMonth?: number;
+  resolveRawPrice?: (rawItem: Item) => number;
+  wipCostMap?: Record<string, number>;
+  onUpdateDb: (updated: AppDatabase) => void;
+}
+
+const makeStageId = () => `stg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+const makeEmptyStage = (name = 'مرحله اول: آماده‌سازی و پخت'): ProductFormulaStage => ({
+  id: makeStageId(),
+  name,
+  ingredients: [],
+});
+
+const PERSIAN_MONTHS = [
+  'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
+  'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند',
+];
+
+export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaModalProps> = ({
+  open,
+  onClose,
+  db,
+  activePeriodId,
+  selectedYear,
+  selectedMonth,
+  isPeriodLocked = false,
+  initialProductId,
+  payrollPeriodIdsByYearMonth,
+  defaultYear,
+  defaultMonth,
+  resolveRawPrice,
+  wipCostMap,
+  onUpdateDb,
+}) => {
+  const feedback = useErpFeedback();
+
+  const periodProducts = useMemo(
+    () => (db.products || []).filter((p) => p.periodId === activePeriodId),
+    [db.products, activePeriodId]
+  );
+  const periodFormulas = useMemo(
+    () => (db.productFormulas || []).filter((f) => f.periodId === activePeriodId),
+    [db.productFormulas, activePeriodId]
+  );
+  const periodItems = useMemo(
+    () => (db.items || []).filter((i) => i.periodId === activePeriodId),
+    [db.items, activePeriodId]
+  );
+  const periodConversions = useMemo(
+    () => (db.unitConversions || []).filter((c) => c.periodId === activePeriodId),
+    [db.unitConversions, activePeriodId]
+  );
+  const periodDepartments: Department[] = useMemo(
+    () => (db.departments || []).filter((d) => d.periodId === activePeriodId),
+    [db.departments, activePeriodId]
+  );
+  const periodCategories: ProductCategory[] = useMemo(
+    () => (db.productCategories || []).filter((c) => c.periodId === activePeriodId),
+    [db.productCategories, activePeriodId]
+  );
+  const periodSections: ProductionSection[] = useMemo(
+    () => (db.productionSections || []).filter((s) => s.periodId === activePeriodId),
+    [db.productionSections, activePeriodId]
+  );
+
+  // Form state
+  const [targetProductId, setTargetProductId] = useState('');
+  const [stages, setStages] = useState<ProductFormulaStage[]>([makeEmptyStage()]);
+  const [packagingItems, setPackagingItems] = useState<ProductFormulaItem[]>([]);
+  const [showPackaging, setShowPackaging] = useState(false);
+  const [expandedScrapStageIds, setExpandedScrapStageIds] = useState<Set<string>>(new Set());
+  const [laborMode, setLaborMode] = useState<FormulaLaborMode>('product');
+  const [productionSectionId, setProductionSectionId] = useState('');
+  const [productStaffCount, setProductStaffCount] = useState<string>('');
+  const [productMinutes, setProductMinutes] = useState<string>('');
+  const [manualFallbackRate, setManualFallbackRate] = useState<number>(0);
+
+  // Quick ingredient picker per stage
+  const [draftMatByStage, setDraftMatByStage] = useState<Record<string, string>>({});
+  const [draftQtyByStage, setDraftQtyByStage] = useState<Record<string, string>>({});
+  const [draftPkgMat, setDraftPkgMat] = useState('');
+  const [draftPkgQty, setDraftPkgQty] = useState('');
+
+  // Copy modal state
+  const [copyModalTargetStageId, setCopyModalTargetStageId] = useState<string | null>(null);
+
+  const selectedProduct = useMemo(
+    () => periodProducts.find((p) => p.id === targetProductId),
+    [periodProducts, targetProductId]
+  );
+  const isUnitBased = selectedProduct?.unit === 'عدد';
+  const isTargetWip = Boolean(selectedProduct?.isWip);
+
+  const targetDeptId = useMemo(() => {
+    if (!selectedProduct?.categoryId) return undefined;
+    return periodCategories.find((c) => c.id === selectedProduct.categoryId)?.departmentId;
+  }, [selectedProduct, periodCategories]);
+
+  // Options
+  const productOptions = useMemo(
+    () =>
+      periodProducts.map((p) => ({
+        value: p.id,
+        label: p.name,
+        subLabel: [
+          p.isWip ? 'پایه مشترک / نیمه‌ساخته' : p.unit === 'عدد' ? 'عددی' : 'وزنی (کیلو)',
+          p.accountId || p.code,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        searchText: `${p.name} ${p.code || ''} ${p.accountId || ''}`,
+      })),
+    [periodProducts]
+  );
+
+  const materialOptions = useMemo(() => {
+    const rawOpts = periodItems.map((it) => ({
+      value: getMaterialFormulaKey(it),
+      label: it.name,
+      subLabel: `ماده اولیه · ${it.unit}`,
+      searchText: `${it.name} ${it.code || ''} ${it.accountId || ''}`,
+    }));
+    const wipOpts = periodProducts
+      .filter((p) => p.isWip && p.id !== targetProductId)
+      .map((w) => ({
+        value: getProductFormulaKey(w),
+        label: w.name,
+        subLabel: `پایه مشترک / نیمه‌ساخته · ${w.unit}`,
+        searchText: `${w.name} ${w.code || ''} ${w.accountId || ''}`,
+      }));
+    return [...wipOpts, ...rawOpts];
+  }, [periodItems, periodProducts, targetProductId]);
+
+  const sectionOptions = useMemo(
+    () =>
+      periodSections.map((s) => {
+        const deptName = periodDepartments.find((d) => d.id === s.departmentCategoryId)?.name;
+        return {
+          value: s.id,
+          label: s.name,
+          subLabel: deptName,
+        };
+      }),
+    [periodSections, periodDepartments]
+  );
+
+  // Hydrate form from selected product's active formula
+  const loadProductIntoForm = (prodId: string) => {
+    const prod = periodProducts.find((p) => p.id === prodId);
+    if (!prod) {
+      setStages([makeEmptyStage()]);
+      setPackagingItems([]);
+      setShowPackaging(false);
+      setExpandedScrapStageIds(new Set());
+      setLaborMode('product');
+      setProductionSectionId('');
+      setProductStaffCount('');
+      setProductMinutes('');
+      return;
+    }
+
+    const activeF =
+      periodFormulas.find((f) => doesFormulaMatchProduct(f.productId, prod) && f.isActive) ||
+      periodFormulas.find((f) => doesFormulaMatchProduct(f.productId, prod));
+
+    if (activeF && hasMultiStageConfig(activeF)) {
+      const clonedStages = activeF.stages!.map((s) => ({
+        ...s,
+        ingredients: (s.ingredients || []).map((i) => ({ ...i })),
+      }));
+      setStages(clonedStages);
+      const scrapIds = new Set<string>();
+      clonedStages.forEach((s) => {
+        if ((s.scrapWeight || 0) > 0 || (s.scrapQty || 0) > 0) scrapIds.add(s.id);
+      });
+      setExpandedScrapStageIds(scrapIds);
+
+      const pkgs = (activeF.packagingItems || []).map((i) => ({ ...i, excludeFromBatchWeight: true }));
+      setPackagingItems(pkgs);
+      setShowPackaging(pkgs.length > 0);
+      setLaborMode(prod.isWip ? 'none' : activeF.laborAllocationMode || 'product');
+      setProductionSectionId(activeF.productionSectionId || '');
+      setProductStaffCount(
+        activeF.productLaborStaffCount !== undefined ? String(activeF.productLaborStaffCount) : ''
+      );
+      setProductMinutes(
+        activeF.productLaborMinutes !== undefined ? String(activeF.productLaborMinutes) : ''
+      );
+    } else if (activeF) {
+      // Gently load legacy flat formula into stage 1 WITHOUT modifying original until save
+      const regularIngs = (activeF.ingredients || [])
+        .filter((i) => !i.excludeFromBatchWeight)
+        .map((i) => ({ ...i }));
+      const pkgIngs = (activeF.ingredients || [])
+        .filter((i) => i.excludeFromBatchWeight)
+        .map((i) => ({ ...i, excludeFromBatchWeight: true }));
+      const st: ProductFormulaStage = {
+        id: makeStageId(),
+        name: 'مرحله اول: آماده‌سازی و پخت',
+        ingredients: regularIngs,
+        outputWeight: activeF.batchSpec?.outputWeight || undefined,
+      };
+      setStages([st]);
+      setPackagingItems(pkgIngs);
+      setShowPackaging(pkgIngs.length > 0);
+      setExpandedScrapStageIds(new Set());
+      setLaborMode(prod.isWip ? 'none' : 'product');
+      setProductionSectionId('');
+      setProductStaffCount('');
+      setProductMinutes('');
+    } else {
+      setStages([makeEmptyStage()]);
+      setPackagingItems([]);
+      setShowPackaging(false);
+      setExpandedScrapStageIds(new Set());
+      setLaborMode(prod.isWip ? 'none' : 'product');
+      setProductionSectionId('');
+      setProductStaffCount('');
+      setProductMinutes('');
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const initId = initialProductId || '';
+    setTargetProductId(initId);
+    loadProductIntoForm(initId);
+    setDraftMatByStage({});
+    setDraftQtyByStage({});
+    setDraftPkgMat('');
+    setDraftPkgQty('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialProductId]);
+
+  const handleSelectProduct = (prodId: string) => {
+    setTargetProductId(prodId);
+    loadProductIntoForm(prodId);
+  };
+
+  // Labor rate context for live preview
+  const laborContext: LaborRateContext = useMemo(
+    () => ({
+      periodId: activePeriodId,
+      year: selectedYear,
+      month: selectedMonth,
+      payrollItems: db.payrollItems || [],
+      personnelAllocations: db.personnelAllocations || [],
+      personnel: db.personnel || [],
+      productionSections: periodSections,
+      departments: periodDepartments,
+      monthlyWorkdaySettings: db.monthlyWorkdaySettings || [],
+      manualFallbackRatePerMinute: manualFallbackRate > 0 ? manualFallbackRate : undefined,
+      payrollPeriodIdsByYearMonth,
+      defaultYear,
+      defaultMonth,
+    }),
+    [
+      activePeriodId,
+      selectedYear,
+      selectedMonth,
+      db.payrollItems,
+      db.personnelAllocations,
+      db.personnel,
+      db.monthlyWorkdaySettings,
+      periodSections,
+      periodDepartments,
+      manualFallbackRate,
+      payrollPeriodIdsByYearMonth,
+      defaultYear,
+      defaultMonth,
+    ]
+  );
+
+  // Live preview calculation
+  const preview = useMemo(() => {
+    const mockProduct: Product =
+      selectedProduct ||
+      ({
+        id: '__preview__',
+        periodId: activePeriodId,
+        name: 'پیش‌نمایش',
+        categoryId: '',
+        unit: 'کیلو',
+        packageType: 'سلفون',
+        qtyPerPackage: 1,
+        weightPerPackage: 1,
+        salePrice: 0,
+        cogsPrice: 0,
+      } as Product);
+    const mockFormula: ProductFormula = {
+      id: '__preview__',
+      periodId: activePeriodId,
+      productId: mockProduct.id,
+      ingredients: syncFlatIngredientsFromStages(stages, packagingItems),
+      stages,
+      packagingItems,
+      laborAllocationMode: isTargetWip ? 'none' : laborMode,
+      productionSectionId: productionSectionId || undefined,
+      productLaborStaffCount: Number(productStaffCount) || 0,
+      productLaborMinutes: Number(productMinutes) || 0,
+    };
+    return calculateMultiStageFormula({
+      formula: mockFormula,
+      product: mockProduct,
+      items: periodItems,
+      products: periodProducts,
+      conversions: periodConversions,
+      laborContext,
+      fallbackDepartmentId: targetDeptId,
+      resolveRawPrice,
+      wipCostMap,
+    });
+  }, [
+    selectedProduct,
+    activePeriodId,
+    stages,
+    packagingItems,
+    isTargetWip,
+    laborMode,
+    productionSectionId,
+    productStaffCount,
+    productMinutes,
+    periodItems,
+    periodProducts,
+    periodConversions,
+    laborContext,
+    targetDeptId,
+    resolveRawPrice,
+    wipCostMap,
+  ]);
+
+  // Stage mutations
+  const updateStage = (stageId: string, patch: Partial<ProductFormulaStage>) => {
+    setStages((prev) => prev.map((s) => (s.id === stageId ? { ...s, ...patch } : s)));
+  };
+
+  const addStage = () => {
+    const nextIdx = stages.length + 1;
+    const defaultNames = [
+      'مرحله اول: آماده‌سازی و پخت',
+      'مرحله دوم: فیلینگ / مربا / شکلات',
+      'مرحله سوم: تزیین و روکش',
+    ];
+    const name = defaultNames[nextIdx - 1] || `مرحله ${toPersianDigits(nextIdx)}`;
+    setStages((prev) => [...prev, makeEmptyStage(name)]);
+  };
+
+  const removeStage = (stageId: string) => {
+    if (stages.length <= 1) return;
+    setStages((prev) => prev.filter((s) => s.id !== stageId));
+  };
+
+  const addIngredientToStage = (stageId: string) => {
+    const matKey = draftMatByStage[stageId] || '';
+    const qty = Number(draftQtyByStage[stageId] || 0);
+    if (!matKey || !(qty > 0)) {
+      feedback.warning('لطفاً ماده اولیه و مقدار مثبت را وارد کنید.');
+      return;
+    }
+    setStages((prev) =>
+      prev.map((s) =>
+        s.id === stageId
+          ? { ...s, ingredients: [...(s.ingredients || []), { rawMaterialId: matKey, quantity: qty }] }
+          : s
+      )
+    );
+    setDraftMatByStage((p) => ({ ...p, [stageId]: '' }));
+    setDraftQtyByStage((p) => ({ ...p, [stageId]: '' }));
+  };
+
+  const removeIngredientFromStage = (stageId: string, idx: number) => {
+    setStages((prev) =>
+      prev.map((s) =>
+        s.id === stageId
+          ? { ...s, ingredients: (s.ingredients || []).filter((_, i) => i !== idx) }
+          : s
+      )
+    );
+  };
+
+  const addPackagingItem = () => {
+    const qty = Number(draftPkgQty || 0);
+    if (!draftPkgMat || !(qty > 0)) {
+      feedback.warning('لطفاً قلم بسته‌بندی و مقدار مصرف را مشخص کنید.');
+      return;
+    }
+    setPackagingItems((prev) => [
+      ...prev,
+      { rawMaterialId: draftPkgMat, quantity: qty, excludeFromBatchWeight: true },
+    ]);
+    setDraftPkgMat('');
+    setDraftPkgQty('');
+  };
+
+  const handleApplyCopy = (res: {
+    copiedItems: ProductFormulaItem[];
+    copiedPackagingItems: ProductFormulaItem[];
+    sourceProductName: string;
+    copiedStageName?: string;
+  }) => {
+    if (!copyModalTargetStageId) return;
+    setStages((prev) =>
+      prev.map((s) =>
+        s.id === copyModalTargetStageId
+          ? { ...s, ingredients: [...(s.ingredients || []), ...res.copiedItems] }
+          : s
+      )
+    );
+    if (res.copiedPackagingItems.length > 0) {
+      setPackagingItems((prev) => [...prev, ...res.copiedPackagingItems]);
+      setShowPackaging(true);
+    }
+    feedback.success(
+      `${toPersianDigits(res.copiedItems.length)} قلم از «${res.sourceProductName}»${
+        res.copiedStageName ? ` (${res.copiedStageName})` : ''
+      } اضافه شد.`
+    );
+  };
+
+  const toggleScrapRow = (stageId: string) => {
+    setExpandedScrapStageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stageId)) next.delete(stageId);
+      else next.add(stageId);
+      return next;
+    });
+  };
+
+  // Save & convert to Formula + auto-create/update WIP products for stages marked saveAsWip
+  const handleSave = () => {
+    if (isPeriodLocked) {
+      feedback.error('دوره مالی قفل است و امکان ثبت فرمول وجود ندارد.');
+      return;
+    }
+    if (!selectedProduct) {
+      feedback.warning('لطفاً ابتدا محصول هدف را انتخاب کنید.');
+      return;
+    }
+    const hasAnyIngredient =
+      stages.some((s) => (s.ingredients || []).length > 0) || packagingItems.length > 0;
+    if (!hasAnyIngredient) {
+      feedback.warning('حداقل یک ماده اولیه در یکی از مراحل وارد کنید.');
+      return;
+    }
+
+    let nextProducts = [...(db.products || [])];
+    let nextFormulas = [...(db.productFormulas || [])];
+    const finalizedStages: ProductFormulaStage[] = [];
+
+    for (const st of stages) {
+      let linkedWipId = st.linkedWipProductId;
+      if (st.saveAsWip && (st.ingredients || []).length > 0) {
+        const existingWip = linkedWipId
+          ? nextProducts.find((p) => p.periodId === activePeriodId && p.id === linkedWipId)
+          : undefined;
+        const wipName = `${st.name} (${selectedProduct.name})`;
+
+        if (existingWip) {
+          linkedWipId = existingWip.id;
+        } else {
+          const newWipId = nextSimpleId(nextProducts, 'prod');
+          const wipProduct: Product = {
+            id: newWipId,
+            periodId: activePeriodId,
+            name: wipName,
+            code: `WIP-${newWipId.toUpperCase()}`,
+            accountId: `WIP-${newWipId.toUpperCase()}`,
+            barcode: '',
+            categoryId: selectedProduct.categoryId,
+            unit: 'کیلو',
+            packageType: 'سلفون',
+            qtyPerPackage: 1,
+            weightPerPackage: 1,
+            salePrice: 0,
+            cogsPrice: 0,
+            isWip: true,
+          };
+          nextProducts.push(wipProduct);
+          linkedWipId = newWipId;
+        }
+
+        // Upsert pure-material formula for this WIP (strictly NO labor)
+        const wipObj = nextProducts.find((p) => p.id === linkedWipId)!;
+        const wipKey = getProductFormulaKey(wipObj);
+        const existingWipFormulaIdx = nextFormulas.findIndex(
+          (f) => f.periodId === activePeriodId && doesFormulaMatchProduct(f.productId, wipObj)
+        );
+        const wipStageCopy: ProductFormulaStage = {
+          id: `${st.id}-wip`,
+          name: st.name,
+          ingredients: (st.ingredients || []).map((i) => ({ ...i })),
+          outputWeight: st.outputWeight,
+          outputQty: st.outputQty,
+          scrapWeight: st.scrapWeight,
+          scrapQty: st.scrapQty,
+        };
+        const wipFormulaPayload: ProductFormula = {
+          id:
+            existingWipFormulaIdx >= 0
+              ? nextFormulas[existingWipFormulaIdx].id
+              : nextSimpleId(nextFormulas, 'frm'),
+          periodId: activePeriodId,
+          productId: wipKey,
+          name: `فرمول نیمه‌ساخته ${st.name}`,
+          isActive: true,
+          ingredients: syncFlatIngredientsFromStages([wipStageCopy], []),
+          stages: [wipStageCopy],
+          laborAllocationMode: 'none',
+        };
+        if (existingWipFormulaIdx >= 0) {
+          nextFormulas[existingWipFormulaIdx] = wipFormulaPayload;
+        } else {
+          nextFormulas.push(wipFormulaPayload);
+        }
+      }
+
+      finalizedStages.push({
+        ...st,
+        linkedWipProductId: st.saveAsWip ? linkedWipId : undefined,
+      });
+    }
+
+    const syncedFlat = syncFlatIngredientsFromStages(finalizedStages, packagingItems);
+    const prodFormulaKey = getProductFormulaKey(selectedProduct);
+    const existingIdx = nextFormulas.findIndex(
+      (f) =>
+        f.periodId === activePeriodId &&
+        doesFormulaMatchProduct(f.productId, selectedProduct) &&
+        (f.isActive || true)
+    );
+
+    const lastStage = finalizedStages[finalizedStages.length - 1];
+    const formulaPayload: ProductFormula = {
+      id: existingIdx >= 0 ? nextFormulas[existingIdx].id : nextSimpleId(nextFormulas, 'frm'),
+      periodId: activePeriodId,
+      productId: prodFormulaKey,
+      name:
+        existingIdx >= 0 && nextFormulas[existingIdx].name
+          ? nextFormulas[existingIdx].name
+          : 'فرمول اصلی',
+      isActive: true,
+      ingredients: syncedFlat,
+      stages: finalizedStages,
+      packagingItems: packagingItems.map((p) => ({ ...p, excludeFromBatchWeight: true })),
+      laborAllocationMode: isTargetWip ? 'none' : laborMode,
+      productionSectionId: productionSectionId || undefined,
+      productLaborStaffCount: Number(productStaffCount) > 0 ? Number(productStaffCount) : undefined,
+      productLaborMinutes: Number(productMinutes) > 0 ? Number(productMinutes) : undefined,
+      batchSpec: {
+        ingredients: syncedFlat,
+        outputWeight: lastStage?.outputWeight || undefined,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    if (existingIdx >= 0) {
+      nextFormulas[existingIdx] = formulaPayload;
+    } else {
+      nextFormulas.push(formulaPayload);
+    }
+
+    onUpdateDb({
+      ...db,
+      products: nextProducts,
+      productFormulas: nextFormulas,
+    });
+
+    feedback.success(
+      `فرمول «${selectedProduct.name}» با موفقیت ثبت شد (${
+        isUnitBased ? 'بهای هر ۱ عدد' : 'بهای هر کیلو'
+      }: ${formatWithCommas(Math.round(preview.unitTotalCost))} ریال).`
+    );
+    onClose();
+  };
+
+  return (
+    <>
+      <UnifiedModal
+        open={open}
+        onClose={onClose}
+        title="ورود سریع فرم کارگاهی و فرمولاسیون چندمرحله‌ای"
+        subtitle={`هم‌شکل با برگه چاپی کارگاه — محاسبه نرخ دستمزد بر مبنای ${PERSIAN_MONTHS[selectedMonth - 1]} ${toPersianDigits(selectedYear)}`}
+        icon={<Layers className="w-5 h-5" />}
+        maxWidth="5xl"
+        footer={
+          <div className="w-full flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums">
+              {selectedProduct ? (
+                <span>
+                  بهای تمام‌شده {isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'}:{' '}
+                  <strong className="text-rose-600 dark:text-rose-400 text-sm">
+                    {formatWithCommas(Math.round(preview.unitTotalCost))} ریال
+                  </strong>
+                </span>
+              ) : (
+                <span>ابتدا محصول مورد نظر را انتخاب کنید</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <ErpButton variant="secondary" onClick={onClose}>
+                انصراف
+              </ErpButton>
+              <ErpButton
+                variant="primary"
+                icon={<CheckCircle2 className="w-4 h-4" />}
+                onClick={handleSave}
+                disabled={isPeriodLocked || !selectedProduct}
+              >
+                ثبت و تبدیل به فرمول و بهای تمام‌شده
+              </ErpButton>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4 text-right" dir="rtl">
+          {isPeriodLocked && (
+            <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>این دوره مالی قفل است. نمایش فقط‌خواندنی فعال است و امکان ذخیره وجود ندارد.</span>
+            </div>
+          )}
+
+          {/* Product Picker */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Left/Main Form Column */}
+            <div className="lg:col-span-8 space-y-4">
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200 mb-1">
+                      محصول هدف
+                    </label>
+                    <SearchableSelect
+                      options={productOptions}
+                      value={targetProductId}
+                      onChange={handleSelectProduct}
+                      placeholder="نام یا کد محصول را انتخاب کنید..."
+                    />
+                  </div>
+                  {selectedProduct && (
+                    <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                      <span>نوع محاسبه:</span>
+                      <span className="text-slate-900 dark:text-slate-100">
+                        {isTargetWip
+                          ? 'پایه مشترک / نیمه‌ساخته (بدون دستمزد)'
+                          : isUnitBased
+                            ? 'عددی (قیمت هر ۱ عدد)'
+                            : 'وزنی (قیمت هر کیلوگرم)'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Stages (defaults to a single calm stage) */}
+              <div className="space-y-3">
+                {stages.map((stage, sIdx) => {
+                  const stageCalc = preview.stages[sIdx];
+                  const showScrap = expandedScrapStageIds.has(stage.id);
+                  const isLastStage = sIdx === stages.length - 1;
+
+                  return (
+                    <div
+                      key={stage.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3.5 space-y-3 shadow-xs"
+                    >
+                      {/* Stage header */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <span className="w-6 h-6 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-xs font-black flex items-center justify-center shrink-0 tabular-nums">
+                            {toPersianDigits(sIdx + 1)}
+                          </span>
+                          <input
+                            type="text"
+                            value={stage.name}
+                            onChange={(e) => updateStage(stage.id, { name: e.target.value })}
+                            placeholder="مثلاً: پخت بیسکویت پایه، مربا و شکلات، تزیین"
+                            className="flex-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-xs font-black text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setCopyModalTargetStageId(stage.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950/70 transition-colors cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>+ افزودن از فرمول یا مرحله دیگر</span>
+                          </button>
+
+                          {stages.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeStage(stage.id)}
+                              title="حذف مرحله"
+                              className="w-8 h-8 rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Ingredients list */}
+                      {(stage.ingredients || []).length > 0 && (
+                        <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                          <table className="w-full text-xs">
+                            <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
+                              <tr>
+                                <th className="py-1.5 px-2 text-right font-bold">ماده اولیه / پایه مشترک</th>
+                                <th className="py-1.5 px-2 text-center font-bold w-28">مقدار</th>
+                                <th className="py-1.5 px-2 text-left font-bold w-28">هزینه (ریال)</th>
+                                <th className="py-1.5 px-2 w-10"></th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                              {(stage.ingredients || []).map((ing, iIdx) => {
+                                const info = stageCalc?.itemsBreakdown[iIdx]?.eval;
+                                return (
+                                  <tr key={`${stage.id}-${iIdx}`}>
+                                    <td className="py-1.5 px-2 font-medium text-slate-800 dark:text-slate-100">
+                                      {info?.label || ing.rawMaterialId}
+                                      {info?.isWip && (
+                                        <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
+                                          (پایه مشترک)
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center">
+                                      <div className="inline-flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="0.1"
+                                          value={ing.quantity}
+                                          onChange={(e) => {
+                                            const next = [...(stage.ingredients || [])];
+                                            next[iIdx] = {
+                                              ...next[iIdx],
+                                              quantity: Number(e.target.value) || 0,
+                                            };
+                                            updateStage(stage.id, { ingredients: next });
+                                          }}
+                                          className="w-16 h-7 px-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center text-xs"
+                                        />
+                                        <span className="text-[10px] text-slate-500">
+                                          {info?.consumptionUnit || 'گرم'}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="py-1.5 px-2 text-left font-bold text-slate-700 dark:text-slate-200">
+                                      {formatWithCommas(Math.round(info?.totalCost || 0))}
+                                    </td>
+                                    <td className="py-1.5 px-1 text-center">
+                                      <button
+                                        type="button"
+                                        onClick={() => removeIngredientFromStage(stage.id, iIdx)}
+                                        className="text-slate-400 hover:text-red-500 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {/* Quick add ingredient bar */}
+                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_110px_auto] gap-2 items-center">
+                        <SearchableSelect
+                          options={materialOptions}
+                          value={draftMatByStage[stage.id] || ''}
+                          onChange={(val) => setDraftMatByStage((p) => ({ ...p, [stage.id]: val }))}
+                          placeholder="افزودن ماده اولیه یا پایه مشترک..."
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.1"
+                          placeholder="مقدار (گرم)"
+                          value={draftQtyByStage[stage.id] || ''}
+                          onChange={(e) => setDraftQtyByStage((p) => ({ ...p, [stage.id]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addIngredientToStage(stage.id);
+                            }
+                          }}
+                          className="h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-center tabular-nums"
+                        />
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<Plus className="w-3.5 h-3.5" />}
+                          onClick={() => addIngredientToStage(stage.id)}
+                        >
+                          افزودن
+                        </ErpButton>
+                      </div>
+
+                      {/* Output weight / qty row (matches printed workshop form!) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            وزن واقعی سالم پس از فر / این مرحله (گرم)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            placeholder={
+                              stageCalc && stageCalc.inputWeight > 0
+                                ? `ورودی: ${Math.round(stageCalc.inputWeight)} گرم`
+                                : 'مثلاً 850'
+                            }
+                            value={stage.outputWeight ?? ''}
+                            onChange={(e) =>
+                              updateStage(stage.id, {
+                                outputWeight: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-xs tabular-nums"
+                          />
+                        </div>
+
+                        {(isUnitBased || isLastStage) && isUnitBased && (
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                              تعداد سالم خروجی (برای کالای عددی)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="مثلاً 20"
+                              value={stage.outputQty ?? ''}
+                              onChange={(e) =>
+                                updateStage(stage.id, {
+                                  outputQty: e.target.value === '' ? undefined : Number(e.target.value),
+                                })
+                              }
+                              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-xs tabular-nums"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Progressive Disclosure toggles */}
+                      <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => toggleScrapRow(stage.id)}
+                          className="font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                        >
+                          {showScrap ? 'بستن بخش خراب‌شده / شکسته' : '+ ثبت مقدار خراب‌شده / شکسته'}
+                        </button>
+
+                        <label className="inline-flex items-center gap-1.5 font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(stage.saveAsWip)}
+                            onChange={(e) => updateStage(stage.id, { saveAsWip: e.target.checked })}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>ذخیره به‌عنوان پایه مشترک / نیمه‌ساخته</span>
+                        </label>
+                      </div>
+
+                      {showScrap && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-2.5 rounded-lg bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/60">
+                          <div>
+                            <label className="block text-[11px] font-bold text-amber-800 dark:text-amber-300 mb-1">
+                              وزن خراب‌شده / شکسته / سوخته (گرم)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={stage.scrapWeight ?? ''}
+                              onChange={(e) =>
+                                updateStage(stage.id, {
+                                  scrapWeight: e.target.value === '' ? undefined : Number(e.target.value),
+                                })
+                              }
+                              className="w-full h-8 px-2 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs tabular-nums"
+                            />
+                          </div>
+                          {isUnitBased && (
+                            <div>
+                              <label className="block text-[11px] font-bold text-amber-800 dark:text-amber-300 mb-1">
+                                تعداد خراب‌شده / شکسته
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={stage.scrapQty ?? ''}
+                                onChange={(e) =>
+                                  updateStage(stage.id, {
+                                    scrapQty: e.target.value === '' ? undefined : Number(e.target.value),
+                                  })
+                                }
+                                className="w-full h-8 px-2 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs tabular-nums"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Per-stage labor inputs (only shown when laborMode === 'per_stage' and NOT WIP) */}
+                      {!isTargetWip && laborMode === 'per_stage' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-1">زیربخش تولید</label>
+                            <SearchableSelect
+                              options={sectionOptions}
+                              value={stage.laborSectionId || ''}
+                              onChange={(v) => updateStage(stage.id, { laborSectionId: v || undefined })}
+                              placeholder="زیربخش..."
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-1">تعداد نفرات</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={stage.laborStaffCount ?? ''}
+                              onChange={(e) =>
+                                updateStage(stage.id, {
+                                  laborStaffCount: e.target.value === '' ? undefined : Number(e.target.value),
+                                })
+                              }
+                              className="w-full h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-500 mb-1">مدت زمان (دقیقه)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={stage.laborMinutes ?? ''}
+                              onChange={(e) =>
+                                updateStage(stage.id, {
+                                  laborMinutes: e.target.value === '' ? undefined : Number(e.target.value),
+                                })
+                              }
+                              className="w-full h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <ErpButton variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={addStage}>
+                    + افزودن مرحله دیگر
+                  </ErpButton>
+                  {!showPackaging && (
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      icon={<Package className="w-3.5 h-3.5" />}
+                      onClick={() => setShowPackaging(true)}
+                    >
+                      + بسته‌بندی مصرف‌شده در بچ
+                    </ErpButton>
+                  )}
+                </div>
+              </div>
+
+              {/* Packaging section (Progressive Disclosure — never affects batch weight!) */}
+              {showPackaging && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/30 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Package className="w-4 h-4 text-slate-500" />
+                      <span>بسته‌بندی مصرف‌شده در همین بچ (فقط ریالی — روی وزن اثر ندارد)</span>
+                    </div>
+                  </div>
+                  {packagingItems.length > 0 && (
+                    <div className="space-y-1">
+                      {packagingItems.map((pkg, idx) => {
+                        const evalInfo = preview.packagingBreakdown[idx]?.eval;
+                        return (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 tabular-nums"
+                          >
+                            <span className="font-medium truncate">{evalInfo?.label || pkg.rawMaterialId}</span>
+                            <div className="flex items-center gap-3 shrink-0">
+                              <span className="text-slate-500">
+                                {toPersianDigits(pkg.quantity)} {evalInfo?.consumptionUnit || 'عدد'}
+                              </span>
+                              <span className="font-bold">{formatWithCommas(Math.round(evalInfo?.totalCost || 0))} ریال</span>
+                              <button
+                                type="button"
+                                onClick={() => setPackagingItems((prev) => prev.filter((_, i) => i !== idx))}
+                                className="text-slate-400 hover:text-red-500 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_100px_auto] gap-2 items-center">
+                    <SearchableSelect
+                      options={materialOptions}
+                      value={draftPkgMat}
+                      onChange={setDraftPkgMat}
+                      placeholder="جعبه، لیبل، سلفون..."
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      placeholder="تعداد / مقدار"
+                      value={draftPkgQty}
+                      onChange={(e) => setDraftPkgQty(e.target.value)}
+                      className="h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
+                    />
+                    <ErpButton variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={addPackagingItem}>
+                      افزودن
+                    </ErpButton>
+                  </div>
+                </div>
+              )}
+
+              {/* Direct Labor Section (strictly hidden/zero for WIP) */}
+              {!isTargetWip && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-rose-500" />
+                      <span>دستمزد مستقیم تولید (فقط روی محصول نهایی — بدون دوباره‌شماری)</span>
+                    </div>
+                    <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px]">
+                      {(
+                        [
+                          { id: 'none', label: 'بدون دستمزد' },
+                          { id: 'product', label: 'کلی محصول' },
+                          { id: 'per_stage', label: 'تفکیک هر مرحله' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setLaborMode(opt.id)}
+                          className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                            laborMode === opt.id
+                              ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {laborMode === 'product' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          زیربخش تولید
+                        </label>
+                        <SearchableSelect
+                          options={sectionOptions}
+                          value={productionSectionId}
+                          onChange={setProductionSectionId}
+                          placeholder="انتخاب زیربخش (مثلاً خشک‌کاری)..."
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          تعداد نفرات
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="مثلاً 2"
+                          value={productStaffCount}
+                          onChange={(e) => setProductStaffCount(e.target.value)}
+                          className="w-full h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-xs text-center tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          مدت زمان کل بچ (دقیقه)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="مثلاً 45"
+                          value={productMinutes}
+                          onChange={(e) => setProductMinutes(e.target.value)}
+                          className="w-full h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-xs text-center tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {laborMode !== 'none' && preview.warnings.length > 0 && (
+                    <div className="space-y-1.5">
+                      {preview.warnings.map((w, idx) => (
+                        <div
+                          key={idx}
+                          className={`p-2.5 rounded-lg text-[11px] font-bold flex items-start gap-2 border ${
+                            w.level === 'danger'
+                              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+                              : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                          }`}
+                        >
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            {w.stageName ? `${w.stageName}: ` : ''}
+                            {w.message}
+                          </span>
+                        </div>
+                      ))}
+                      {preview.warnings.some((w) => w.level === 'danger') && (
+                        <div className="flex items-center gap-2 pt-1">
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            نرخ دستی هر نفر-دقیقه (اختیاری):
+                          </span>
+                          <div className="w-36">
+                            <RialInput
+                              value={manualFallbackRate}
+                              onValueChange={(num) => setManualFallbackRate(num)}
+                              hideZero
+                              placeholder="ریال / دقیقه"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Right Column: Live Transparent Summary Panel */}
+            <aside className="lg:col-span-4 space-y-3 lg:sticky lg:top-0">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 p-4 space-y-3 tabular-nums">
+                <h4 className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-rose-500" />
+                  <span>پیش‌نمایش زنده بهای تمام‌شده</span>
+                </h4>
+
+                {/* Per-stage breakdown */}
+                <div className="space-y-2">
+                  {preview.stages.map((st, idx) => (
+                    <div
+                      key={st.stageId}
+                      className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 text-[11px] space-y-1"
+                    >
+                      <div className="font-black text-slate-800 dark:text-slate-100 truncate">
+                        {toPersianDigits(idx + 1)}. {st.stageName}
+                      </div>
+                      <div className="flex justify-between text-slate-500 dark:text-slate-400">
+                        <span>وزن ورودی:</span>
+                        <span>{formatWithCommas(Math.round(st.inputWeight))} گرم</span>
+                      </div>
+                      <div className="flex justify-between text-slate-500 dark:text-slate-400">
+                        <span>خروجی سالم:</span>
+                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                          {formatWithCommas(Math.round(st.outputWeight))} گرم
+                        </span>
+                      </div>
+                      {st.naturalLossWeight > 0 && (
+                        <div className="flex justify-between text-sky-700 dark:text-sky-400">
+                          <span>افت طبیعی پخت:</span>
+                          <span>
+                            {formatWithCommas(Math.round(st.naturalLossWeight))} گرم ({toPersianDigits(st.naturalLossPercent.toFixed(1))}٪)
+                          </span>
+                        </div>
+                      )}
+                      {st.scrapWeight > 0 && (
+                        <div className="flex justify-between text-amber-700 dark:text-amber-400">
+                          <span>خراب‌شده / شکسته:</span>
+                          <span>
+                            {formatWithCommas(Math.round(st.scrapWeight))} گرم ({toPersianDigits(st.scrapPercent.toFixed(1))}٪)
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-slate-700 dark:text-slate-200 font-bold pt-1 border-t border-slate-100 dark:border-slate-800">
+                        <span>هزینه مواد مرحله:</span>
+                        <span>{formatWithCommas(Math.round(st.addedMaterialCost))} ریال</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Totals */}
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5 text-xs">
+                  <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                    <span>جمع مواد اولیه:</span>
+                    <span>{formatWithCommas(Math.round(preview.totalMaterialCostBatch - preview.packagingCost))} ریال</span>
+                  </div>
+                  {preview.packagingCost > 0 && (
+                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                      <span>بسته‌بندی (فقط ریالی):</span>
+                      <span>{formatWithCommas(Math.round(preview.packagingCost))} ریال</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                    <span className="flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" />
+                      دستمزد مستقیم:
+                    </span>
+                    <span>{formatWithCommas(Math.round(preview.totalLaborCostBatch))} ریال</span>
+                  </div>
+                  {!isTargetWip && preview.productLaborRate && laborMode === 'product' && (
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      منبع نرخ: {preview.productLaborRate.sourceLabel}
+                    </div>
+                  )}
+                  <div className="flex justify-between font-black text-slate-900 dark:text-white pt-1.5 border-t border-slate-200 dark:border-slate-700">
+                    <span>جمع کل هزینه بچ:</span>
+                    <span>{formatWithCommas(Math.round(preview.totalCostBatch))} ریال</span>
+                  </div>
+                </div>
+
+                {/* Highlight final unit cost */}
+                <div className="rounded-xl bg-rose-600 text-white p-3 text-center space-y-1">
+                  <div className="text-[11px] font-bold opacity-90 flex items-center justify-center gap-1">
+                    <Scale className="w-3.5 h-3.5" />
+                    <span>بهای تمام‌شده نهایی ({isUnitBased ? 'هر ۱ عدد' : 'هر کیلوگرم'})</span>
+                  </div>
+                  <div className="text-xl font-black">
+                    {formatWithCommas(Math.round(preview.unitTotalCost))} <span className="text-xs font-bold">ریال</span>
+                  </div>
+                  <div className="text-[10px] opacity-85">
+                    {isUnitBased
+                      ? `مبنای تقسیم: ${toPersianDigits(preview.finalOutputQty || 0)} عدد سالم`
+                      : `مبنای تقسیم: ${formatWithCommas(Math.round(preview.finalOutputWeight))} گرم سالم`}
+                  </div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Nested Copy / Flatten / Scale Modal */}
+      <CopyFormulaOrStageModal
+        open={Boolean(copyModalTargetStageId)}
+        onClose={() => setCopyModalTargetStageId(null)}
+        periodId={activePeriodId}
+        targetProductId={targetProductId}
+        targetProductName={selectedProduct?.name}
+        products={periodProducts}
+        formulas={periodFormulas}
+        items={periodItems}
+        conversions={periodConversions}
+        onApply={handleApplyCopy}
+      />
+    </>
+  );
+};
+
+export default WorkshopMultiStageFormulaModal;

@@ -4,8 +4,8 @@
  */
 
 import type { AppDatabase } from '../types';
-import { createSimpleIdGenerator, getPrefixForCollection } from './simpleId';
-import { formatWithCommas, normalizePersianString, toPersianDigits } from './persianUtils';
+import { createSimpleIdGenerator, getPrefixForCollection } from './simpleId.ts';
+import { formatWithCommas, normalizePersianString, toPersianDigits } from './persianUtils.ts';
 import {
   getPeriodBarcodeSettings,
   getPeriodPayrollRules,
@@ -13,7 +13,7 @@ import {
   setPeriodBarcodeSettings,
   setPeriodPayrollRules,
   setPeriodProductionSettings,
-} from './periodIsolation';
+} from './periodIsolation.ts';
 
 export type CopySectionKey =
   | 'items'
@@ -54,6 +54,7 @@ export type CopySectionKey =
   | 'personnelCategories'
   | 'personnelContracts'
   | 'personnelAllocations'
+  | 'orgPositions'
   | 'salaryBaseRates'
   | 'personnelCapabilities'
   | 'productionSections'
@@ -145,7 +146,8 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
   personnel: { key: 'personnel', title: 'فهرست پرسنل', description: 'مشخصات پرسنل، اطلاعات بانکی و بیمه‌ای' },
   personnelCategories: { key: 'personnelCategories', title: 'دسته‌بندی پرسنل', description: 'گروه‌های پرسنلی (تولید، اداری، پشتیبانی و...)' },
   personnelContracts: { key: 'personnelContracts', title: 'قراردادهای پرسنل', description: 'قراردادهای کاری و دستمزد پرسنل' },
-  personnelAllocations: { key: 'personnelAllocations', title: 'تسهیم پرسنل در دپارتمان‌ها', description: 'تخصیص سهم حقوق پرسنل به دپارتمان‌ها' },
+  personnelAllocations: { key: 'personnelAllocations', title: 'تسهیم پرسنل در دپارتمان‌ها', description: 'تخصیص سهم حقوق پرسنل به دپارتمان‌ها و زیربخش‌های تولید' },
+  orgPositions: { key: 'orgPositions', title: 'چارت سازمانی و سمت‌ها', description: 'انتقال ساختار درختی سمت‌ها، ظرفیت مصوب، دپارتمان و زیربخش متناظر' },
   salaryBaseRates: { key: 'salaryBaseRates', title: 'نرخ‌ها و ثوابت حقوق پایه', description: 'مزد روزانه، بن، مسکن، اولاد، اضافه‌کاری' },
   personnelCapabilities: { key: 'personnelCapabilities', title: 'ماتریس توانمندی پرسنل', description: 'توانمندی‌های تخصیص‌یافته به پرسنل در دپارتمان‌ها' },
   productionSections: { key: 'productionSections', title: 'بخش‌های کاری و تولید', description: 'ایستگاه‌های کاری و حداقل نیروی مورد نیاز' },
@@ -234,6 +236,10 @@ export function getDeduplicationKeys(section: CopySectionKey, rec: any): Array<{
       push('code', norm(rec.code || rec.employeeCode || rec.nationalId));
       push('name', norm(rec.fullName));
       push('phone', normalizePhoneForDedup(rec.phone));
+      return keys;
+    case 'orgPositions':
+      push('code', norm(rec.code));
+      push('name', norm(rec.title));
       return keys;
     case 'maintenanceAssetCategories':
     case 'maintenanceSpareParts':
@@ -486,6 +492,13 @@ export function getCopyPreviewItems(
           title: `${r.fullName || r.employeeCode} — ${r.role || 'قرارداد'}`,
           subtitle: `${toPersianDigits(r.contractStartDate || '')} تا ${toPersianDigits(r.contractEndDate || '')}`,
           meta: r.contractBaseSalary ? `${formatWithCommas(r.contractBaseSalary)} ریال` : undefined,
+        };
+      case 'orgPositions':
+        return {
+          id: r.id,
+          title: r.title || r.code || r.id,
+          subtitle: [r.code && `کد: ${r.code}`, `ظرفیت: ${toPersianDigits(r.headcountCapacity || 1)} نفر`].filter(Boolean).join(' · '),
+          meta: r.isActive === false ? 'غیرفعال' : 'فعال',
         };
       case 'productFormulas': {
         const prod = (db.products || []).find(
@@ -782,6 +795,8 @@ function getBusinessSignature(section: CopySectionKey, rec: any): string {
     case 'personnelCategories':
     case 'productionSections':
       return norm(rec.name);
+    case 'orgPositions':
+      return norm(rec.code || rec.title);
     case 'suppliers':
       return norm(rec.name);
     case 'customers':
@@ -1250,6 +1265,37 @@ export function executeCopyFromPeriod(
           ingredients: remapIngList(row.batchSpec.ingredients),
         };
       }
+      if (Array.isArray(row.packagingItems)) {
+        cloned.packagingItems = remapIngList(row.packagingItems);
+      }
+      if (row.productionSectionId) {
+        cloned.productionSectionId =
+          findTargetRef(
+            'productionSections',
+            row.productionSectionId,
+            (s, t) => norm(s.name) === norm(t.name)
+          ) || row.productionSectionId;
+      }
+      if (Array.isArray(row.stages)) {
+        cloned.stages = row.stages.map((st: any) => ({
+          ...st,
+          ingredients: Array.isArray(st.ingredients) ? remapIngList(st.ingredients) : [],
+          linkedWipProductId: st.linkedWipProductId
+            ? findTargetRef(
+                'products',
+                st.linkedWipProductId,
+                (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)
+              ) || st.linkedWipProductId
+            : undefined,
+          laborSectionId: st.laborSectionId
+            ? findTargetRef(
+                'productionSections',
+                st.laborSectionId,
+                (s, t) => norm(s.name) === norm(t.name)
+              ) || st.laborSectionId
+            : undefined,
+        }));
+      }
     } else if (section === 'productCategories') {
       if (row.departmentId) {
         cloned.departmentId = ensureTargetRef(
@@ -1381,6 +1427,32 @@ export function executeCopyFromPeriod(
       cloned.departmentCategoryId =
         ensureTargetRef('departments', row.departmentCategoryId, (s, t) => norm(s.name) === norm(t.name), 'دپارتمان‌های تولید') ||
         row.departmentCategoryId;
+      if (row.productionSectionId) {
+        cloned.productionSectionId =
+          findTargetRef('productionSections', row.productionSectionId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.productionSectionId;
+      }
+      if (row.sharePercent !== undefined) {
+        cloned.sharePercent = row.sharePercent;
+      }
+    } else if (section === 'personnelContracts') {
+      if (row.positionId) {
+        cloned.positionId =
+          findTargetRef('orgPositions', row.positionId, (s, t) => norm(s.code || s.title) === norm(t.code || t.title)) ||
+          row.positionId;
+      }
+    } else if (section === 'orgPositions') {
+      if (row.departmentId) {
+        cloned.departmentId =
+          ensureTargetRef('departments', row.departmentId, (s, t) => norm(s.name) === norm(t.name), 'دپارتمان‌های تولید') ||
+          row.departmentId;
+      }
+      if (row.productionSectionId) {
+        cloned.productionSectionId =
+          findTargetRef('productionSections', row.productionSectionId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.productionSectionId;
+      }
+      cloned.updatedAt = new Date().toISOString();
     } else if (section === 'productionSections') {
       if (row.departmentCategoryId) {
         cloned.departmentCategoryId = ensureTargetRef(
@@ -1744,6 +1816,24 @@ export function executeCopyFromPeriod(
     }
   }
 
+  // Second-pass parentId remap for copied orgPositions (so parent hierarchy is preserved in target period)
+  if (section === 'orgPositions' && copiedIdMap.size > 0) {
+    for (const row of copiedRows) {
+      if (row.parentId) {
+        if (copiedIdMap.has(row.parentId)) {
+          row.parentId = copiedIdMap.get(row.parentId)!;
+        } else {
+          const mappedParent = findTargetRef(
+            'orgPositions',
+            row.parentId,
+            (s, t) => norm(s.code || s.title) === norm(t.code || t.title)
+          );
+          row.parentId = mappedParent && mappedParent !== row.parentId ? mappedParent : undefined;
+        }
+      }
+    }
+  }
+
   working[section] = [...baseCollection, ...copiedRows];
 
   // Copy child collections for composite parents
@@ -1949,6 +2039,7 @@ export const MASTER_DATA_COPY_SECTIONS: CopySectionKey[] = [
   'customerCategories',
   'personnelCategories',
   'productionSections',
+  'orgPositions',
   'suppliers',
   'items',
   'products',

@@ -54,6 +54,14 @@ import { canApproveAccountingVouchers } from '../shared/rbac';
 import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory';
 import MonthlyCogsCloseoutPanel from './erp/MonthlyCogsCloseoutPanel';
 import CogsBlankFormulationPrintModal from './cogs/CogsBlankFormulationPrintModal';
+import WorkshopMultiStageFormulaModal from './cogs/WorkshopMultiStageFormulaModal';
+import {
+  calculateMultiStageFormula,
+  hasMultiStageConfig,
+  resolveEffectiveLegacyIngredients,
+  resolveWipTopologicalOrder,
+  type LaborRateContext,
+} from '../utils/multiStageCogsEngine';
 
 interface CogsManagementProps {
   db: AppDatabase;
@@ -95,6 +103,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   }, [embeddedReportMode]);
   const [showCopyModal, setShowCopyModal] = useState(false);
   const [showBlankFormModal, setShowBlankFormModal] = useState(false);
+  const [showWorkshopModal, setShowWorkshopModal] = useState(false);
 
   const activeCopySection: CopySectionKey = useMemo(() => {
     switch (activeTab) {
@@ -2910,26 +2919,43 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       return Number.isFinite(n) ? n : 0;
     };
 
-    // 2. Partition selected month's Payroll into Direct (by canonical Department) & Shared (مشترک / unallocated); UNASSIGNED always stays 0 direct labor
+    // 2. Partition selected month's Payroll AND active person-hours into Direct (by canonical Department) & Shared (مشترک / unallocated); UNASSIGNED always stays 0 direct labor
     const categoryDirectLaborMap: Record<string, number> = { [UNASSIGNED_DEPT_ID]: 0 };
+    const categoryDirectHoursMap: Record<string, number> = { [UNASSIGNED_DEPT_ID]: 0 };
     departments.forEach(dept => {
       categoryDirectLaborMap[dept.id] = 0;
+      categoryDirectHoursMap[dept.id] = 0;
     });
 
+    // Monthly required work hours for selected COGS month/year (per single person)
+    const targetSetting = (db.monthlyWorkdaySettings || []).find(
+      s => Number(toEnglishDigits(String(s.year ?? ''))) === Number(selectedCogsYear) &&
+           Number(toEnglishDigits(String(s.month ?? ''))) === Number(selectedCogsMonth)
+    );
+    const rawRequiredHours = targetSetting ? safeNum(targetSetting.requiredWorkHours) : 192;
+    const requiredHours = rawRequiredHours > 0 ? rawRequiredHours : 192;
+
     let totalSharedLaborPayroll = 0;
+    let totalSharedHours = 0;
+    let totalActiveHours = 0;
     payrollItems.forEach(payItem => {
       const totalWage = safeNum(getPayrollItemTotalCost(payItem));
+      const empHours = safeNum(payItem.workedHours) > 0 ? safeNum(payItem.workedHours) : requiredHours;
+      totalActiveHours += empHours;
       const alloc = allocationLookupByEmpCode.get(payItem.employeeCode);
       if (!alloc || isSharedDeptId(alloc.departmentCategoryId)) {
         totalSharedLaborPayroll += totalWage;
+        totalSharedHours += empHours;
         return;
       }
       const canonicalDeptId = resolveCanonicalCategoryId(alloc.departmentCategoryId);
       const matchedDept = departments.find(d => !isSharedDeptId(d.id) && d.id === canonicalDeptId);
       if (matchedDept) {
         categoryDirectLaborMap[matchedDept.id] = (categoryDirectLaborMap[matchedDept.id] || 0) + totalWage;
+        categoryDirectHoursMap[matchedDept.id] = (categoryDirectHoursMap[matchedDept.id] || 0) + empHours;
       } else {
         totalSharedLaborPayroll += totalWage;
+        totalSharedHours += empHours;
       }
     });
 
@@ -2944,13 +2970,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         safeNum(overhead.returnsOfExpense);
     }
 
-    // Monthly required work hours for selected COGS month/year
-    const targetSetting = (db.monthlyWorkdaySettings || []).find(
-      s => Number(toEnglishDigits(String(s.year ?? ''))) === Number(selectedCogsYear) &&
-           Number(toEnglishDigits(String(s.month ?? ''))) === Number(selectedCogsMonth)
-    );
-    const rawRequiredHours = targetSetting ? safeNum(targetSetting.requiredWorkHours) : 192;
-    const requiredHours = rawRequiredHours > 0 ? rawRequiredHours : 192;
+    const totalActiveSharedHours = totalSharedHours > 0 ? totalSharedHours : (totalActiveHours > 0 ? totalActiveHours : requiredHours);
+    const totalActiveOverheadHours = totalActiveHours > 0 ? totalActiveHours : requiredHours;
 
     // Catalog non-WIP produced product count & weight per mapped Department (for zero-sales formulated fallback)
     const catProducedFinishedStats: Record<string, { count: number; totalWeight: number; allHaveWeight: boolean }> = {};
@@ -2966,6 +2987,53 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         catProducedFinishedStats[pDeptId].totalWeight += pw;
       } else {
         catProducedFinishedStats[pDeptId].allHaveWeight = false;
+      }
+    });
+
+    // Multi-stage section-based direct labor pre-pass (prevents double counting with department pool)
+    const periodSectionsForCogs = (db.productionSections || []).filter(s => s.periodId === activePeriodId);
+    const laborRateCtx: LaborRateContext = {
+      periodId: activePeriodId,
+      year: selectedCogsYear,
+      month: selectedCogsMonth,
+      payrollItems: db.payrollItems || [],
+      personnelAllocations: db.personnelAllocations || [],
+      personnel: db.personnel || [],
+      productionSections: periodSectionsForCogs,
+      departments,
+      monthlyWorkdaySettings: db.monthlyWorkdaySettings || [],
+      payrollPeriodIdsByYearMonth,
+      defaultYear: defaultPeriodMonthYear.defaultYear,
+      defaultMonth: defaultPeriodMonthYear.defaultMonth,
+    };
+    const multiStageUnitLaborMap: Record<string, number> = {};
+    const stageBasedDirectSalesSum: Record<string, number> = {};
+    const hasMultiStageLaborByProductId: Record<string, boolean> = {};
+
+    products.forEach(p => {
+      if (p.isWip || isPurchasedByProductId[p.id]) return;
+      const recipe = activeRecipeByProductId[p.id];
+      if (!recipe || !hasMultiStageConfig(recipe)) return;
+      const mode = recipe.laborAllocationMode || 'product';
+      if (mode === 'none') return;
+      const pDeptId = resolveProductDepartmentId(p.categoryId);
+      const msRes = calculateMultiStageFormula({
+        formula: recipe,
+        product: p,
+        items: rawItems,
+        products,
+        conversions,
+        laborContext: laborRateCtx,
+        fallbackDepartmentId: pDeptId !== UNASSIGNED_DEPT_ID ? pDeptId : undefined,
+        resolveRawPrice: resolveEffectiveRawPrice,
+      });
+      if (msRes.totalPersonMinutes > 0 && msRes.unitLaborCost > 0) {
+        multiStageUnitLaborMap[p.id] = msRes.unitLaborCost;
+        hasMultiStageLaborByProductId[p.id] = true;
+        const sp = salesTotalsByProductId[p.id]?.qtySold || 0;
+        if (sp > 0 && pDeptId !== UNASSIGNED_DEPT_ID) {
+          stageBasedDirectSalesSum[pDeptId] = (stageBasedDirectSalesSum[pDeptId] || 0) + (sp * msRes.unitLaborCost);
+        }
       }
     });
 
@@ -2990,18 +3058,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       let rawShared = 0;
       let rawOverhead = 0;
 
-      if (!isPurchased && hasFormula) {
+      if (!isPurchased && hasMultiStageLaborByProductId[p.id]) {
+        rawDirect = multiStageUnitLaborMap[p.id] || 0;
+      } else if (!isPurchased && hasFormula) {
         // Case A: Produced goods WITH formula
         if (sp > 0) {
           if (pUnitTime > 0) {
-            const hourlyWageDirect = requiredHours > 0 ? (Tsd / requiredHours) : 0;
+            const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
+            const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
             const pUnitTimeInHours = pUnitTime / 60;
             rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : (pUnitTimeInHours * hourlyWageDirect);
 
-            const hourlyWageShared = requiredHours > 0 ? (totalSharedLaborPayroll / requiredHours) : 0;
+            const hourlyWageShared = totalActiveSharedHours > 0 ? (totalSharedLaborPayroll / totalActiveSharedHours) : 0;
             rawShared = pUnitTimeInHours * hourlyWageShared;
 
-            const hourlyWageOverhead = requiredHours > 0 ? (netOverheadValue / requiredHours) : 0;
+            const hourlyWageOverhead = totalActiveOverheadHours > 0 ? (netOverheadValue / totalActiveOverheadHours) : 0;
             rawOverhead = pUnitTimeInHours * hourlyWageOverhead;
           } else {
             if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
@@ -3036,10 +3107,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         } else if (!p.isWip) {
           // Fallback for zero-sales formulated finished products (WIP stays pure material cost)
           if (pUnitTime > 0) {
-            const hourlyWageDirect = requiredHours > 0 ? (Tsd / requiredHours) : 0;
+            const deptActiveHours = (categoryDirectHoursMap[pDeptId] || 0) > 0 ? categoryDirectHoursMap[pDeptId] : requiredHours;
+            const hourlyWageDirect = deptActiveHours > 0 ? (Tsd / deptActiveHours) : 0;
             rawDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : ((pUnitTime / 60) * hourlyWageDirect);
-            rawShared = requiredHours > 0 ? (pUnitTime / 60) * (totalSharedLaborPayroll / requiredHours) : 0;
-            rawOverhead = requiredHours > 0 ? (pUnitTime / 60) * (netOverheadValue / requiredHours) : 0;
+            rawShared = totalActiveSharedHours > 0 ? (pUnitTime / 60) * (totalSharedLaborPayroll / totalActiveSharedHours) : 0;
+            rawOverhead = totalActiveOverheadHours > 0 ? (pUnitTime / 60) * (netOverheadValue / totalActiveOverheadHours) : 0;
           } else {
             if (pDeptId !== UNASSIGNED_DEPT_ID && Tsd > 0) {
               const catWeight = catProducedWeightMap[pDeptId] || 0;
@@ -3161,7 +3233,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       rawAllocationsMap[p.id] = { direct: rawDirect, shared: rawShared, overhead: rawOverhead };
 
       if (sp > 0 && !isPurchased) {
-        catRawDirectSum[pDeptId] = (catRawDirectSum[pDeptId] || 0) + (sp * rawDirect);
+        if (!hasMultiStageLaborByProductId[p.id]) {
+          catRawDirectSum[pDeptId] = (catRawDirectSum[pDeptId] || 0) + (sp * rawDirect);
+        }
         globalRawSharedSum += (sp * rawShared);
         globalRawOverheadSum += (sp * rawOverhead);
       } else if (sp > 0) {
@@ -3170,10 +3244,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     });
 
-    // Compute coefficients for Method 2 Adjustment per Department
+    // Compute coefficients for Method 2 Adjustment per Department (subtracting exact multi-stage labor to prevent double-counting)
     const coeffDirect: Record<string, number> = { [UNASSIGNED_DEPT_ID]: 1.0 };
     departments.forEach(dept => {
-      const Tsd = categoryDirectLaborMap[dept.id] || 0;
+      const Tsd = Math.max(0, (categoryDirectLaborMap[dept.id] || 0) - (stageBasedDirectSalesSum[dept.id] || 0));
       const rawSum = catRawDirectSum[dept.id] || 0;
       coeffDirect[dept.id] = rawSum > 0 ? (Tsd / rawSum) : 1.0;
     });
@@ -3189,7 +3263,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       const sp = salesTotalsByProductId[p.id]?.qtySold || 0;
 
       if (sp > 0) {
-        const cDirect = pDeptId === UNASSIGNED_DEPT_ID ? 0 : (coeffDirect[pDeptId] !== undefined ? coeffDirect[pDeptId] : 1.0);
+        const cDirect = hasMultiStageLaborByProductId[p.id]
+          ? 1.0
+          : (pDeptId === UNASSIGNED_DEPT_ID ? 0 : (coeffDirect[pDeptId] !== undefined ? coeffDirect[pDeptId] : 1.0));
         adjustedAllocationsMap[p.id] = {
           direct: ra.direct * cDirect,
           shared: ra.shared * coeffShared,
@@ -3204,19 +3280,46 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     });
 
-    // Solve for each product in 3 passes to handle nested WIP dependencies cleanly without stale cogsPrice bleed-through
-    for (let pass = 0; pass < 3; pass++) {
-      products.forEach(p => {
-        let ingredientsSum = 0;
-        const recipe = activeRecipeByProductId[p.id];
-        const hasFormula = hasFormulaByProductId[p.id];
-        const isResaleDirect = supplyTypeByProductId[p.id] === 'resale';
+    // Solve WIP dependencies via exact Topological Sort (arbitrary depth > 3, stops cycles cleanly)
+    const topoOrder = resolveWipTopologicalOrder(
+      products,
+      (pid) => activeRecipeByProductId[pid],
+      (rawMatId) => resolveMaterialByKey(rawMatId).wip
+    );
 
-        if (!isResaleDirect && hasFormula && recipe) {
+    topoOrder.orderedProducts.forEach(p => {
+      let ingredientsSum = 0;
+      const recipe = activeRecipeByProductId[p.id];
+      const hasFormula = hasFormulaByProductId[p.id];
+      const isResaleDirect = supplyTypeByProductId[p.id] === 'resale';
+
+      if (!isResaleDirect && hasFormula && recipe) {
+        if (hasMultiStageConfig(recipe)) {
+          const wipCostSnapshot: Record<string, number> = {};
+          Object.keys(results).forEach(pid => {
+            wipCostSnapshot[pid] = safeNum(results[pid].totalCOGSPrice);
+          });
+          const msRes = calculateMultiStageFormula({
+            formula: recipe,
+            product: p,
+            items: rawItems,
+            products,
+            conversions,
+            wipCostMap: wipCostSnapshot,
+            resolveRawPrice: resolveEffectiveRawPrice,
+          });
+          ingredientsSum = Math.round(safeNum(msRes.unitMaterialCost));
+        } else {
+          const legacyResolved = resolveEffectiveLegacyIngredients(
+            recipe,
+            p,
+            getBatchWeightContributionGrams
+          );
           let rawIngSum = 0;
-          recipe.ingredients.forEach(ing => {
+          legacyResolved.ingredients.forEach(ing => {
             const ingQty = safeNum(ing.quantity);
             if (ingQty <= 0) return;
+            const itemWasteMult = ing.excludeFromBatchWeight ? 1 : legacyResolved.wastageMultiplier;
             const resolved = resolveMaterialByKey(ing.rawMaterialId);
             if (resolved.item) {
               const raw = resolved.item;
@@ -3224,40 +3327,89 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               const factor = safeNum(profile.factor);
               const effectivePrice = safeNum(resolveEffectiveRawPrice(raw));
               const unitPrice = factor > 0 ? (effectivePrice / factor) * profile.wasteMultiplier : 0;
-              rawIngSum += ingQty * unitPrice;
+              rawIngSum += ingQty * unitPrice * itemWasteMult;
             } else if (resolved.wip) {
               const wipProduct = resolved.wip;
-              const wipCogs = results[wipProduct.id] !== undefined
-                ? safeNum(results[wipProduct.id].totalCOGSPrice)
-                : (hasFormulaByProductId[wipProduct.id] ? 0 : getPurchasedBaseCost(wipProduct));
+              // Guard cyclic WIP links cleanly: never read uncomputed/stale cyclic values
+              const isCycleRef = topoOrder.cycleProductIds.has(p.id) && topoOrder.cycleProductIds.has(wipProduct.id);
+              const wipCogs = isCycleRef
+                ? 0
+                : (results[wipProduct.id] !== undefined
+                    ? safeNum(results[wipProduct.id].totalCOGSPrice)
+                    : (hasFormulaByProductId[wipProduct.id] ? 0 : getPurchasedBaseCost(wipProduct)));
               const factor = wipProduct.unit === 'کیلو' ? 1000 : 1;
               const unitPrice = factor > 0 ? (wipCogs / factor) : 0;
-              rawIngSum += ingQty * unitPrice;
+              rawIngSum += ingQty * unitPrice * itemWasteMult;
             }
           });
-          ingredientsSum = Math.round(safeNum(rawIngSum));
-        } else {
-          ingredientsSum = getPurchasedBaseCost(p);
+          ingredientsSum = Math.round(safeNum(rawIngSum * legacyResolved.scaleFactor));
         }
+      } else {
+        ingredientsSum = getPurchasedBaseCost(p);
+      }
 
-        const adj = adjustedAllocationsMap[p.id] || { direct: 0, shared: 0, overhead: 0 };
-        const directLaborCost = !isPurchasedByProductId[p.id] ? safeNum(adj.direct) : 0;
-        const sharedLaborCost = safeNum(adj.shared);
-        const overheadCostVal = safeNum(adj.overhead);
-        const totalCOGS = safeNum(ingredientsSum + directLaborCost + sharedLaborCost + overheadCostVal);
+      const adj = adjustedAllocationsMap[p.id] || { direct: 0, shared: 0, overhead: 0 };
+      const directLaborCost = !isPurchasedByProductId[p.id] && !p.isWip ? safeNum(adj.direct) : 0;
+      const sharedLaborCost = !p.isWip ? safeNum(adj.shared) : 0;
+      const overheadCostVal = !p.isWip ? safeNum(adj.overhead) : 0;
+      const totalCOGS = safeNum(ingredientsSum + directLaborCost + sharedLaborCost + overheadCostVal);
 
-        results[p.id] = {
-          materialCost: safeNum(ingredientsSum),
-          directLabor: directLaborCost,
-          sharedLabor: sharedLaborCost,
-          overheadCost: overheadCostVal,
-          totalCOGSPrice: totalCOGS
-        };
-      });
-    }
+      results[p.id] = {
+        materialCost: safeNum(ingredientsSum),
+        directLabor: directLaborCost,
+        sharedLabor: sharedLaborCost,
+        overheadCost: overheadCostVal,
+        totalCOGSPrice: totalCOGS
+      };
+    });
 
     return results;
-  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, effectiveProductSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, resolveEffectiveRawPrice, recalcTrigger]);
+  }, [products, formulas, rawItems, conversions, resolveMaterialByKey, findMaterialConversion, getBatchWeightContributionGrams, salesTotalsByProductId, payrollItems, db.payrollItems, db.personnelAllocations, db.personnel, db.productionSections, overhead, timeCoefficents, db.monthlyWorkdaySettings, effectiveProductSales, activePeriodId, selectedCogsYear, selectedCogsMonth, defaultPeriodMonthYear, payrollPeriodIdsByYearMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, resolveEffectiveRawPrice, recalcTrigger]);
+
+  // Transparent calculation diagnostics: WIP circular links & weight-to-sales fallback warnings
+  const cogsCalculationWarnings = useMemo(() => {
+    const activeRecipeMap: Record<string, ProductFormula | undefined> = {};
+    products.forEach(p => {
+      activeRecipeMap[p.id] = productFormulaMetaMap[p.id]?.activeRecipe;
+    });
+    const topoCheck = resolveWipTopologicalOrder(
+      products,
+      (pid) => activeRecipeMap[pid],
+      (rawMatId) => resolveMaterialByKey(rawMatId).wip
+    );
+
+    const missingWeightByDept: Record<string, Product[]> = {};
+    const missingWeightGlobal: Product[] = [];
+    let hasGlobalSoldWithoutWeight = false;
+
+    products.forEach(p => {
+      const sp = salesTotalsByProductId[p.id]?.qtySold || 0;
+      if (sp <= 0) return;
+      const prodWeight = p.unit === 'کیلو' ? 1000 : (Number(p.weight) || 0);
+      if (prodWeight <= 0) {
+        hasGlobalSoldWithoutWeight = true;
+        missingWeightGlobal.push(p);
+        if (!isProductPurchased(p)) {
+          const deptId = resolveProductDepartmentId(p.categoryId);
+          if (!missingWeightByDept[deptId]) missingWeightByDept[deptId] = [];
+          missingWeightByDept[deptId].push(p);
+        }
+      }
+    });
+
+    const deptFallbacks = Object.entries(missingWeightByDept)
+      .filter(([deptId, list]) => deptId !== UNASSIGNED_DEPT_ID && list.length > 0)
+      .map(([deptId, list]) => {
+        const deptName = departments.find(d => d.id === deptId)?.name || 'دپارتمان';
+        return { deptId, deptName, products: list };
+      });
+
+    return {
+      wipCycles: topoCheck.cycleWarnings,
+      deptWeightFallbacks: deptFallbacks,
+      globalWeightFallbackProducts: hasGlobalSoldWithoutWeight ? missingWeightGlobal : [],
+    };
+  }, [products, productFormulaMetaMap, resolveMaterialByKey, salesTotalsByProductId, isProductPurchased, resolveProductDepartmentId, departments]);
 
   // Real-time Profit & Loss analysis directly synced with fullCalculatedCOGSMap
   const productsWithLossAndProfit = useMemo(() => {
@@ -5344,9 +5496,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               <ErpButton
                 variant="primary"
                 size="sm"
+                icon={<Layers className="w-3.5 h-3.5" />}
+                onClick={() => setShowWorkshopModal(true)}
+                title="ورود سریع فرم کارگاهی، فرمولاسیون چندمرحله‌ای، افت پخت و کپی از فرمول دیگر"
+              >
+                ورود سریع فرم کارگاهی
+              </ErpButton>
+              <ErpButton
+                variant="secondary"
+                size="sm"
                 icon={<Printer className="w-3.5 h-3.5" />}
                 onClick={() => setShowBlankFormModal(true)}
-                title="پیش‌نمایش و چاپ فرم خام گردآوری اطلاعات فرمولاسیون، افت پخت و بهای تمام‌شده (قطع A4)"
+                title="پیش‌نمایش و چاپ فرم ساده کارگاهی فرمولاسیون (قطع A4)"
               >
                 فرم خام فرمولاسیون (چاپ)
               </ErpButton>
@@ -5392,6 +5553,39 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             { label: 'میانگین سود ناخالص', value: `${toPersianDigits(globalCOGSStats.averageMargin.toFixed(1))}%`, sublabel: 'حاشیه سود دوره', tone: 'success' },
           ]}
         />
+
+        {cogsCalculationWarnings.wipCycles.length > 0 && (
+          <div className="rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-3 text-xs text-red-200 space-y-1">
+            <div className="flex items-center gap-2 font-black text-red-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>هشدار حلقه ارجاعی در کالاهای نیمه‌ساخته (WIP)</span>
+            </div>
+            {cogsCalculationWarnings.wipCycles.map((cw, idx) => (
+              <div key={idx} className="pr-6 text-[11px] leading-relaxed">
+                {cw.message}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {(cogsCalculationWarnings.deptWeightFallbacks.length > 0 || cogsCalculationWarnings.globalWeightFallbackProducts.length > 0) && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-xs text-amber-100 space-y-1.5">
+            <div className="flex items-center gap-2 font-black text-amber-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>سوییچ خودکار تسهیم وزنی به تسهیم بر اساس مبلغ فروش (به‌دلیل نداشتن وزن محصول)</span>
+            </div>
+            {cogsCalculationWarnings.deptWeightFallbacks.map(df => (
+              <div key={df.deptId} className="pr-6 text-[11px] leading-relaxed">
+                دپارتمان <strong>{df.deptName}</strong>: {toPersianDigits(df.products.length)} محصول فروخته‌شده بدون وزن ({df.products.slice(0, 5).map(p => p.name).join('، ')}{df.products.length > 5 ? ' و ...' : ''}).
+              </div>
+            ))}
+            {cogsCalculationWarnings.globalWeightFallbackProducts.length > 0 && (
+              <div className="pr-6 text-[11px] text-amber-200/90 leading-relaxed">
+                سربار و دستمزد مشترک کل: به‌علت نبود وزن در {toPersianDigits(cogsCalculationWarnings.globalWeightFallbackProducts.length)} محصول فروخته‌شده ({cogsCalculationWarnings.globalWeightFallbackProducts.slice(0, 5).map(p => p.name).join('، ')}{cogsCalculationWarnings.globalWeightFallbackProducts.length > 5 ? ' و ...' : ''}) بر اساس مبلغ فروش تسهیم شد.
+              </div>
+            )}
+          </div>
+        )}
 
       {/* 0. 12-MONTH COGS SELECTOR HEADER (Positioned directly above the Cost & Payroll Allocation Table button) */}
       <div className="bg-slate-950 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4 mb-4" dir="rtl">
@@ -11455,12 +11649,32 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         onClose={() => setShowBlankFormModal(false)}
         periodName={activePeriodObj?.name}
         departments={departments}
+        productionSections={(db.productionSections || []).filter(s => s.periodId === activePeriodId)}
         selectedProduct={selectedProductData}
         selectedProductCategory={
           selectedProductData
             ? productCategories.find((c) => c.id === selectedProductData.categoryId) || null
             : null
         }
+      />
+
+      <WorkshopMultiStageFormulaModal
+        open={showWorkshopModal}
+        onClose={() => setShowWorkshopModal(false)}
+        db={db}
+        activePeriodId={activePeriodId}
+        selectedYear={selectedCogsYear}
+        selectedMonth={selectedCogsMonth}
+        isPeriodLocked={Boolean(activePeriodObj?.isLocked)}
+        initialProductId={selectedProductId || undefined}
+        payrollPeriodIdsByYearMonth={payrollPeriodIdsByYearMonth}
+        defaultYear={defaultPeriodMonthYear.defaultYear}
+        defaultMonth={defaultPeriodMonthYear.defaultMonth}
+        resolveRawPrice={resolveEffectiveRawPrice}
+        wipCostMap={Object.fromEntries(
+          Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { totalCOGSPrice: number }).totalCOGSPrice])
+        )}
+        onUpdateDb={onUpdateDb}
       />
 
     </div>

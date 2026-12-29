@@ -16,7 +16,7 @@ import {
   getPrefixForCollection,
   isSimpleId,
   nextSimpleId,
-} from './simpleId';
+} from './simpleId.ts';
 
 /**
  * Every array collection in AppDatabase whose records are strictly isolated per fiscal period.
@@ -83,6 +83,7 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'shiftAssignments',
   'shiftSchemes',
   'personnelSettlements',
+  'orgPositions',
   'dibalScales',
   'dibalPLUs',
   'dibalTickets',
@@ -803,6 +804,7 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
     const contractMap = getMap('personnelContracts');
     const payrollPeriodMap = getMap('payrollPeriods');
     const sectionMap = getMap('productionSections');
+    const orgPosMap = getMap('orgPositions');
 
     // 3.1 Remap periodId across EVERY isolated collection & selectedPeriodId & period maps
     if (periodMap.size > 0) {
@@ -982,6 +984,22 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
         ...f,
         productId: productMap.get(f.productId) || f.productId,
         ingredients: Array.isArray(f.ingredients) ? remapFormulaItems(f.ingredients) : f.ingredients,
+        packagingItems: Array.isArray(f.packagingItems) ? remapFormulaItems(f.packagingItems) : f.packagingItems,
+        productionSectionId: f.productionSectionId
+          ? sectionMap.get(f.productionSectionId) || f.productionSectionId
+          : f.productionSectionId,
+        stages: Array.isArray(f.stages)
+          ? f.stages.map((st: any) => ({
+              ...st,
+              ingredients: Array.isArray(st.ingredients) ? remapFormulaItems(st.ingredients) : st.ingredients,
+              linkedWipProductId: st.linkedWipProductId
+                ? productMap.get(st.linkedWipProductId) || st.linkedWipProductId
+                : st.linkedWipProductId,
+              laborSectionId: st.laborSectionId
+                ? sectionMap.get(st.laborSectionId) || st.laborSectionId
+                : st.laborSectionId,
+            }))
+          : f.stages,
         batchSpec:
           f.batchSpec && Array.isArray(f.batchSpec.ingredients)
             ? {
@@ -1303,13 +1321,30 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
         payrollPeriodId: pi.payrollPeriodId ? remapVal(pi.payrollPeriodId, payrollPeriodMap) : pi.payrollPeriodId,
       }));
     }
-    if ((deptMap.size > 0 || prodCatMap.size > 0) && Array.isArray(working.personnelAllocations)) {
+    if ((deptMap.size > 0 || prodCatMap.size > 0 || sectionMap.size > 0) && Array.isArray(working.personnelAllocations)) {
       working.personnelAllocations = working.personnelAllocations.map((a: any) => ({
         ...a,
         departmentCategoryId:
           deptMap.get(a.departmentCategoryId) ||
           prodCatMap.get(a.departmentCategoryId) ||
           a.departmentCategoryId,
+        productionSectionId: a.productionSectionId
+          ? remapVal(a.productionSectionId, sectionMap)
+          : a.productionSectionId,
+      }));
+    }
+    if (orgPosMap.size > 0 && Array.isArray(working.personnelContracts)) {
+      working.personnelContracts = working.personnelContracts.map((c: any) => ({
+        ...c,
+        positionId: c.positionId ? remapVal(c.positionId, orgPosMap) : c.positionId,
+      }));
+    }
+    if ((orgPosMap.size > 0 || deptMap.size > 0 || sectionMap.size > 0) && Array.isArray(working.orgPositions)) {
+      working.orgPositions = working.orgPositions.map((pos: any) => ({
+        ...pos,
+        parentId: pos.parentId ? remapVal(pos.parentId, orgPosMap) : pos.parentId,
+        departmentId: pos.departmentId ? remapVal(pos.departmentId, deptMap) : pos.departmentId,
+        productionSectionId: pos.productionSectionId ? remapVal(pos.productionSectionId, sectionMap) : pos.productionSectionId,
       }));
     }
     if (deptMap.size > 0 && Array.isArray(working.productionSections)) {

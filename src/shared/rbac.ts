@@ -147,6 +147,8 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'payroll', label: 'محاسبه حقوق و تسهیم دستمزد' },
       { id: 'employees', label: 'پرونده پرسنل' },
+      { id: 'org_chart', label: 'چارت سازمانی و سمت‌ها' },
+      { id: 'allocation_board', label: 'تخصیص گرافیکی پرسنل' },
       { id: 'contracts', label: 'قراردادهای پرسنلی' },
       { id: 'settlement', label: 'تسویه حساب' },
       { id: 'payrollConstants', label: 'قوانین و ثوابت دستمزد' },
@@ -257,6 +259,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'reports', label: 'داشبورد KPI، هزینه‌ها و گزارش‌های مدیریتی' },
       { id: 'approve_request', label: 'تأیید نهایی تعمیر توسط سرپرست بخش' },
       { id: 'manage_qr', label: 'مدیریت و چاپ برچسب QR تجهیزات' },
+      { id: 'accounting_review', label: 'بررسی مالی و تسویه نت' },
     ],
   },
   {
@@ -819,6 +822,7 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   salaryBaseRates: ['payroll'],
   personnelCategories: ['payroll', 'expenses'],
   personnelContracts: ['payroll'],
+  orgPositions: ['payroll'],
   seniorityRateRules: ['payroll'],
   insuredSalaryItems: ['payroll'],
   leaveBuyoutSalaryItems: ['payroll'],
@@ -853,16 +857,23 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   dibalPLUs: ['dibal_scale'],
   dibalTickets: ['dibal_scale'],
 
-  // Maintenance / CMMS (نت)
+  // Maintenance / CMMS (نت) — strict per-collection RBAC enforced by canWriteCollection
   maintenanceAssetCategories: ['maintenance'],
   maintenanceAssets: ['maintenance'],
-  maintenanceRequests: ['maintenance'],
-  maintenanceWorkOrders: ['maintenance'],
-  maintenancePmPlans: ['maintenance'],
-  maintenanceSpareParts: ['maintenance'],
-  maintenancePartMovements: ['maintenance'],
+  maintenanceRequests: ['maintenance', 'maintenance:requests', 'maintenance:approve_request', 'maintenance:technician'],
+  maintenanceWorkOrders: ['maintenance', 'maintenance:work_orders', 'maintenance:technician', 'maintenance:approve_request'],
+  maintenancePmPlans: ['maintenance', 'maintenance:pm_plans'],
+  maintenanceSpareParts: ['maintenance', 'maintenance:spare_parts'],
+  maintenancePartMovements: ['maintenance', 'maintenance:spare_parts', 'maintenance:work_orders', 'maintenance:technician'],
   maintenanceVendors: ['maintenance'],
-  maintenancePurchaseRequests: ['maintenance', 'procurement'],
+  maintenancePurchaseRequests: [
+    'maintenance',
+    'maintenance:spare_parts',
+    'maintenance:technician',
+    'maintenance:accounting_review',
+    'procurement',
+    'accounting',
+  ],
 };
 
 export function canWriteCollection(user: AuthUserLike | null | undefined, collectionKey: string): boolean {
@@ -875,7 +886,22 @@ export function canWriteCollection(user: AuthUserLike | null | undefined, collec
     return false;
   }
   if (allowedTabs.includes('*')) return false;
-  return allowedTabs.some((tab) => canAccessTab(user, tab as SystemTabId));
+
+  const perms = normalizePermissions(user.permissions);
+  const isStrictMaintenanceCollection = collectionKey.startsWith('maintenance');
+
+  return allowedTabs.some((token) => {
+    if (token.includes(':')) {
+      const [mod, sub] = token.split(':');
+      return perms.includes(mod) || perms.includes(`${mod}:${sub}`);
+    }
+    // For maintenance collections, a bare 'maintenance' token means FULL maintenance module access
+    // (manager role), NOT any arbitrary maintenance:* sub-permission!
+    if (isStrictMaintenanceCollection && token === 'maintenance') {
+      return perms.includes('maintenance');
+    }
+    return canAccessTab(user, token as SystemTabId);
+  });
 }
 
 export function canAccessSubTabOrModule(
@@ -1020,4 +1046,24 @@ export function canApproveMaintenanceWorkOrder(user: AuthUserLike | null | undef
     canAccessSubTabOrModule(user, 'maintenance', 'approve_request') ||
     canAccessSubTabOrModule(user, 'maintenance', 'reports')
   );
+}
+
+export function canApproveMaintenancePurchaseManager(user: AuthUserLike | null | undefined): boolean {
+  if (!user) return false;
+  if (isAdminUser(user)) return true;
+  const perms = normalizePermissions(user.permissions);
+  return perms.includes('*') || perms.includes('maintenance') || perms.includes('maintenance:reports');
+}
+
+export function canApproveMaintenanceAccounting(user: AuthUserLike | null | undefined): boolean {
+  if (!user) return false;
+  if (isAdminUser(user)) return true;
+  return (
+    canAccessTab(user, 'accounting') ||
+    canAccessSubTabOrModule(user, 'maintenance', 'accounting_review')
+  );
+}
+
+export function canAccessMaintenanceAccountingQueue(user: AuthUserLike | null | undefined): boolean {
+  return canApproveMaintenanceAccounting(user) || canApproveMaintenancePurchaseManager(user);
 }

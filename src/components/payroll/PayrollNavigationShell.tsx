@@ -34,6 +34,8 @@ import { matchPersianString, toPersianDigits } from '../../utils/persianUtils';
 
 export type PayrollActiveTab =
   | 'employees'
+  | 'org_chart'
+  | 'allocation_board'
   | 'payroll'
   | 'payrollConstants'
   | 'contracts'
@@ -186,6 +188,20 @@ const QUICK_JUMP_ITEMS: ReadonlyArray<QuickJumpItem> = [
     target: { activeTab: 'employees', employeesSubTab: 'roster' },
   },
   {
+    id: 'qj-org-chart',
+    label: 'چارت سازمانی و سمت‌ها',
+    groupLabel: 'پرسنل و امور اداری',
+    keywords: 'چارت سازمانی سمت جایگاه شغلی درخت ساختار ظرفیت org chart positions',
+    target: { activeTab: 'org_chart' },
+  },
+  {
+    id: 'qj-allocation-board',
+    label: 'تخصیص گرافیکی پرسنل به دپارتمان‌ها',
+    groupLabel: 'پرسنل و امور اداری',
+    keywords: 'تخصیص گرافیکی بورد درگ دراپ دپارتمان زیربخش سهم درصدی allocation board',
+    target: { activeTab: 'allocation_board' },
+  },
+  {
     id: 'qj-contracts',
     label: 'قراردادهای پرسنلی',
     groupLabel: 'پرسنل و امور اداری',
@@ -272,7 +288,12 @@ export function deriveActivePayrollGroup(
   if (activeTab === 'payroll') {
     return payrollSubTab === 'annual_personnel_report' ? 'reports' : 'monthly';
   }
-  if (activeTab === 'contracts' || activeTab === 'settlement') {
+  if (
+    activeTab === 'contracts' ||
+    activeTab === 'settlement' ||
+    activeTab === 'org_chart' ||
+    activeTab === 'allocation_board'
+  ) {
     return 'hr';
   }
   if (activeTab === 'employees') {
@@ -334,7 +355,11 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
           ? 'قراردادهای پرسنلی'
           : activeTab === 'settlement'
             ? 'تسویه حساب پرسنل'
-            : 'پرونده و لیست پرسنل';
+            : activeTab === 'org_chart'
+              ? 'چارت سازمانی و سمت‌ها'
+              : activeTab === 'allocation_board'
+                ? 'تخصیص گرافیکی پرسنل'
+                : 'پرونده و لیست پرسنل';
       return ['حقوق و دستمزد', 'پرسنل و امور اداری', leaf];
     }
     if (activeGroup === 'reports') {
@@ -643,6 +668,20 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
               active: activeTab === 'employees' && employeesSubTab === 'roster',
               icon: <Users className="w-4 h-4 shrink-0" />,
               onClick: () => onNavigate({ activeTab: 'employees', employeesSubTab: 'roster' }),
+            },
+            {
+              id: 'org_chart',
+              label: 'چارت سازمانی و سمت‌ها',
+              active: activeTab === 'org_chart',
+              icon: <Briefcase className="w-4 h-4 shrink-0" />,
+              onClick: () => onNavigate({ activeTab: 'org_chart' }),
+            },
+            {
+              id: 'allocation_board',
+              label: 'تخصیص گرافیکی پرسنل',
+              active: activeTab === 'allocation_board',
+              icon: <SlidersHorizontal className="w-4 h-4 shrink-0" />,
+              onClick: () => onNavigate({ activeTab: 'allocation_board' }),
             },
             {
               id: 'contracts',

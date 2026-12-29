@@ -10,7 +10,9 @@ import {
   ALL_OPENING_MASTER_SECTIONS,
 } from '../src/utils/periodOpeningEngine';
 import {
+  DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL,
   applyPartMovementToDatabase,
+  approveMaintenancePurchaseByManager,
   buildAssetQrPayload,
   buildAssetQrScanUrl,
   buildPmCycleKey,
@@ -20,9 +22,14 @@ import {
   getPeriodMaintenanceSlice,
   hasExistingPmWorkOrder,
   parseAssetCodeFromQrOrQuery,
+  recordDirectMaintenancePurchase,
+  reviewMaintenancePurchaseAccounting,
+  submitMaintenancePurchaseForAccounting,
 } from '../src/utils/maintenanceEngine';
 import {
   DEFAULT_USER_ROLES,
+  canApproveMaintenanceAccounting,
+  canApproveMaintenancePurchaseManager,
   canWriteCollection,
   getMaintenanceAccessLevel,
 } from '../src/shared/rbac';
@@ -441,3 +448,313 @@ test('RBAC defines all 3 Maintenance roles with exact permissions and collection
   assert.equal(canWriteCollection({ permissions: tech.permissions }, 'maintenanceWorkOrders'), true);
   assert.equal(canWriteCollection({ permissions: ['sales'] }, 'maintenanceWorkOrders'), false);
 });
+
+test('Direct technician purchase updates CMMS stock and stays strictly separate from procurementOrders and financial ledgers', () => {
+  const db = makeBaseDb();
+  const initialProcurementCount = db.procurementOrders.length;
+  const initialPurchaseInvoiceCount = db.purchaseInvoices.length;
+  const initialTreasuryPaymentCount = (db.treasuryPayments || []).length;
+  const initialOverheadCount = db.periodOverheads.length;
+
+  const res = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    sparePartId: 'msp-2', // stock = 1, unitCost = 200,000
+    quantity: 4,
+    actualAmount: 1_200_000, // 300,000 each
+    purchaseSource: 'petty_cash',
+    vendorName: 'لوازم قهوه مرکزی',
+    invoiceNo: 'INV-1042',
+    invoiceDate: '1404/10/12',
+    requestedBy: 'علی رضایی',
+  });
+
+  assert.equal(res.requiresManagerApproval, false);
+  assert.equal(res.purchaseRequest.status, 'purchased');
+  assert.equal(res.purchaseRequest.purchaseSource, 'petty_cash');
+  assert.equal(res.purchaseRequest.actualAmount, 1_200_000);
+  assert.ok(res.inboundMovement);
+  assert.equal(res.outboundMovement, undefined);
+  assert.equal(res.updatedDb.procurementOrders.length, initialProcurementCount);
+  assert.equal(res.updatedDb.purchaseInvoices.length, initialPurchaseInvoiceCount);
+  assert.equal((res.updatedDb.treasuryPayments || []).length, initialTreasuryPaymentCount);
+  assert.equal(res.updatedDb.periodOverheads.length, initialOverheadCount);
+
+  const updatedPart = res.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!;
+  assert.equal(updatedPart.currentStock, 5);
+  assert.equal(updatedPart.unitCost, 280_000); // (1*200k + 4*300k) / 5
+});
+
+test('Emergency purchase above limit routes to pending_manager_approval with zero stock movements until manager approval', () => {
+  const db = makeBaseDb();
+  const movesBefore = db.maintenancePartMovements!.length;
+  const stockBefore = db.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock;
+  const overLimitAmount = DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL + 5_000_000;
+
+  const pendingRes = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    sparePartId: 'msp-1',
+    quantity: 2,
+    actualAmount: overLimitAmount,
+    purchaseSource: 'personal_reimbursement',
+    vendorName: 'نمایندگی فر پارس',
+    invoiceNo: 'EMG-99',
+    workOrderId: 'mwo-open',
+    consumeImmediately: true,
+    requestedBy: 'تکنسین نت',
+  });
+
+  assert.equal(pendingRes.requiresManagerApproval, true);
+  assert.equal(pendingRes.purchaseRequest.status, 'pending_manager_approval');
+  assert.equal(pendingRes.inboundMovement, undefined);
+  assert.equal(pendingRes.outboundMovement, undefined);
+  assert.equal(pendingRes.updatedDb.maintenancePartMovements!.length, movesBefore);
+  assert.equal(
+    pendingRes.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock,
+    stockBefore
+  );
+
+  // Manager approves and records movements atomically (immediate consume on mwo-open)
+  const approvedDb = approveMaintenancePurchaseByManager(pendingRes.updatedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: pendingRes.purchaseRequest.id,
+    approvedBy: 'مدیر فنی',
+    markPurchasedWithMovements: true,
+  });
+
+  const prAfter = approvedDb.maintenancePurchaseRequests!.find((r) => r.id === pendingRes.purchaseRequest.id)!;
+  assert.equal(prAfter.status, 'purchased');
+  assert.equal(prAfter.emergencyApprovalRequired, false);
+  assert.equal(prAfter.managerApprovedBy, 'مدیر فنی');
+  assert.equal(approvedDb.maintenancePartMovements!.length, movesBefore + 2);
+  assert.equal(
+    approvedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock,
+    stockBefore
+  );
+  const woAfter = approvedDb.maintenanceWorkOrders!.find((w) => w.id === 'mwo-open')!;
+  assert.equal(woAfter.consumedParts.length, 1);
+  assert.ok(woAfter.partsCost > 0);
+  assert.equal(woAfter.totalCost, woAfter.partsCost + woAfter.laborCost + woAfter.vendorCost);
+});
+
+test('Atomic immediate consume records both inbound and outbound movements, keeps net stock delta 0, and updates WO costs', () => {
+  const db = makeBaseDb();
+  const partBefore = db.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!;
+  const movesBefore = db.maintenancePartMovements!.length;
+
+  const res = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    sparePartId: 'msp-2',
+    quantity: 2,
+    actualAmount: 600_000, // 300,000 each
+    purchaseSource: 'personal_reimbursement',
+    vendorName: 'پخش قطعات کافه',
+    invoiceNo: 'IC-22',
+    workOrderId: 'mwo-open',
+    consumeImmediately: true,
+    requestedBy: 'مسئول نت',
+  });
+
+  assert.ok(res.inboundMovement);
+  assert.equal(res.inboundMovement!.type, 'purchase');
+  assert.ok(res.outboundMovement);
+  assert.equal(res.outboundMovement!.type, 'work_order');
+  assert.equal(res.updatedDb.maintenancePartMovements!.length, movesBefore + 2);
+
+  const partAfter = res.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!;
+  assert.equal(partAfter.currentStock, partBefore.currentStock); // net delta = 0
+
+  assert.ok(res.updatedWorkOrder);
+  assert.equal(res.updatedWorkOrder!.consumedParts.length, 1);
+  assert.equal(res.updatedWorkOrder!.consumedParts[0].sparePartId, 'msp-2');
+  assert.equal(res.updatedWorkOrder!.partsCost, res.outboundMovement!.totalCost);
+  assert.equal(res.updatedWorkOrder!.totalCost, res.outboundMovement!.totalCost);
+});
+
+test('Submitting direct purchase for accounting requires invoiceImageUrl', () => {
+  const db = makeBaseDb();
+
+  // Direct submission without invoiceImageUrl throws
+  assert.throws(() =>
+    recordDirectMaintenancePurchase(db, {
+      periodId: 'p-1',
+      sparePartId: 'msp-1',
+      quantity: 1,
+      actualAmount: 500_000,
+      purchaseSource: 'petty_cash',
+      submitForAccounting: true,
+      requestedBy: 'تکنسین نت',
+    })
+  );
+
+  // Record purchase without image first, then attempt submit without image -> throws
+  const created = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    sparePartId: 'msp-1',
+    quantity: 1,
+    actualAmount: 500_000,
+    purchaseSource: 'petty_cash',
+    requestedBy: 'تکنسین نت',
+  });
+  assert.equal(created.purchaseRequest.status, 'purchased');
+
+  assert.throws(() =>
+    submitMaintenancePurchaseForAccounting(created.updatedDb, {
+      periodId: 'p-1',
+      purchaseRequestId: created.purchaseRequest.id,
+    })
+  );
+
+  // With invoiceImageUrl -> transitions to pending_accounting
+  const submittedDb = submitMaintenancePurchaseForAccounting(created.updatedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: created.purchaseRequest.id,
+    invoiceImageUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    invoiceNo: 'F-77',
+  });
+  const pr = submittedDb.maintenancePurchaseRequests!.find((r) => r.id === created.purchaseRequest.id)!;
+  assert.equal(pr.status, 'pending_accounting');
+  assert.equal(pr.invoiceImageUrl, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(pr.invoiceNo, 'F-77');
+});
+
+test('Accounting review workflow handles reject, approve, and settle without auto-posting accounting vouchers', () => {
+  const db = makeBaseDb();
+  const created = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    sparePartId: 'msp-1',
+    quantity: 1,
+    actualAmount: 1_500_000,
+    purchaseSource: 'personal_reimbursement',
+    invoiceImageUrl: 'data:image/jpeg;base64,/9j/4AAQ=',
+    submitForAccounting: true,
+    requestedBy: 'تکنسین نت',
+  });
+  const prId = created.purchaseRequest.id;
+  assert.equal(created.purchaseRequest.status, 'pending_accounting');
+
+  // Reject without reason throws
+  assert.throws(() =>
+    reviewMaintenancePurchaseAccounting(created.updatedDb, {
+      periodId: 'p-1',
+      purchaseRequestId: prId,
+      action: 'reject',
+      reviewerName: 'حسابدار ارشد',
+    })
+  );
+
+  // Reject with reason succeeds
+  const rejectedDb = reviewMaintenancePurchaseAccounting(created.updatedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: prId,
+    action: 'reject',
+    reviewerName: 'حسابدار ارشد',
+    rejectionReason: 'تصویر فاکتور ناخوانا است',
+  });
+  const rejectedPr = rejectedDb.maintenancePurchaseRequests!.find((r) => r.id === prId)!;
+  assert.equal(rejectedPr.status, 'rejected');
+  assert.equal(rejectedPr.rejectionReason, 'تصویر فاکتور ناخوانا است');
+  assert.equal(rejectedPr.isSettled, false);
+
+  // Resubmit and approve as capital improvement on dept-2
+  const resubmittedDb = submitMaintenancePurchaseForAccounting(rejectedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: prId,
+    invoiceImageUrl: 'data:image/jpeg;base64,CLEAR=',
+  });
+  const approvedDb = reviewMaintenancePurchaseAccounting(resubmittedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: prId,
+    action: 'approve',
+    reviewerName: 'حسابدار ارشد',
+    costType: 'capital',
+    departmentId: 'dept-2',
+    accountingNote: 'تأیید بهسازی تجهیز',
+  });
+  const approvedPr = approvedDb.maintenancePurchaseRequests!.find((r) => r.id === prId)!;
+  assert.equal(approvedPr.status, 'accounting_approved');
+  assert.equal(approvedPr.costType, 'capital');
+  assert.equal(approvedPr.departmentId, 'dept-2');
+  assert.equal(approvedPr.rejectionReason, undefined);
+  assert.equal(approvedDb.procurementOrders.length, db.procurementOrders.length);
+  assert.equal(approvedDb.purchaseInvoices.length, db.purchaseInvoices.length);
+  assert.equal((approvedDb.treasuryPayments || []).length, (db.treasuryPayments || []).length);
+
+  // Settle
+  const settledDb = reviewMaintenancePurchaseAccounting(approvedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: prId,
+    action: 'settle',
+    reviewerName: 'حسابدار ارشد',
+    accountingNote: 'تسویه شد با شبا',
+  });
+  const settledPr = settledDb.maintenancePurchaseRequests!.find((r) => r.id === prId)!;
+  assert.equal(settledPr.status, 'settled');
+  assert.equal(settledPr.isSettled, true);
+  assert.equal(settledPr.settledBy, 'حسابدار ارشد');
+  assert.ok(settledPr.settledAt);
+  assert.equal(settledDb.procurementOrders.length, db.procurementOrders.length);
+  assert.equal(settledDb.purchaseInvoices.length, db.purchaseInvoices.length);
+  assert.equal((settledDb.treasuryPayments || []).length, (db.treasuryPayments || []).length);
+});
+
+test('Strict per-collection RBAC enforces exact sub-permissions for CMMS roles and accounting queue', () => {
+  const reporter = DEFAULT_USER_ROLES.find((r) => r.id === 'role-maintenance-reporter')!;
+  const tech = DEFAULT_USER_ROLES.find((r) => r.id === 'role-maintenance-technician')!;
+  const manager = DEFAULT_USER_ROLES.find((r) => r.id === 'role-maintenance-manager')!;
+  const accountingUser = { permissions: ['accounting'] };
+
+  // Reporter: only maintenanceRequests
+  assert.equal(canWriteCollection({ permissions: reporter.permissions }, 'maintenanceRequests'), true);
+  for (const denied of [
+    'maintenanceAssets',
+    'maintenanceAssetCategories',
+    'maintenanceVendors',
+    'maintenanceSpareParts',
+    'maintenancePmPlans',
+    'maintenancePurchaseRequests',
+  ] as const) {
+    assert.equal(canWriteCollection({ permissions: reporter.permissions }, denied), false, `Reporter must not write ${denied}`);
+  }
+
+  // Technician: operational collections only, NOT master data
+  for (const allowed of [
+    'maintenanceRequests',
+    'maintenanceWorkOrders',
+    'maintenancePmPlans',
+    'maintenanceSpareParts',
+    'maintenancePartMovements',
+    'maintenancePurchaseRequests',
+  ] as const) {
+    assert.equal(canWriteCollection({ permissions: tech.permissions }, allowed), true, `Tech should write ${allowed}`);
+  }
+  for (const denied of [
+    'maintenanceAssets',
+    'maintenanceAssetCategories',
+    'maintenanceVendors',
+  ] as const) {
+    assert.equal(canWriteCollection({ permissions: tech.permissions }, denied), false, `Tech must not write ${denied}`);
+  }
+
+  // Manager: all 9 CMMS collections
+  for (const allKey of [
+    'maintenanceAssetCategories',
+    'maintenanceAssets',
+    'maintenanceRequests',
+    'maintenanceWorkOrders',
+    'maintenancePmPlans',
+    'maintenanceSpareParts',
+    'maintenancePartMovements',
+    'maintenanceVendors',
+    'maintenancePurchaseRequests',
+  ] as const) {
+    assert.equal(canWriteCollection({ permissions: manager.permissions }, allKey), true, `Manager should write ${allKey}`);
+  }
+  assert.equal(canApproveMaintenancePurchaseManager({ permissions: manager.permissions }), true);
+
+  // Accounting approval strictness
+  assert.equal(canWriteCollection(accountingUser, 'maintenancePurchaseRequests'), true);
+  assert.equal(canApproveMaintenanceAccounting(accountingUser), true);
+  assert.equal(canApproveMaintenanceAccounting({ permissions: tech.permissions }), false);
+  assert.equal(canApproveMaintenanceAccounting({ permissions: reporter.permissions }), false);
+});
+

@@ -17,6 +17,9 @@ import ShamsiDatePicker from './ShamsiDatePicker';
 import SearchableSelect from './SearchableSelect';
 import type { PayslipItemData } from './payroll/PersonnelPayslipModal';
 import { PayrollNavigationShell } from './payroll/PayrollNavigationShell';
+import { OrgChartView } from './org/OrgChartView';
+import { PersonnelAllocationBoard } from './org/PersonnelAllocationBoard';
+import { assignEmployeeSingleDestination, getPeriodOrgPositions } from '../utils/orgChartEngine';
 import {
   allocateNextDocNumber,
   buildNextDocNumberSync,
@@ -1935,7 +1938,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
   };
 
-  const [activeTab, setActiveTab] = useState<'employees' | 'payroll' | 'payrollConstants' | 'contracts' | 'attendanceSettings' | 'settlement'>('payroll');
+  const [activeTab, setActiveTab] = useState<'employees' | 'org_chart' | 'allocation_board' | 'payroll' | 'payrollConstants' | 'contracts' | 'attendanceSettings' | 'settlement'>('payroll');
   const [employeesSubTab, setEmployeesSubTab] = useState<'roster' | 'departments' | 'personnel_categories'>('roster');
   const [isSectionFormOpen, setIsSectionFormOpen] = useState<boolean>(false);
   const [constantsSubTab, setConstantsSubTab] = useState<'baseRates' | 'insured' | 'leaveBuyout' | 'taxable' | 'seniority'>('baseRates');
@@ -9486,6 +9489,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [conAgreedMonthlyNetAmount, setConAgreedMonthlyNetAmount] = useState<string>('');
   const [conAgreedBasisDays, setConAgreedBasisDays] = useState<1 | 30 | 31>(30);
   const [conRole, setConRole] = useState<string>('');
+  const [conPositionId, setConPositionId] = useState<string>('');
   const [conNotes, setConNotes] = useState<string>('');
   const [conIsActive, setConIsActive] = useState<boolean>(true);
   const [viewBasisDays, setViewBasisDays] = useState<number>(30);
@@ -11162,7 +11166,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       hasAgreedMonthlyNet: conHasAgreedMonthlyNet || undefined,
       agreedMonthlyNetAmount: agreedMonthlyNetNum,
       agreedBasisDays: agreedBasisDaysVal,
-      role: emp.role || conRole || 'کارگر خط تولید',
+      role: (conPositionId ? (db.orgPositions || []).find((p) => p.id === conPositionId && p.periodId === activePeriodId)?.title : '') || conRole || emp.role || 'کارگر خط تولید',
+      positionId: conPositionId || undefined,
       notes: conNotes,
       createdAt: new Date().toISOString(),
       contract: contractObject,
@@ -11222,12 +11227,30 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     // 2. Cascade update to Department Allocations (strictly activePeriodId)
-    const updatedAllocations = (db.personnelAllocations || []).map(a => {
+    let updatedAllocations = (db.personnelAllocations || []).map(a => {
       if (hasCodeChanged && a.periodId === activePeriodId && a.employeeCode.trim() === oldEmpCode) {
         return { ...a, employeeCode: targetEmpCode };
       }
       return a;
     });
+    // Auto-suggest initial department/section allocation when a structured OrgPosition is chosen and employee has no allocation yet
+    if (conPositionId) {
+      const selectedPos = (db.orgPositions || []).find(
+        (p) => p.id === conPositionId && p.periodId === activePeriodId
+      );
+      const hasAlloc = updatedAllocations.some(
+        (a) => a.periodId === activePeriodId && a.employeeCode.trim() === targetEmpCode
+      );
+      if (selectedPos?.departmentId && !hasAlloc) {
+        updatedAllocations = assignEmployeeSingleDestination(
+          updatedAllocations,
+          activePeriodId,
+          targetEmpCode,
+          selectedPos.departmentId,
+          selectedPos.productionSectionId
+        );
+      }
+    }
 
     // 3. Cascade update to Payroll Items (strictly activePeriodId)
     const updatedPayrollItems = (db.payrollItems || []).map(pi => {
@@ -11317,6 +11340,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setConAgreedMonthlyNetAmount('');
     setConAgreedBasisDays(30);
     setConRole('');
+    setConPositionId('');
     setConNotes('');
     setIsContractFormOpen(false);
 
@@ -11392,7 +11416,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setConDailyWageAmount(c.contractDailyWageAmount ? formatWithCommas(c.contractDailyWageAmount) : '');
     const matchedEmpForEdit = (db.personnel || []).find(p => p.periodId === activePeriodId && p.employeeCode === c.employeeCode)
       || (db.personnel || []).find(p => p.employeeCode === c.employeeCode);
-    setConRole(matchedEmpForEdit?.role || c.role || '');
+    setConRole(c.role || matchedEmpForEdit?.role || '');
+    setConPositionId(c.positionId || '');
     setConNotes(c.notes || '');
     setConIsActive(c.isActive !== undefined ? Boolean(c.isActive) : isContractActive(c, db.personnelContracts || []));
     setIsContractFormOpen(true);
@@ -11441,6 +11466,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setConAgreedBasisDays(30);
     setConDailyWageAmount('');
     setConRole('');
+    setConPositionId('');
     setConNotes('');
     setConIsActive(true);
     setContractFormValidationError('');
@@ -11458,6 +11484,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const matchedEmp = (db.personnel || []).find(p => p.periodId === activePeriodId && p.employeeCode === code);
     if (matchedEmp) {
       setConRole(matchedEmp.role || '');
+      setConPositionId('');
       const suggestion = resolveSuggestedContractDatesForPersonnel(matchedEmp, targetEditId);
       const conStart = suggestion.suggestedStartDate;
       const conEnd = suggestion.suggestedEndDate;
@@ -14698,19 +14725,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const activePayrollCopySection: CopySectionKey =
     activeTab === 'employees'
       ? (employeesSubTab === 'departments' ? 'departments' : employeesSubTab === 'personnel_categories' ? 'personnelCategories' : 'personnel')
-      : activeTab === 'payroll'
-        ? (payrollSubTab === 'shifts' ? 'productionSections' : payrollSubTab === 'attendance_records' ? 'attendanceRecords' : 'payrollPeriods')
-        : activeTab === 'payrollConstants'
-          ? 'salaryBaseRates'
-          : activeTab === 'contracts'
-            ? 'personnelContracts'
-            : activeTab === 'settlement'
-              ? 'personnelSettlements'
-              : 'payrollCalculationRules';
+      : activeTab === 'org_chart'
+        ? 'orgPositions'
+        : activeTab === 'allocation_board'
+          ? 'personnelAllocations'
+          : activeTab === 'payroll'
+            ? (payrollSubTab === 'shifts' ? 'productionSections' : payrollSubTab === 'attendance_records' ? 'attendanceRecords' : 'payrollPeriods')
+            : activeTab === 'payrollConstants'
+              ? 'salaryBaseRates'
+              : activeTab === 'contracts'
+                ? 'personnelContracts'
+                : activeTab === 'settlement'
+                  ? 'personnelSettlements'
+                  : 'payrollCalculationRules';
 
   const payrollCopySections: CopySectionKey[] = [
     'personnel',
     'departments',
+    'orgPositions',
     'personnelCategories',
     'personnelAllocations',
     'personnelContracts',
@@ -22787,14 +22819,58 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[10.5px] font-bold text-slate-300 block">سمت شغلی در قرارداد (برگرفته از پرونده پرسنل):</label>
-                    <input
-                      type="text"
-                      placeholder="ثبت نشده در پرونده"
-                      value={selectedEmployee?.role || conRole || ''}
-                      readOnly
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-bold focus:outline-none cursor-not-allowed"
-                    />
+                    <label className="text-[10.5px] font-bold text-slate-300 block">سمت سازمانی در قرارداد:</label>
+                    {(() => {
+                      const periodPositions = getPeriodOrgPositions(db, activePeriodId).filter(
+                        (p) => p.isActive !== false || p.id === conPositionId
+                      );
+                      const options = [
+                        {
+                          value: '',
+                          label: conRole || selectedEmployee?.role
+                            ? `متن آزاد قدیمی: ${conRole || selectedEmployee?.role}`
+                            : '— انتخاب از چارت سازمانی —',
+                        },
+                        ...periodPositions.map((p) => ({
+                          value: p.id,
+                          label: p.title,
+                          subLabel: [
+                            p.code,
+                            p.departmentId
+                              ? (db.departments || []).find((d) => d.id === p.departmentId)?.name
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · '),
+                        })),
+                      ];
+                      return (
+                        <SearchableSelect
+                          variant="dark"
+                          options={options}
+                          value={conPositionId}
+                          onChange={(posId) => {
+                            setConPositionId(posId);
+                            const pos = periodPositions.find((p) => p.id === posId);
+                            if (pos) {
+                              setConRole(pos.title);
+                              if (
+                                pos.defaultResponsibilityAllowance &&
+                                pos.defaultResponsibilityAllowance > 0 &&
+                                !conHasAgreedMonthlyNet
+                              ) {
+                                setConJobAllowance(formatWithCommas(pos.defaultResponsibilityAllowance));
+                              }
+                              if (pos.jobSummary && !conNotes.trim()) {
+                                setConNotes(pos.jobSummary);
+                              }
+                            }
+                          }}
+                          placeholder="انتخاب سمت از چارت سازمانی..."
+                          usePortal
+                        />
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -25457,6 +25533,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           </div>
         </div>
       )})(), document.body)}
+
+      {activeTab === 'org_chart' && (
+        <OrgChartView
+          db={db}
+          activePeriodId={activePeriodId}
+          isPeriodLocked={Boolean((db.periods || []).find((p) => p.id === activePeriodId)?.isLocked)}
+          onUpdateDb={onUpdateDb}
+          onOpenCopyModal={() => setShowCopyModal(true)}
+        />
+      )}
+
+      {activeTab === 'allocation_board' && (
+        <PersonnelAllocationBoard
+          db={db}
+          activePeriodId={activePeriodId}
+          isPeriodLocked={Boolean((db.periods || []).find((p) => p.id === activePeriodId)?.isLocked)}
+          onUpdateDb={onUpdateDb}
+        />
+      )}
 
       {activeTab === 'attendanceSettings' && (
         <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری تنظیمات حضور و غیاب و مالیات..." />}>

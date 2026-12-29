@@ -5,14 +5,11 @@
 
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
-  CalendarClock,
+  CalendarCheck2,
   CheckSquare,
-  Plus,
   Printer,
   Sparkles,
   Trash2,
-  X,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -29,7 +26,15 @@ import {
   hasExistingPmWorkOrder,
 } from '../../utils/maintenanceEngine';
 import { createSimpleIdGenerator } from '../../utils/simpleId';
-import { getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import { getTodayJalali, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
+import {
+  EmptyPeriodState,
+  ErpButton,
+  StatusText,
+  UnifiedModal,
+  UnifiedToolbar,
+} from '../ui/UnifiedErpUi';
+import { SearchableSelect } from '../SearchableSelect';
 import { useErpFeedback } from '../ui/ToastContext';
 import type { MaintenancePrintJob } from './MaintenancePrintViews';
 
@@ -56,6 +61,7 @@ export const PmPlansView: React.FC<PmPlansViewProps> = ({
   const slice = useMemo(() => getPeriodMaintenanceSlice(db, periodId), [db, periodId]);
   const today = getTodayJalali();
 
+  const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState('');
   const [code, setCode] = useState('');
@@ -69,6 +75,33 @@ export const PmPlansView: React.FC<PmPlansViewProps> = ({
 
   const assetById = (id?: string) => slice.assets.find((a) => a.id === id);
   const catName = (id?: string) => slice.categories.find((c) => c.id === id)?.name || '—';
+
+  const assetOptions = useMemo(
+    () => [
+      { value: '', label: 'همه تجهیزات / بر اساس دسته‌بندی' },
+      ...slice.assets.map((a) => ({
+        value: a.id,
+        label: a.name,
+        subLabel: toPersianDigits(a.assetCode),
+      })),
+    ],
+    [slice.assets]
+  );
+
+  const categoryOptions = useMemo(
+    () => [
+      { value: '', label: 'بدون دسته‌بندی مشخص' },
+      ...slice.categories.map((c) => ({ value: c.id, label: c.name, subLabel: c.code })),
+    ],
+    [slice.categories]
+  );
+
+  const filteredPlans = useMemo(() => {
+    if (!search.trim()) return slice.pmPlans;
+    return slice.pmPlans.filter((p) =>
+      matchPersianString(`${p.code} ${p.title} ${assetById(p.assetId)?.name || ''} ${catName(p.categoryId)}`, search)
+    );
+  }, [slice.pmPlans, search]);
 
   const handleLoadStarterTemplates = () => {
     if (isPeriodLocked) return;
@@ -108,9 +141,11 @@ export const PmPlansView: React.FC<PmPlansViewProps> = ({
     toast.success(`${toPersianDigits(added)} برنامه PM استاندارد گاتان اضافه شد.`);
   };
 
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isPeriodLocked || !title.trim()) return;
+  const handleSave = () => {
+    if (isPeriodLocked || !title.trim()) {
+      toast.warning('عنوان برنامه PM الزامی است.');
+      return;
+    }
     const allPlans = Array.isArray(db.maintenancePmPlans) ? [...db.maintenancePmPlans] : [];
     const nextId = createSimpleIdGenerator(allPlans, 'mpm')();
     const lines = checklistText
@@ -217,192 +252,186 @@ export const PmPlansView: React.FC<PmPlansViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs text-slate-600 dark:text-zinc-400">
-          {toPersianDigits(slice.pmPlans.length)} برنامه نگهداری پیشگیرانه در دوره جاری
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isPeriodLocked}
-            onClick={handleLoadStarterTemplates}
-            className="px-3 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>افزودن الگوهای استاندارد گاتان</span>
-          </button>
-          <button
-            type="button"
-            disabled={isPeriodLocked}
-            onClick={() => setShowForm(true)}
-            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="h-4 w-4" />
-            <span>برنامه PM جدید</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {slice.pmPlans.length === 0 ? (
-          <div className="md:col-span-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl py-12 text-center text-xs text-slate-500 space-y-2">
-            <div>برنامه نگهداری پیشگیرانه در این دوره تعریف نشده است.</div>
-            <div className="text-[11px]">می‌توانید الگوهای آماده (اسپرسو، هود، کندانسور، فر، میکسر و ترازوی دیبال) را با یک کلیک بارگذاری کنید.</div>
-          </div>
-        ) : slice.pmPlans.map((plan) => {
-          const due = getPmDueState(plan, today);
-          const existingWo = hasExistingPmWorkOrder(slice.workOrders, plan);
-          const asset = assetById(plan.assetId);
-          return (
-            <div
-              key={plan.id}
-              className={`bg-white dark:bg-zinc-900 border rounded-xl p-4 space-y-2.5 ${
-                due.state === 'overdue'
-                  ? 'border-rose-300 dark:border-rose-800'
-                  : due.state === 'due_soon'
-                    ? 'border-amber-300 dark:border-amber-800'
-                    : 'border-slate-200 dark:border-zinc-800'
-              }`}
+      <UnifiedToolbar
+        searchValue={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="جستجوی کد، عنوان برنامه یا تجهیز..."
+        extraSecondaryActions={
+          !isPeriodLocked ? (
+            <ErpButton
+              variant="secondary"
+              size="md"
+              icon={<Sparkles className="w-4 h-4 text-rose-600 dark:text-rose-400" />}
+              onClick={handleLoadStarterTemplates}
             >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-black text-slate-900 dark:text-zinc-100">{plan.title}</div>
-                  <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-                    {plan.code} · {PM_CADENCE_LABELS[plan.cadence]} · {asset ? asset.name : catName(plan.categoryId)}
-                  </div>
-                </div>
-                <div className={`text-[11px] font-bold tabular-nums flex items-center gap-1 whitespace-nowrap ${
+              افزودن الگوهای استاندارد گاتان
+            </ErpButton>
+          ) : undefined
+        }
+        onAdd={!isPeriodLocked ? () => setShowForm(true) : undefined}
+        addLabel="برنامه PM جدید"
+      />
+
+      {filteredPlans.length === 0 ? (
+        <EmptyPeriodState
+          icon={CalendarCheck2}
+          title="برنامه نگهداری پیشگیرانه در این دوره تعریف نشده است"
+          description="می‌توانید برنامه جدید ثبت کنید یا الگوهای آماده (اسپرسو، هود، کندانسور، فر، میکسر و ترازوی دیبال) را با یک کلیک بارگذاری نمایید."
+          onAdd={!isPeriodLocked ? () => setShowForm(true) : undefined}
+          addLabel="برنامه PM جدید"
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {filteredPlans.map((plan) => {
+            const due = getPmDueState(plan, today);
+            const existingWo = hasExistingPmWorkOrder(slice.workOrders, plan);
+            const asset = assetById(plan.assetId);
+            return (
+              <div
+                key={plan.id}
+                className={`bg-white dark:bg-slate-900 border rounded-2xl p-4 space-y-2.5 shadow-xs ${
                   due.state === 'overdue'
-                    ? 'text-rose-600 dark:text-rose-400'
+                    ? 'border-rose-300 dark:border-rose-800'
                     : due.state === 'due_soon'
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-emerald-700 dark:text-emerald-400'
-                }`}>
-                  {due.state === 'overdue' ? <AlertTriangle className="h-3.5 w-3.5" /> : <CalendarClock className="h-3.5 w-3.5" />}
-                  <span>
+                      ? 'border-amber-300 dark:border-amber-800'
+                      : 'border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-black text-slate-900 dark:text-slate-100">{plan.title}</div>
+                    <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                      {plan.code} · {PM_CADENCE_LABELS[plan.cadence]} · {asset ? asset.name : catName(plan.categoryId)}
+                    </div>
+                  </div>
+                  <StatusText
+                    tone={due.state === 'overdue' ? 'danger' : due.state === 'due_soon' ? 'warning' : 'success'}
+                  >
                     {due.state === 'overdue'
                       ? `عقب‌افتاده (${toPersianDigits(Math.abs(due.daysUntilDue))} روز)`
                       : due.state === 'due_soon'
-                        ? `سررسید نزدیک (${toPersianDigits(plan.nextDueDate)})`
+                        ? `نزدیک (${toPersianDigits(plan.nextDueDate)})`
                         : toPersianDigits(plan.nextDueDate)}
-                  </span>
+                  </StatusText>
                 </div>
-              </div>
 
-              <div className="space-y-1 text-[11px] text-slate-600 dark:text-zinc-300">
-                {plan.checklist.slice(0, 4).map((item) => (
-                  <div key={item.id} className="flex items-center gap-1.5">
-                    <CheckSquare className="h-3 w-3 text-slate-400 shrink-0" />
-                    <span className="truncate">{item.title}</span>
-                  </div>
-                ))}
-                {plan.checklist.length > 4 && (
-                  <div className="text-slate-400">+ {toPersianDigits(plan.checklist.length - 4)} آیتم دیگر...</div>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-zinc-800">
-                <button
-                  type="button"
-                  disabled={isPeriodLocked}
-                  onClick={() => handleCreateWoFromPm(plan)}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-bold cursor-pointer"
-                >
-                  {existingWo ? `مشاهده دستور کار (${existingWo.workOrderNumber || 'باز'})` : 'ایجاد دستور کار از برنامه PM'}
-                </button>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onPrint({ type: 'pm_checklist', plan })}
-                    className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 cursor-pointer"
-                    title="چاپ چک‌لیست"
-                  >
-                    <Printer className="h-4 w-4" />
-                  </button>
-                  {!isPeriodLocked && (
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(plan)}
-                      className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-500 cursor-pointer"
-                      title="حذف"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                  {plan.checklist.slice(0, 4).map((item) => (
+                    <div key={item.id} className="flex items-center gap-1.5">
+                      <CheckSquare className="h-3 w-3 text-slate-400 shrink-0" />
+                      <span className="truncate">{item.title}</span>
+                    </div>
+                  ))}
+                  {plan.checklist.length > 4 && (
+                    <div className="text-slate-400">+ {toPersianDigits(plan.checklist.length - 4)} آیتم دیگر...</div>
                   )}
                 </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
 
-      {/* Create PM Modal */}
-      {showForm && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleSave} className="w-full max-w-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-zinc-800">
-              <h3 className="text-sm font-black">تعریف برنامه نگهداری پیشگیرانه (PM)</h3>
-              <button type="button" onClick={() => setShowForm(false)} className="text-slate-400 cursor-pointer"><X className="h-5 w-5" /></button>
-            </div>
-            <div className="p-4 space-y-3 text-xs max-h-[75vh] overflow-y-auto">
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-bold mb-1">کد برنامه</label>
-                  <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="PM-001" className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums" />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-bold mb-1">عنوان برنامه *</label>
-                  <input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="مثلاً رسوب‌زدایی اسپرسو" className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block font-bold mb-1">تجهیز مشخص (اختیاری)</label>
-                  <select value={assetId} onChange={(e) => setAssetId(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    <option value="">همه / بر اساس دسته</option>
-                    {slice.assets.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.assetCode})</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-bold mb-1">دسته‌بندی (اختیاری)</label>
-                  <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    <option value="">انتخاب...</option>
-                    {slice.categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <ErpButton
+                    variant={existingWo ? 'secondary' : 'primary'}
+                    size="sm"
+                    disabled={isPeriodLocked}
+                    onClick={() => handleCreateWoFromPm(plan)}
+                  >
+                    {existingWo ? `مشاهده دستور کار (${existingWo.workOrderNumber || 'باز'})` : 'ایجاد دستور کار از برنامه PM'}
+                  </ErpButton>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onPrint({ type: 'pm_checklist', plan })}
+                      className="w-8 h-8 inline-flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+                      title="چاپ چک‌لیست"
+                    >
+                      <Printer className="h-4 w-4" />
+                    </button>
+                    {!isPeriodLocked && (
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(plan)}
+                        className="w-8 h-8 inline-flex items-center justify-center rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/10 text-rose-500 cursor-pointer"
+                        title="حذف"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block font-bold mb-1">تناوب</label>
-                  <select value={cadence} onChange={(e) => setCadence(e.target.value as MaintenancePmCadence)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    {Object.entries(PM_CADENCE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-bold mb-1">تاریخ سررسید</label>
-                  <input value={nextDueDate} onChange={(e) => setNextDueDate(e.target.value)} placeholder="1404/01/15" className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums" />
-                </div>
-                <div>
-                  <label className="block font-bold mb-1">زمان (دقیقه)</label>
-                  <input type="number" min="5" value={estimatedMinutes} onChange={(e) => setEstimatedMinutes(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums" />
-                </div>
-              </div>
-              <div>
-                <label className="block font-bold mb-1">مسئول پیش‌فرض</label>
-                <input value={assignedTechnicianName} onChange={(e) => setAssignedTechnicianName(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-              </div>
-              <div>
-                <label className="block font-bold mb-1">آیتم‌های چک‌لیست (هر آیتم در یک خط)</label>
-                <textarea rows={4} value={checklistText} onChange={(e) => setChecklistText(e.target.value)} placeholder={'تمیز کردن فیلتر\nبررسی نشتی\nتست عملکرد'} className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 px-4 py-3 border-t border-slate-200 dark:border-zinc-800">
-              <button type="button" onClick={() => setShowForm(false)} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">انصراف</button>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer">ذخیره برنامه</button>
-            </div>
-          </form>
+            );
+          })}
         </div>
       )}
+
+      {/* Create PM Modal */}
+      <UnifiedModal
+        open={showForm}
+        onClose={() => setShowForm(false)}
+        title="تعریف برنامه نگهداری پیشگیرانه (PM)"
+        icon={CalendarCheck2}
+        maxWidth="lg"
+        onSave={handleSave}
+        saveLabel="ذخیره برنامه"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-bold mb-1">کد برنامه</label>
+              <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="PM-001" className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+            </div>
+            <div className="col-span-2">
+              <label className="block font-bold mb-1">عنوان برنامه *</label>
+              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="مثلاً رسوب‌زدایی اسپرسو" className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-bold mb-1">تجهیز مشخص (اختیاری)</label>
+              <SearchableSelect
+                options={assetOptions}
+                value={assetId}
+                onChange={setAssetId}
+                placeholder="انتخاب تجهیز..."
+                searchPlaceholder="جستجوی تجهیز..."
+              />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">دسته‌بندی (اختیاری)</label>
+              <SearchableSelect
+                options={categoryOptions}
+                value={categoryId}
+                onChange={setCategoryId}
+                placeholder="انتخاب دسته‌بندی..."
+                searchPlaceholder="جستجوی دسته‌بندی..."
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block font-bold mb-1">تناوب</label>
+              <select value={cadence} onChange={(e) => setCadence(e.target.value as MaintenancePmCadence)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                {Object.entries(PM_CADENCE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block font-bold mb-1">تاریخ سررسید</label>
+              <input value={nextDueDate} onChange={(e) => setNextDueDate(e.target.value)} placeholder="1404/01/15" className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">زمان (دقیقه)</label>
+              <input type="number" min="5" value={estimatedMinutes} onChange={(e) => setEstimatedMinutes(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+            </div>
+          </div>
+          <div>
+            <label className="block font-bold mb-1">مسئول پیش‌فرض</label>
+            <input value={assignedTechnicianName} onChange={(e) => setAssignedTechnicianName(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <label className="block font-bold mb-1">آیتم‌های چک‌لیست (هر آیتم در یک خط)</label>
+            <textarea rows={4} value={checklistText} onChange={(e) => setChecklistText(e.target.value)} placeholder={'تمیز کردن فیلتر\nبررسی نشتی\nتست عملکرد'} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+          </div>
+        </div>
+      </UnifiedModal>
     </div>
   );
 };

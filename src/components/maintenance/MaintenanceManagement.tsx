@@ -9,6 +9,7 @@ import {
   Boxes,
   CalendarCheck2,
   ClipboardList,
+  FileCheck2,
   HardHat,
   Lock,
   Siren,
@@ -17,12 +18,16 @@ import {
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import {
+  canAccessMaintenanceAccountingQueue,
   canAccessSubTabOrModule,
+  canApproveMaintenanceAccounting,
+  canApproveMaintenancePurchaseManager,
   canApproveMaintenanceWorkOrder,
   getMaintenanceAccessLevel,
 } from '../../shared/rbac';
 import { getPeriodMaintenanceSlice, parseAssetCodeFromQrOrQuery } from '../../utils/maintenanceEngine';
 import { toPersianDigits } from '../../utils/persianUtils';
+import { ModuleHeader, ModulePrimaryTabs, type TabOption } from '../ui/UnifiedErpUi';
 import { AssetsView } from './AssetsView';
 import { RequestsView } from './RequestsView';
 import { WorkOrdersView } from './WorkOrdersView';
@@ -31,6 +36,7 @@ import { SparePartsView } from './SparePartsView';
 import { VendorsView } from './VendorsView';
 import { TechnicianWorkspace } from './TechnicianWorkspace';
 import { MaintenanceDashboard } from './MaintenanceDashboard';
+import { AccountingReviewView } from './AccountingReviewView';
 import { MaintenancePrintOverlay, type MaintenancePrintJob } from './MaintenancePrintViews';
 
 export type MaintenanceSubTab =
@@ -40,6 +46,7 @@ export type MaintenanceSubTab =
   | 'work_orders'
   | 'pm_plans'
   | 'spare_parts'
+  | 'accounting_review'
   | 'assets'
   | 'vendors';
 
@@ -68,32 +75,53 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
 
   const accessLevel = getMaintenanceAccessLevel(currentUser);
   const canApprove = canApproveMaintenanceWorkOrder(currentUser);
-  const canManageQr = canAccessSubTabOrModule(currentUser, 'maintenance', 'manage_qr') || accessLevel === 'maintenance_manager';
+  const canApproveAcc = canApproveMaintenanceAccounting(currentUser);
+  const canApproveMgr = canApproveMaintenancePurchaseManager(currentUser);
+  const showAccountingQueue = canAccessMaintenanceAccountingQueue(currentUser);
+  const canManageQr =
+    canAccessSubTabOrModule(currentUser, 'maintenance', 'manage_qr') || accessLevel === 'maintenance_manager';
   const canConvertToWO = accessLevel === 'maintenance_manager' || accessLevel === 'maintenance_technician';
+  const isAccountantOnly = accessLevel === 'none' && showAccountingQueue;
 
   const slice = useMemo(() => getPeriodMaintenanceSlice(db, activePeriodId), [db, activePeriodId]);
 
-  const allowedTabs = useMemo<Array<{ id: MaintenanceSubTab; label: string; icon: React.ComponentType<any> }>>(() => {
-    const all: Array<{ id: MaintenanceSubTab; label: string; icon: React.ComponentType<any>; show: boolean }> = [
+  const pendingFinancialCount = useMemo(
+    () =>
+      slice.purchaseRequests.filter(
+        (r) =>
+          r.status === 'pending_manager_approval' ||
+          r.status === 'pending_accounting' ||
+          r.status === 'accounting_approved'
+      ).length,
+    [slice.purchaseRequests]
+  );
+
+  const newRequestsCount = useMemo(
+    () => slice.requests.filter((r) => r.status === 'new').length,
+    [slice.requests]
+  );
+
+  const allowedTabs = useMemo<TabOption<MaintenanceSubTab>[]>(() => {
+    const all: Array<TabOption<MaintenanceSubTab> & { show: boolean }> = [
       { id: 'dashboard', label: 'داشبورد KPI', icon: BarChart3, show: accessLevel === 'maintenance_manager' },
-      { id: 'technician', label: 'کارتابل نت (موبایل)', icon: HardHat, show: accessLevel !== 'maintenance_reporter' },
-      { id: 'requests', label: `خرابی‌ها (${toPersianDigits(slice.requests.filter((r) => r.status === 'new').length)})`, icon: Siren, show: true },
-      { id: 'work_orders', label: 'دستورات کار', icon: ClipboardList, show: accessLevel !== 'maintenance_reporter' },
-      { id: 'pm_plans', label: 'نگهداری پیشگیرانه (PM)', icon: CalendarCheck2, show: accessLevel !== 'maintenance_reporter' },
-      { id: 'spare_parts', label: 'قطعات یدکی', icon: Boxes, show: accessLevel !== 'maintenance_reporter' },
+      { id: 'technician', label: 'کارتابل نت (موبایل)', icon: HardHat, show: !isAccountantOnly && accessLevel !== 'maintenance_reporter' },
+      { id: 'requests', label: 'خرابی‌ها', icon: Siren, count: newRequestsCount || undefined, show: !isAccountantOnly },
+      { id: 'work_orders', label: 'دستورات کار', icon: ClipboardList, show: !isAccountantOnly && accessLevel !== 'maintenance_reporter' },
+      { id: 'pm_plans', label: 'نگهداری پیشگیرانه (PM)', icon: CalendarCheck2, show: !isAccountantOnly && accessLevel !== 'maintenance_reporter' },
+      { id: 'spare_parts', label: 'قطعات یدکی و خرید مستقیم', icon: Boxes, show: !isAccountantOnly && accessLevel !== 'maintenance_reporter' },
+      { id: 'accounting_review', label: 'بررسی مالی و تسویه نت', icon: FileCheck2, count: pendingFinancialCount || undefined, show: showAccountingQueue },
       { id: 'assets', label: 'تجهیزات و QR', icon: Wrench, show: accessLevel === 'maintenance_manager' },
       { id: 'vendors', label: 'پیمانکاران', icon: Users, show: accessLevel === 'maintenance_manager' },
     ];
     return all.filter((t) => t.show);
-  }, [accessLevel, slice.requests]);
+  }, [accessLevel, isAccountantOnly, showAccountingQueue, newRequestsCount, pendingFinancialCount]);
 
-  const [activeSubTab, setActiveSubTab] = useState<MaintenanceSubTab>(() =>
-    accessLevel === 'maintenance_reporter'
-      ? 'requests'
-      : accessLevel === 'maintenance_technician'
-        ? 'technician'
-        : 'dashboard'
-  );
+  const [activeSubTab, setActiveSubTab] = useState<MaintenanceSubTab>(() => {
+    if (isAccountantOnly) return 'accounting_review';
+    if (accessLevel === 'maintenance_reporter') return 'requests';
+    if (accessLevel === 'maintenance_technician') return 'technician';
+    return 'dashboard';
+  });
 
   const [focusAssetCode, setFocusAssetCode] = useState<string | undefined>(undefined);
   const [quickReportAssetId, setQuickReportAssetId] = useState<string | undefined>(undefined);
@@ -114,13 +142,13 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
       if (accessLevel === 'maintenance_manager') {
         setFocusAssetCode(match.assetCode);
         setActiveSubTab('assets');
-      } else {
+      } else if (!isAccountantOnly) {
         setQuickReportAssetId(match.id);
         setActiveSubTab('requests');
       }
     }
     onClearInitialAssetQuery?.();
-  }, [initialAssetQuery, slice.assets, accessLevel]);
+  }, [initialAssetQuery, slice.assets, accessLevel, isAccountantOnly]);
 
   const handleQuickReport = (assetId: string) => {
     setQuickReportAssetId(assetId);
@@ -128,61 +156,44 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
   };
 
   const handleOpenWorkOrder = (workOrderId: string) => {
+    if (isAccountantOnly) return;
     setSelectedWorkOrderId(workOrderId);
     setActiveSubTab('work_orders');
   };
 
+  const subtitle = `مدیریت تجهیزات، خرابی‌ها، دستورات کار، خرید مستقیم تنخواه و صف تسویه حسابداری${
+    activePeriod?.startDate && activePeriod?.endDate
+      ? ` · ${toPersianDigits(activePeriod.startDate)} تا ${toPersianDigits(activePeriod.endDate)}`
+      : ''
+  }`;
+
   return (
     <div dir="rtl" className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-zinc-800">
-        <div>
-          <h2 className="text-lg font-black text-slate-900 dark:text-zinc-100 flex items-center gap-2">
-            <Wrench className="h-5 w-5 text-emerald-600" />
-            <span>تعمیرات و نگهداری (نت / CMMS)</span>
-          </h2>
-          <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 mt-0.5 tabular-nums">
-            دوره مالی فعال: {periodName}
-            {activePeriod?.startDate && activePeriod?.endDate
-              ? ` (${toPersianDigits(activePeriod.startDate)} تا ${toPersianDigits(activePeriod.endDate)})`
-              : ''}
-            {' · '}
-            تفکیک کامل دوره‌ای
-          </p>
-        </div>
+      <ModuleHeader
+        icon={Wrench}
+        title="تعمیرات و نگهداری (نت / CMMS)"
+        subtitle={subtitle}
+        periodName={periodName}
+        recordCount={slice.workOrders.length}
+        recordLabel="دستور کار"
+        rightExtra={
+          isPeriodLocked ? (
+            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-xl px-3 py-1.5">
+              <Lock className="h-3.5 w-3.5" />
+              <span>دوره قفل شده و فقط-خواندنی است</span>
+            </div>
+          ) : undefined
+        }
+      />
 
-        {isPeriodLocked && (
-          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-lg px-3 py-1.5">
-            <Lock className="h-3.5 w-3.5" />
-            <span>دوره قفل شده و فقط-خواندنی است</span>
-          </div>
-        )}
+      <div className="print:hidden">
+        <ModulePrimaryTabs
+          tabs={allowedTabs}
+          activeTab={activeSubTab}
+          onChange={setActiveSubTab}
+        />
       </div>
 
-      {/* Sub-Tabs Navigation */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 print:hidden">
-        {allowedTabs.map((tab) => {
-          const Icon = tab.icon;
-          const active = activeSubTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveSubTab(tab.id)}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap flex items-center gap-1.5 transition-colors cursor-pointer ${
-                active
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Active Sub-View */}
       <div>
         {activeSubTab === 'dashboard' && (
           <MaintenanceDashboard
@@ -223,6 +234,7 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
             currentUser={currentUser}
             isPeriodLocked={isPeriodLocked}
             canApprove={canApprove}
+            canApproveManager={canApproveMgr}
             selectedWorkOrderId={selectedWorkOrderId}
             onClearSelectedWorkOrder={() => setSelectedWorkOrderId(undefined)}
             onUpdateDatabase={onUpdateDatabase}
@@ -246,8 +258,22 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
             periodId={activePeriodId}
             currentUser={currentUser}
             isPeriodLocked={isPeriodLocked}
+            canApproveManager={canApproveMgr}
             onUpdateDatabase={onUpdateDatabase}
             onPrint={setPrintJob}
+            onOpenWorkOrder={handleOpenWorkOrder}
+          />
+        )}
+        {activeSubTab === 'accounting_review' && (
+          <AccountingReviewView
+            db={db}
+            periodId={activePeriodId}
+            currentUser={currentUser}
+            isPeriodLocked={isPeriodLocked}
+            canApproveAccounting={canApproveAcc}
+            canApproveManager={canApproveMgr}
+            onUpdateDatabase={onUpdateDatabase}
+            onOpenWorkOrder={isAccountantOnly ? undefined : handleOpenWorkOrder}
           />
         )}
         {activeSubTab === 'assets' && (
@@ -273,7 +299,6 @@ export const MaintenanceManagement: React.FC<MaintenanceManagementProps> = ({
         )}
       </div>
 
-      {/* A4 Print Overlay */}
       {printJob && (
         <MaintenancePrintOverlay
           job={printJob}

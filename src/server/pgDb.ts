@@ -11,6 +11,7 @@ import bcrypt from 'bcryptjs';
 import {
   CLIENT_ONLY_DB_KEYS,
   DEFAULT_USER_ROLES,
+  canApproveMaintenanceAccounting,
   canWriteCollection,
   isAdminUser,
   isFullAccessRole,
@@ -3118,6 +3119,60 @@ export async function syncCollectionsDeltaToPg(
       forbiddenKeys,
       error: `عدم دسترسی برای ویرایش بخش‌های: ${forbiddenKeys.join(', ')}`,
     };
+  }
+
+  // Extra state-transition guard: only accounting/admin actors can mark CMMS purchases as accounting_approved or settled
+  if (
+    candidateKeySet.has('maintenancePurchaseRequests') &&
+    !canApproveMaintenanceAccounting(actor)
+  ) {
+    const incomingFull = safeChanges.maintenancePurchaseRequests;
+    const incomingPatch = safePatches.maintenancePurchaseRequests;
+    let existingById = new Map<string, any>();
+    if (Array.isArray(incomingFull) || Array.isArray(incomingPatch?.upserts)) {
+      const { rows: curRows } = await targetPool.query<{ data: any; is_chunked: boolean }>(
+        `SELECT data, is_chunked FROM app_collections WHERE collection_key = 'maintenancePurchaseRequests' LIMIT 1`
+      );
+      let curList: any[] = [];
+      if (curRows.length > 0) {
+        const meta = curRows[0];
+        if (isRecordStoreMarker(meta.data)) {
+          const { rows: recRows } = await targetPool.query<{ data: any }>(
+            `SELECT data FROM app_collection_records WHERE collection_key = 'maintenancePurchaseRequests'`
+          );
+          curList = recRows.map((r) => r.data);
+        } else if (meta.is_chunked) {
+          const { rows: chRows } = await targetPool.query<{ data: any[] }>(
+            `SELECT data FROM app_collection_chunks WHERE collection_key = 'maintenancePurchaseRequests' ORDER BY chunk_index ASC`
+          );
+          for (const ch of chRows) {
+            if (Array.isArray(ch.data)) curList.push(...ch.data);
+          }
+        } else if (Array.isArray(meta.data)) {
+          curList = meta.data;
+        }
+      }
+      existingById = new Map(curList.map((r: any) => [String(r?.id ?? ''), r]));
+    }
+    const isUnauthorizedTransition = (row: any): boolean => {
+      if (!row || (row.status !== 'accounting_approved' && row.status !== 'settled')) return false;
+      const prev = existingById.get(String(row.id ?? ''));
+      // Allow keeping an already-approved/settled record unchanged (e.g. non-financial client round-trip)
+      return !prev || prev.status !== row.status;
+    };
+    const blockedFull = Array.isArray(incomingFull) && incomingFull.some(isUnauthorizedTransition);
+    const blockedPatch =
+      Array.isArray(incomingPatch?.upserts) && incomingPatch.upserts.some(isUnauthorizedTransition);
+    if (blockedFull || blockedPatch) {
+      return {
+        ok: false,
+        versions: {},
+        conflicts: [],
+        conflictedCollections: {},
+        forbiddenKeys: ['maintenancePurchaseRequests'],
+        error: 'تأیید مالی و تسویه درخواست‌های خرید نت فقط توسط واحد حسابداری یا مدیر سیستم مجاز است.',
+      };
+    }
   }
 
   const isTransientPgError = (err: any): boolean => {

@@ -89,15 +89,15 @@ export const MaintenancePrintOverlay: React.FC<MaintenancePrintOverlayProps> = (
       `}</style>
 
       {/* Toolbar — hidden when printing */}
-      <div className="max-w-[210mm] mx-auto mb-3 flex items-center justify-between bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-xl px-4 py-2.5 shadow-sm print:hidden">
-        <div className="text-sm font-black text-slate-800 dark:text-zinc-100">
+      <div className="max-w-[210mm] mx-auto mb-3 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 shadow-sm print:hidden">
+        <div className="text-sm font-black text-slate-800 dark:text-slate-100">
           پیش‌نمایش چاپ A4: {titles[job.type]}
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => window.print()}
-            className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <Printer className="h-4 w-4" />
             <span>چاپ فرم</span>
@@ -105,7 +105,7 @@ export const MaintenancePrintOverlay: React.FC<MaintenancePrintOverlayProps> = (
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
+            className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
           >
             <X className="h-4 w-4" />
             <span>بستن</span>

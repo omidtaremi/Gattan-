@@ -7,21 +7,21 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Package,
-  Plus,
-  Printer,
-  Search,
-  Trash2,
-  X,
+  Receipt,
 } from 'lucide-react';
 import type {
   AppDatabase,
+  MaintenancePurchaseSource,
   MaintenanceUrgency,
   MaintenanceWorkOrder,
   MaintenanceWorkOrderSource,
   MaintenanceWorkOrderStatus,
 } from '../../types';
 import {
+  DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL,
+  PURCHASE_SOURCE_LABELS,
   URGENCY_LABELS,
   WO_SOURCE_LABELS,
   WO_STATUS_LABELS,
@@ -31,9 +31,24 @@ import {
   computeWorkOrderTotals,
   formatMinutesAsHoursFa,
   getPeriodMaintenanceSlice,
+  recordDirectMaintenancePurchase,
 } from '../../utils/maintenanceEngine';
 import { createSimpleIdGenerator } from '../../utils/simpleId';
 import { formatWithCommas, getTodayJalali, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
+import {
+  EmptyPeriodState,
+  ErpButton,
+  RowActions,
+  StatusText,
+  UNIFIED_FILTER_LABEL_CLASS,
+  UNIFIED_FILTER_SELECT_CLASS,
+  UnifiedFilterBar,
+  UnifiedModal,
+  UnifiedToolbar,
+  type StatusTone,
+} from '../ui/UnifiedErpUi';
+import { SearchableSelect } from '../SearchableSelect';
+import { RialInput } from '../ui/RialInput';
 import { useErpFeedback } from '../ui/ToastContext';
 import type { MaintenancePrintJob } from './MaintenancePrintViews';
 
@@ -43,11 +58,22 @@ interface WorkOrdersViewProps {
   currentUser: any;
   isPeriodLocked: boolean;
   canApprove: boolean;
+  canApproveManager?: boolean;
   selectedWorkOrderId?: string;
   onClearSelectedWorkOrder?: () => void;
   onUpdateDatabase: (updatedDb: AppDatabase) => void;
   onPrint: (job: MaintenancePrintJob) => void;
 }
+
+const WO_STATUS_TONE: Record<MaintenanceWorkOrderStatus, StatusTone> = {
+  open: 'neutral',
+  reviewing: 'info',
+  waiting_parts: 'warning',
+  in_progress: 'info',
+  awaiting_approval: 'warning',
+  closed: 'success',
+  cancelled: 'danger',
+};
 
 export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   db,
@@ -81,13 +107,26 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   const [partIdToAdd, setPartIdToAdd] = useState('');
   const [partQtyToAdd, setPartQtyToAdd] = useState('1');
 
+  // Quick Direct Purchase & Consume modal inside WO
+  const [showQuickPurchase, setShowQuickPurchase] = useState(false);
+  const [qpPartId, setQpPartId] = useState('');
+  const [qpQty, setQpQty] = useState('1');
+  const [qpAmount, setQpAmount] = useState(0);
+  const [qpSource, setQpSource] = useState<MaintenancePurchaseSource>('petty_cash');
+  const [qpVendorName, setQpVendorName] = useState('');
+  const [qpInvoiceNo, setQpInvoiceNo] = useState('');
+  const [qpInvoiceImg, setQpInvoiceImg] = useState('');
+  const [qpPartImg, setQpPartImg] = useState('');
+  const [qpSubmitAcc, setQpSubmitAcc] = useState(false);
+
+  const actorName = currentUser?.fullName || currentUser?.name || currentUser?.username || 'فنی‌کار';
+
   useEffect(() => {
     if (!selectedWorkOrderId) return;
     const found = slice.workOrders.find((w) => w.id === selectedWorkOrderId);
     if (found) setActiveWO(found);
   }, [selectedWorkOrderId, slice.workOrders]);
 
-  // Keep activeWO fresh after db update
   useEffect(() => {
     if (!activeWO) return;
     const latest = slice.workOrders.find((w) => w.id === activeWO.id);
@@ -96,6 +135,38 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
 
   const assetById = (id: string) => slice.assets.find((a) => a.id === id);
   const deptName = (id?: string) => slice.departments.find((d) => d.id === id)?.name || '—';
+
+  const assetOptions = useMemo(
+    () =>
+      slice.assets.map((a) => ({
+        value: a.id,
+        label: a.name,
+        subLabel: `${toPersianDigits(a.assetCode)} · ${deptName(a.departmentId)}`,
+      })),
+    [slice.assets, slice.departments]
+  );
+
+  const vendorOptions = useMemo(
+    () => [
+      { value: '', label: 'ندارد (تعمیر داخلی)' },
+      ...slice.vendors.map((v) => ({
+        value: v.id,
+        label: v.name,
+        subLabel: v.specialty,
+      })),
+    ],
+    [slice.vendors]
+  );
+
+  const partOptions = useMemo(
+    () =>
+      slice.spareParts.map((p) => ({
+        value: p.id,
+        label: p.name,
+        subLabel: `موجودی: ${toPersianDigits(p.currentStock)} ${p.unit} · ${formatWithCommas(p.unitCost)} ریال`,
+      })),
+    [slice.spareParts]
+  );
 
   const filteredWOs = useMemo(() => {
     return [...slice.workOrders]
@@ -111,9 +182,11 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
       });
   }, [slice.workOrders, statusFilter, search]);
 
-  const handleCreateWO = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isPeriodLocked || !newAssetId || !newTitle.trim()) return;
+  const handleCreateWO = () => {
+    if (isPeriodLocked || !newAssetId || !newTitle.trim()) {
+      toast.warning('انتخاب تجهیز و عنوان دستور کار الزامی است.');
+      return;
+    }
     const allWOs = Array.isArray(db.maintenanceWorkOrders) ? [...db.maintenanceWorkOrders] : [];
     const woId = createSimpleIdGenerator(allWOs, 'mwo')();
     const woNum = `WO-${String(slice.workOrders.length + 1).padStart(3, '0')}`;
@@ -141,7 +214,7 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
       laborCost: 0,
       vendorCost: 0,
       totalCost: 0,
-      createdBy: currentUser?.fullName || currentUser?.username,
+      createdBy: actorName,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -208,7 +281,7 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
         workOrderId: activeWO.id,
         date: getTodayJalali(),
         notes: `مصرف در دستور کار ${activeWO.workOrderNumber || activeWO.id}`,
-        createdBy: currentUser?.fullName || currentUser?.username,
+        createdBy: actorName,
       });
 
       const newLine = {
@@ -246,26 +319,61 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
     }
   };
 
+  const handleQuickDirectPurchase = () => {
+    if (!activeWO || isPeriodLocked || !qpPartId) {
+      toast.warning('انتخاب قطعه یدکی الزامی است.');
+      return;
+    }
+    try {
+      const res = recordDirectMaintenancePurchase(db, {
+        periodId,
+        sparePartId: qpPartId,
+        quantity: Number(qpQty),
+        actualAmount: qpAmount,
+        purchaseSource: qpSource,
+        vendorName: qpVendorName,
+        invoiceNo: qpInvoiceNo,
+        invoiceDate: getTodayJalali(),
+        invoiceImageUrl: qpInvoiceImg,
+        partPhotoUrl: qpPartImg,
+        workOrderId: activeWO.id,
+        consumeImmediately: true,
+        submitForAccounting: qpSubmitAcc,
+        requestedBy: actorName,
+      });
+      onUpdateDatabase(res.updatedDb);
+      if (res.updatedWorkOrder) setActiveWO(res.updatedWorkOrder);
+      if (res.requiresManagerApproval) {
+        toast.warning('مبلغ از سقف مجاز خرید اضطراری بیشتر است و برای تأیید مدیر ثبت شد.');
+      } else {
+        toast.success('خرید مستقیم و مصرف فوری در همین دستور کار به‌صورت اتمیک ثبت شد.');
+      }
+      setShowQuickPurchase(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ثبت خرید مستقیم و مصرف فوری.');
+    }
+  };
+
   const handleSupervisorApprove = () => {
     if (!activeWO || isPeriodLocked || !canApprove) return;
     patchActiveWO({
       approvedBySupervisor: true,
-      supervisorApprovedBy: currentUser?.fullName || currentUser?.name || currentUser?.username,
+      supervisorApprovedBy: actorName,
       supervisorApprovedAt: getTodayJalali(),
       status: 'closed',
       completedAt: activeWO.completedAt || new Date().toISOString(),
     });
-    toast.success('دستور کار توسط سرپرست تأیید و بسته شد.');
+    toast.success('دستور کار توسط سرپرست تأیید و بسته شد (بدون صدور خودکار سند حسابداری).');
   };
 
-  const handlePhotoUpload = (field: 'beforePhotoUrl' | 'afterPhotoUrl', file: File | null) => {
+  const readPhoto = (file: File | null, onDone: (val: string) => void) => {
     if (!file || isPeriodLocked) return;
     if (file.size > 1.5 * 1024 * 1024) {
       toast.warning('حجم تصویر نباید بیشتر از ۱.۵ مگابایت باشد.');
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => patchActiveWO({ [field]: String(reader.result || '') });
+    reader.onload = () => onDone(String(reader.result || ''));
     reader.readAsDataURL(file);
   };
 
@@ -289,22 +397,26 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1">
-          <div className="relative flex-1 min-w-[200px] max-w-xs">
-            <Search className="h-4 w-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="جستجوی شماره، تجهیز یا تکنسین..."
-              className="w-full pr-9 pl-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
-            />
-          </div>
+      <UnifiedToolbar
+        searchValue={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="جستجوی شماره، تجهیز، تکنسین یا پیمانکار..."
+        hasActiveFilters={Boolean(search || statusFilter)}
+        onClearFilters={() => {
+          setSearch('');
+          setStatusFilter('');
+        }}
+        onAdd={!isPeriodLocked ? () => setShowCreateModal(true) : undefined}
+        addLabel="دستور کار جدید"
+      />
+
+      <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2">
+        <div>
+          <label className={UNIFIED_FILTER_LABEL_CLASS}>وضعیت دستور کار</label>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+            className={UNIFIED_FILTER_SELECT_CLASS}
           >
             <option value="">همه وضعیت‌ها</option>
             {(Object.keys(WO_STATUS_LABELS) as MaintenanceWorkOrderStatus[]).map((st) => (
@@ -312,429 +424,467 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
             ))}
           </select>
         </div>
-        <button
-          type="button"
-          disabled={isPeriodLocked}
-          onClick={() => setShowCreateModal(true)}
-          className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-        >
-          <Plus className="h-4 w-4" />
-          <span>دستور کار جدید</span>
-        </button>
-      </div>
+      </UnifiedFilterBar>
 
-      {/* Table */}
-      <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/50 text-slate-600 dark:text-zinc-400">
-                <th className="py-3 px-3 font-bold">شماره</th>
-                <th className="py-3 px-3 font-bold">عنوان / تجهیز</th>
-                <th className="py-3 px-3 font-bold">نوع</th>
-                <th className="py-3 px-3 font-bold">وضعیت</th>
-                <th className="py-3 px-3 font-bold">مسئول</th>
-                <th className="py-3 px-3 font-bold">هزینه کل (ریال)</th>
-                <th className="py-3 px-3 font-bold text-left">عملیات</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/80">
-              {filteredWOs.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-500">دستور کاری در این دوره ثبت نشده است.</td>
+      {filteredWOs.length === 0 ? (
+        <EmptyPeriodState
+          icon={ClipboardList}
+          title="دستور کاری در این دوره ثبت نشده است"
+          description="می‌توانید یک دستور کار جدید ایجاد کنید یا درخواست‌های خرابی را به دستور کار تبدیل نمایید."
+          onAdd={!isPeriodLocked ? () => setShowCreateModal(true) : undefined}
+          addLabel="دستور کار جدید"
+        />
+      ) : (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-right">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 text-slate-600 dark:text-slate-400">
+                  <th className="py-3 px-3 font-bold">شماره</th>
+                  <th className="py-3 px-3 font-bold">عنوان / تجهیز</th>
+                  <th className="py-3 px-3 font-bold">نوع</th>
+                  <th className="py-3 px-3 font-bold">وضعیت</th>
+                  <th className="py-3 px-3 font-bold">مسئول</th>
+                  <th className="py-3 px-3 font-bold">هزینه کل (ریال)</th>
+                  <th className="py-3 px-3 font-bold text-left">عملیات</th>
                 </tr>
-              ) : filteredWOs.map((wo) => {
-                const asset = assetById(wo.assetId);
-                return (
-                  <tr
-                    key={wo.id}
-                    onClick={() => setActiveWO(wo)}
-                    className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/40 cursor-pointer"
-                  >
-                    <td className="py-3 px-3 font-black tabular-nums whitespace-nowrap">
-                      {toPersianDigits(wo.workOrderNumber || wo.id)}
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="font-bold text-slate-900 dark:text-zinc-100">{wo.title}</div>
-                      <div className="text-[11px] text-slate-500">{asset?.name || '—'} · {deptName(wo.departmentId || asset?.departmentId)}</div>
-                    </td>
-                    <td className="py-3 px-3 text-slate-600 dark:text-zinc-300">{WO_SOURCE_LABELS[wo.source]}</td>
-                    <td className="py-3 px-3 font-bold">
-                      <span className={
-                        wo.status === 'closed'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : wo.status === 'waiting_parts'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : wo.status === 'awaiting_approval'
-                              ? 'text-sky-700 dark:text-sky-400'
-                              : 'text-slate-700 dark:text-zinc-200'
-                      }>
-                        {WO_STATUS_LABELS[wo.status]}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-slate-600 dark:text-zinc-300">{wo.assignedTechnicianName || wo.vendorName || '—'}</td>
-                    <td className="py-3 px-3 tabular-nums font-bold">{formatWithCommas(wo.totalCost)}</td>
-                    <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => onPrint({ type: 'work_order', workOrder: wo })}
-                          className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 cursor-pointer"
-                          title="چاپ برگه دستور کار"
-                        >
-                          <Printer className="h-4 w-4" />
-                        </button>
-                        {!isPeriodLocked && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteWO(wo)}
-                            className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-500 cursor-pointer"
-                            title="حذف"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Create WO Modal */}
-      {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleCreateWO} className="w-full max-w-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-zinc-800">
-              <h3 className="text-sm font-black">ثبت دستور کار جدید</h3>
-              <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 cursor-pointer"><X className="h-5 w-5" /></button>
-            </div>
-            <div className="p-4 space-y-3 text-xs">
-              <div>
-                <label className="block font-bold mb-1">تجهیز *</label>
-                <select required value={newAssetId} onChange={(e) => setNewAssetId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                  <option value="">انتخاب کنید...</option>
-                  {slice.assets.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.assetCode})</option>)}
-                </select>
-              </div>
-              {newAssetId && checkAssetWarranty(assetById(newAssetId)).isActive && (
-                <div className="p-2.5 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-center gap-2 text-[11px]">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>تجهیز دارای گارانتی معتبر است — هماهنگی با نمایندگی توصیه می‌شود.</span>
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold mb-1">منبع</label>
-                  <select value={newSource} onChange={(e) => setNewSource(e.target.value as MaintenanceWorkOrderSource)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    {Object.entries(WO_SOURCE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-bold mb-1">فوریت</label>
-                  <select value={newUrgency} onChange={(e) => setNewUrgency(e.target.value as MaintenanceUrgency)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    {Object.entries(URGENCY_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block font-bold mb-1">عنوان دستور کار *</label>
-                <input required value={newTitle} onChange={(e) => setNewTitle(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-              </div>
-              <div>
-                <label className="block font-bold mb-1">شرح ایراد / کار</label>
-                <textarea rows={2} value={newDesc} onChange={(e) => setNewDesc(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold mb-1">تکنسین داخلی</label>
-                  <input value={newTechName} onChange={(e) => setNewTechName(e.target.value)} placeholder="نام مسئول نت" className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950" />
-                </div>
-                <div>
-                  <label className="block font-bold mb-1">پیمانکار بیرونی</label>
-                  <select value={newVendorId} onChange={(e) => setNewVendorId(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                    <option value="">ندارد</option>
-                    {slice.vendors.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
-                  </select>
-                </div>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 px-4 py-3 border-t border-slate-200 dark:border-zinc-800">
-              <button type="button" onClick={() => setShowCreateModal(false)} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">انصراف</button>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer">ایجاد دستور کار</button>
-            </div>
-          </form>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredWOs.map((wo) => {
+                  const asset = assetById(wo.assetId);
+                  return (
+                    <tr
+                      key={wo.id}
+                      onClick={() => setActiveWO(wo)}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 cursor-pointer"
+                    >
+                      <td className="py-3 px-3 font-black tabular-nums whitespace-nowrap">
+                        {toPersianDigits(wo.workOrderNumber || wo.id)}
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">{wo.title}</div>
+                        <div className="text-[11px] text-slate-500">{asset?.name || '—'} · {deptName(wo.departmentId || asset?.departmentId)}</div>
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-300">{WO_SOURCE_LABELS[wo.source]}</td>
+                      <td className="py-3 px-3">
+                        <StatusText tone={WO_STATUS_TONE[wo.status]}>{WO_STATUS_LABELS[wo.status]}</StatusText>
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-300">{wo.assignedTechnicianName || wo.vendorName || '—'}</td>
+                      <td className="py-3 px-3 tabular-nums font-bold">{formatWithCommas(wo.totalCost)}</td>
+                      <td className="py-3 px-3 text-left" onClick={(e) => e.stopPropagation()}>
+                        <RowActions
+                          onDetails={() => setActiveWO(wo)}
+                          onPrint={() => onPrint({ type: 'work_order', workOrder: wo })}
+                          onDelete={!isPeriodLocked ? () => handleDeleteWO(wo) : undefined}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
+
+      {/* Create WO Modal */}
+      <UnifiedModal
+        open={showCreateModal}
+        onClose={() => setShowCreateModal(false)}
+        title="ثبت دستور کار جدید"
+        icon={ClipboardList}
+        maxWidth="lg"
+        onSave={handleCreateWO}
+        saveLabel="ایجاد دستور کار"
+      >
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="block font-bold mb-1">تجهیز *</label>
+            <SearchableSelect
+              options={assetOptions}
+              value={newAssetId}
+              onChange={setNewAssetId}
+              placeholder="انتخاب تجهیز..."
+              searchPlaceholder="جستجوی نام یا کد اموال..."
+            />
+          </div>
+          {newAssetId && checkAssetWarranty(assetById(newAssetId)).isActive && (
+            <div className="p-2.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-center gap-2 text-[11px]">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>تجهیز دارای گارانتی معتبر است — هماهنگی با نمایندگی توصیه می‌شود.</span>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block font-bold mb-1">منبع</label>
+              <select value={newSource} onChange={(e) => setNewSource(e.target.value as MaintenanceWorkOrderSource)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                {Object.entries(WO_SOURCE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block font-bold mb-1">فوریت</label>
+              <select value={newUrgency} onChange={(e) => setNewUrgency(e.target.value as MaintenanceUrgency)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                {Object.entries(URGENCY_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block font-bold mb-1">عنوان دستور کار *</label>
+            <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <label className="block font-bold mb-1">شرح ایراد / کار</label>
+            <textarea rows={2} value={newDesc} onChange={(e) => setNewDesc(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block font-bold mb-1">تکنسین داخلی</label>
+              <input value={newTechName} onChange={(e) => setNewTechName(e.target.value)} placeholder="نام مسئول نت" className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">پیمانکار بیرونی</label>
+              <SearchableSelect
+                options={vendorOptions}
+                value={newVendorId}
+                onChange={setNewVendorId}
+                placeholder="انتخاب پیمانکار..."
+                searchPlaceholder="جستجوی نام یا تخصص..."
+              />
+            </div>
+          </div>
+        </div>
+      </UnifiedModal>
 
       {/* Work Order Detail Modal */}
       {activeWO && (() => {
         const asset = assetById(activeWO.assetId);
         const warranty = checkAssetWarranty(asset);
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-            <div className="w-full max-w-3xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-2xl overflow-hidden my-auto max-h-[92vh] flex flex-col">
-              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-black text-slate-900 dark:text-zinc-100">
-                    {toPersianDigits(activeWO.workOrderNumber || activeWO.id)} — {activeWO.title}
-                  </h3>
-                  <div className="text-[11px] text-slate-500 tabular-nums">
-                    {asset?.name || '—'} · {WO_SOURCE_LABELS[activeWO.source]} · {URGENCY_LABELS[activeWO.urgency]}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onPrint({ type: 'work_order', workOrder: activeWO })}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Printer className="h-3.5 w-3.5" />
-                    <span>چاپ</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveWO(null);
-                      onClearSelectedWorkOrder?.();
-                    }}
-                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                  >
-                    <X className="h-5 w-5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
-                {warranty.isActive && (
-                  <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    <span>تجهیز دارای گارانتی معتبر است (تا {toPersianDigits(warranty.warrantyEndDate || '')}).</span>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">وضعیت دستور کار</label>
-                    <select
-                      disabled={isPeriodLocked}
-                      value={activeWO.status}
-                      onChange={(e) => patchActiveWO({ status: e.target.value as MaintenanceWorkOrderStatus })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-bold"
-                    >
-                      {(Object.keys(WO_STATUS_LABELS) as MaintenanceWorkOrderStatus[]).map((st) => (
-                        <option key={st} value={st}>{WO_STATUS_LABELS[st]}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">تکنسین مسئول</label>
-                    <input
-                      disabled={isPeriodLocked}
-                      value={activeWO.assignedTechnicianName || ''}
-                      onChange={(e) => patchActiveWO({ assignedTechnicianName: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">پیمانکار بیرونی</label>
-                    <select
-                      disabled={isPeriodLocked}
-                      value={activeWO.vendorId || ''}
-                      onChange={(e) => {
-                        const v = slice.vendors.find((x) => x.id === e.target.value);
-                        patchActiveWO({ vendorId: v?.id || undefined, vendorName: v?.name || undefined });
-                      }}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                    >
-                      <option value="">ندارد (تعمیر داخلی)</option>
-                      {slice.vendors.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-500 mb-1">گزارش اقدامات انجام‌شده</label>
-                  <textarea
-                    disabled={isPeriodLocked}
-                    rows={3}
-                    value={activeWO.actionTaken || ''}
-                    onChange={(e) => patchActiveWO({ actionTaken: e.target.value })}
-                    placeholder="اقدامات فنی، تعویض قطعات و نتیجه تست را بنویسید..."
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                  />
-                </div>
-
-                {/* Checklist if PM WO */}
-                {Array.isArray(activeWO.checklistItems) && activeWO.checklistItems.length > 0 && (
-                  <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-2">
-                    <div className="font-black">چک‌لیست نگهداری پیشگیرانه</div>
-                    {activeWO.checklistItems.map((it) => (
-                      <label key={it.id} className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          disabled={isPeriodLocked}
-                          checked={it.checked}
-                          onChange={(e) => {
-                            const next = (activeWO.checklistItems || []).map((x) =>
-                              x.id === it.id ? { ...x, checked: e.target.checked } : x
-                            );
-                            patchActiveWO({ checklistItems: next });
-                          }}
-                          className="accent-emerald-600"
-                        />
-                        <span className={it.checked ? 'line-through text-slate-400' : ''}>{it.title}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-
-                {/* Spare Parts Consumption */}
-                <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-black flex items-center gap-1.5">
-                      <Package className="h-4 w-4 text-emerald-600" />
-                      قطعات یدکی مصرف‌شده (کسر خودکار از موجودی دوره)
-                    </span>
-                    <span className="tabular-nums font-bold text-slate-600 dark:text-zinc-300">
-                      جمع قطعات: {formatWithCommas(activeWO.partsCost)} ریال
-                    </span>
-                  </div>
-
-                  {!isPeriodLocked && (
-                    <div className="flex flex-wrap gap-2">
-                      <select
-                        value={partIdToAdd}
-                        onChange={(e) => setPartIdToAdd(e.target.value)}
-                        className="flex-1 min-w-[180px] px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                      >
-                        <option value="">انتخاب قطعه یدکی...</option>
-                        {slice.spareParts.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} — موجودی: {p.currentStock} {p.unit} ({formatWithCommas(p.unitCost)} ریال)
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min="0.1"
-                        step="any"
-                        value={partQtyToAdd}
-                        onChange={(e) => setPartQtyToAdd(e.target.value)}
-                        className="w-24 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 tabular-nums"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleConsumePart}
-                        className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
-                      >
-                        ثبت مصرف
-                      </button>
-                    </div>
-                  )}
-
-                  {activeWO.consumedParts.length > 0 && (
-                    <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-                      {activeWO.consumedParts.map((line) => (
-                        <div key={line.id} className="flex items-center justify-between py-1.5 text-[11px] tabular-nums">
-                          <span>{line.partName} ({toPersianDigits(line.quantity)} {line.unit})</span>
-                          <span className="font-bold">{formatWithCommas(line.totalCost)} ریال</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Times & Costs */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">مدت توقف (دقیقه)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      disabled={isPeriodLocked}
-                      value={activeWO.downtimeMinutes || 0}
-                      onChange={(e) => patchActiveWO({ downtimeMinutes: Math.max(0, Number(e.target.value) || 0) })}
-                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">دستمزد داخلی (ریال)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      disabled={isPeriodLocked}
-                      value={activeWO.laborCost || 0}
-                      onChange={(e) => patchActiveWO({ laborCost: Math.max(0, Number(e.target.value) || 0) })}
-                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-500 mb-1">هزینه پیمانکار (ریال)</label>
-                    <input
-                      type="number"
-                      min="0"
-                      disabled={isPeriodLocked}
-                      value={activeWO.vendorCost || 0}
-                      onChange={(e) => patchActiveWO({ vendorCost: Math.max(0, Number(e.target.value) || 0) })}
-                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                    />
-                  </div>
-                  <div className="bg-slate-50 dark:bg-zinc-950/60 border border-slate-200 dark:border-zinc-800 rounded-lg p-2 flex flex-col justify-center">
-                    <span className="text-[10px] text-slate-500">جمع کل هزینه</span>
-                    <span className="text-sm font-black text-emerald-700 dark:text-emerald-400">
-                      {formatWithCommas(activeWO.totalCost)} ریال
-                    </span>
-                  </div>
-                </div>
-
-                <div className="text-[11px] text-slate-500 tabular-nums">
-                  مدت تعمیر محاسبه‌شده: {toPersianDigits(formatMinutesAsHoursFa(activeWO.repairDurationMinutes))}
-                </div>
-
-                {/* Before / After Photos */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-2">
-                    <div className="font-bold text-[11px]">عکس قبل از تعمیر</div>
-                    {!isPeriodLocked && (
-                      <input type="file" accept="image/*" onChange={(e) => handlePhotoUpload('beforePhotoUrl', e.target.files?.[0] || null)} className="text-[10.5px]" />
-                    )}
-                    {activeWO.beforePhotoUrl && <img src={activeWO.beforePhotoUrl} alt="قبل" className="h-28 w-full object-cover rounded-lg" />}
-                  </div>
-                  <div className="border border-slate-200 dark:border-zinc-800 rounded-xl p-3 space-y-2">
-                    <div className="font-bold text-[11px]">عکس بعد از تعمیر</div>
-                    {!isPeriodLocked && (
-                      <input type="file" accept="image/*" onChange={(e) => handlePhotoUpload('afterPhotoUrl', e.target.files?.[0] || null)} className="text-[10.5px]" />
-                    )}
-                    {activeWO.afterPhotoUrl && <img src={activeWO.afterPhotoUrl} alt="بعد" className="h-28 w-full object-cover rounded-lg" />}
-                  </div>
-                </div>
-              </div>
-
-              <div className="px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/40 flex flex-wrap items-center justify-between gap-2">
+          <UnifiedModal
+            open={Boolean(activeWO)}
+            onClose={() => {
+              setActiveWO(null);
+              onClearSelectedWorkOrder?.();
+            }}
+            title={`${toPersianDigits(activeWO.workOrderNumber || activeWO.id)} — ${activeWO.title}`}
+            subtitle={`${asset?.name || '—'} · ${WO_SOURCE_LABELS[activeWO.source]} · ${URGENCY_LABELS[activeWO.urgency]}`}
+            icon={ClipboardList}
+            maxWidth="3xl"
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2 w-full">
                 <div className="text-[11px] text-slate-500">
                   {activeWO.approvedBySupervisor
                     ? `تأیید نهایی شده توسط ${activeWO.supervisorApprovedBy} (${toPersianDigits(activeWO.supervisorApprovedAt || '')})`
-                    : 'هنوز توسط سرپرست بخش تأیید نهایی نشده است.'}
+                    : 'بستن دستور کار هیچ سند حسابداری قطعی به‌صورت خودکار صادر نمی‌کند.'}
                 </div>
-                {canApprove && !isPeriodLocked && !activeWO.approvedBySupervisor && (
-                  <button
-                    type="button"
-                    onClick={handleSupervisorApprove}
-                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                <div className="flex items-center gap-2">
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onPrint({ type: 'work_order', workOrder: activeWO })}
                   >
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span>تأیید نهایی سرپرست و بستن</span>
-                  </button>
+                    چاپ برگه
+                  </ErpButton>
+                  {canApprove && !isPeriodLocked && !activeWO.approvedBySupervisor && (
+                    <ErpButton
+                      variant="primary"
+                      size="sm"
+                      icon={<CheckCircle2 className="w-4 h-4" />}
+                      onClick={handleSupervisorApprove}
+                    >
+                      تأیید نهایی سرپرست و بستن
+                    </ErpButton>
+                  )}
+                </div>
+              </div>
+            }
+          >
+            <div className="space-y-4 text-xs">
+              {warranty.isActive && (
+                <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>تجهیز دارای گارانتی معتبر است (تا {toPersianDigits(warranty.warrantyEndDate || '')}).</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">وضعیت دستور کار</label>
+                  <select
+                    disabled={isPeriodLocked}
+                    value={activeWO.status}
+                    onChange={(e) => patchActiveWO({ status: e.target.value as MaintenanceWorkOrderStatus })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-bold"
+                  >
+                    {(Object.keys(WO_STATUS_LABELS) as MaintenanceWorkOrderStatus[]).map((st) => (
+                      <option key={st} value={st}>{WO_STATUS_LABELS[st]}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">تکنسین مسئول</label>
+                  <input
+                    disabled={isPeriodLocked}
+                    value={activeWO.assignedTechnicianName || ''}
+                    onChange={(e) => patchActiveWO({ assignedTechnicianName: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">پیمانکار بیرونی</label>
+                  <SearchableSelect
+                    disabled={isPeriodLocked}
+                    options={vendorOptions}
+                    value={activeWO.vendorId || ''}
+                    onChange={(val) => {
+                      const v = slice.vendors.find((x) => x.id === val);
+                      patchActiveWO({ vendorId: v?.id || undefined, vendorName: v?.name || undefined });
+                    }}
+                    placeholder="تعمیر داخلی"
+                    searchPlaceholder="جستجوی پیمانکار..."
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-500 mb-1">گزارش اقدامات انجام‌شده</label>
+                <textarea
+                  disabled={isPeriodLocked}
+                  rows={3}
+                  value={activeWO.actionTaken || ''}
+                  onChange={(e) => patchActiveWO({ actionTaken: e.target.value })}
+                  placeholder="اقدامات فنی، تعویض قطعات و نتیجه تست را بنویسید..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
+              {Array.isArray(activeWO.checklistItems) && activeWO.checklistItems.length > 0 && (
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2">
+                  <div className="font-black">چک‌لیست نگهداری پیشگیرانه</div>
+                  {activeWO.checklistItems.map((it) => (
+                    <label key={it.id} className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={isPeriodLocked}
+                        checked={it.checked}
+                        onChange={(e) => {
+                          const next = (activeWO.checklistItems || []).map((x) =>
+                            x.id === it.id ? { ...x, checked: e.target.checked } : x
+                          );
+                          patchActiveWO({ checklistItems: next });
+                        }}
+                        className="accent-rose-600"
+                      />
+                      <span className={it.checked ? 'line-through text-slate-400' : ''}>{it.title}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              {/* Spare Parts Consumption + Quick Direct Purchase */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-black flex items-center gap-1.5">
+                    <Package className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                    قطعات یدکی مصرف‌شده
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="tabular-nums font-bold text-slate-600 dark:text-slate-300">
+                      جمع قطعات: {formatWithCommas(activeWO.partsCost)} ریال
+                    </span>
+                    {!isPeriodLocked && slice.spareParts.length > 0 && (
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<Receipt className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />}
+                        onClick={() => {
+                          setQpPartId(slice.spareParts[0]?.id || '');
+                          setQpQty('1');
+                          setQpAmount(0);
+                          setQpSource('petty_cash');
+                          setQpVendorName('');
+                          setQpInvoiceNo('');
+                          setQpInvoiceImg('');
+                          setQpPartImg('');
+                          setQpSubmitAcc(false);
+                          setShowQuickPurchase(true);
+                        }}
+                      >
+                        خرید مستقیم و مصرف فوری
+                      </ErpButton>
+                    )}
+                  </div>
+                </div>
+
+                {!isPeriodLocked && (
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <div className="flex-1 min-w-[200px]">
+                      <SearchableSelect
+                        options={partOptions}
+                        value={partIdToAdd}
+                        onChange={setPartIdToAdd}
+                        placeholder="انتخاب قطعه از انبار نت..."
+                        searchPlaceholder="جستجوی قطعه..."
+                      />
+                    </div>
+                    <input
+                      type="number"
+                      min="0.1"
+                      step="any"
+                      value={partQtyToAdd}
+                      onChange={(e) => setPartQtyToAdd(e.target.value)}
+                      className="w-24 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                    />
+                    <ErpButton variant="primary" size="sm" onClick={handleConsumePart}>
+                      ثبت مصرف
+                    </ErpButton>
+                  </div>
                 )}
+
+                {activeWO.consumedParts.length > 0 && (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {activeWO.consumedParts.map((line) => (
+                      <div key={line.id} className="flex items-center justify-between py-1.5 text-[11px] tabular-nums">
+                        <span>{line.partName} ({toPersianDigits(line.quantity)} {line.unit})</span>
+                        <span className="font-bold">{formatWithCommas(line.totalCost)} ریال</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Times & Costs */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">مدت توقف (دقیقه)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={isPeriodLocked}
+                    value={activeWO.downtimeMinutes || 0}
+                    onChange={(e) => patchActiveWO({ downtimeMinutes: Math.max(0, Number(e.target.value) || 0) })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">دستمزد داخلی (ریال)</label>
+                  <RialInput
+                    disabled={isPeriodLocked}
+                    value={activeWO.laborCost || 0}
+                    onValueChange={(num) => patchActiveWO({ laborCost: num })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">هزینه پیمانکار (ریال)</label>
+                  <RialInput
+                    disabled={isPeriodLocked}
+                    value={activeWO.vendorCost || 0}
+                    onValueChange={(num) => patchActiveWO({ vendorCost: num })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div className="bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 flex flex-col justify-center">
+                  <span className="text-[10px] text-slate-500">جمع کل هزینه</span>
+                  <span className="text-sm font-black text-rose-600 dark:text-rose-400">
+                    {formatWithCommas(activeWO.totalCost)} ریال
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-slate-500 tabular-nums">
+                مدت تعمیر محاسبه‌شده: {toPersianDigits(formatMinutesAsHoursFa(activeWO.repairDurationMinutes))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2">
+                  <div className="font-bold text-[11px]">عکس قبل از تعمیر</div>
+                  {!isPeriodLocked && (
+                    <input type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0] || null, (url) => patchActiveWO({ beforePhotoUrl: url }))} className="text-[10.5px]" />
+                  )}
+                  {activeWO.beforePhotoUrl && <img src={activeWO.beforePhotoUrl} alt="قبل" className="h-28 w-full object-cover rounded-lg" />}
+                </div>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2">
+                  <div className="font-bold text-[11px]">عکس بعد از تعمیر</div>
+                  {!isPeriodLocked && (
+                    <input type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0] || null, (url) => patchActiveWO({ afterPhotoUrl: url }))} className="text-[10.5px]" />
+                  )}
+                  {activeWO.afterPhotoUrl && <img src={activeWO.afterPhotoUrl} alt="بعد" className="h-28 w-full object-cover rounded-lg" />}
+                </div>
+              </div>
+            </div>
+          </UnifiedModal>
+        );
+      })()}
+
+      {/* Quick Direct Purchase & Consume Modal */}
+      <UnifiedModal
+        open={showQuickPurchase}
+        onClose={() => setShowQuickPurchase(false)}
+        title="خرید مستقیم و مصرف فوری در همین دستور کار"
+        subtitle={`ثبت اتمیک ورود (purchase) و خروج (work_order) · سقف اضطراری: ${formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال`}
+        icon={Receipt}
+        maxWidth="lg"
+        onSave={handleQuickDirectPurchase}
+        saveLabel="ثبت خرید و مصرف فوری"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="sm:col-span-2">
+              <label className="block font-bold mb-1">قطعه یدکی *</label>
+              <SearchableSelect
+                options={partOptions}
+                value={qpPartId}
+                onChange={setQpPartId}
+                placeholder="انتخاب قطعه..."
+                searchPlaceholder="جستجوی قطعه..."
+              />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">تعداد *</label>
+              <input type="number" min="0.1" step="any" value={qpQty} onChange={(e) => setQpQty(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">مبلغ واقعی فاکتور (ریال) *</label>
+              <RialInput
+                value={qpAmount}
+                onValueChange={(num) => setQpAmount(num)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums font-bold"
+              />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">منبع خرید</label>
+              <select value={qpSource} onChange={(e) => setQpSource(e.target.value as MaintenancePurchaseSource)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                <option value="petty_cash">{PURCHASE_SOURCE_LABELS.petty_cash}</option>
+                <option value="personal_reimbursement">{PURCHASE_SOURCE_LABELS.personal_reimbursement}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-bold mb-1">فروشگاه / شماره فاکتور</label>
+              <div className="flex gap-1.5">
+                <input value={qpVendorName} onChange={(e) => setQpVendorName(e.target.value)} placeholder="فروشگاه" className="w-1/2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+                <input value={qpInvoiceNo} onChange={(e) => setQpInvoiceNo(e.target.value)} placeholder="شماره ف." className="w-1/2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
               </div>
             </div>
           </div>
-        );
-      })()}
+          <label className="flex items-center gap-2 cursor-pointer font-bold">
+            <input type="checkbox" checked={qpSubmitAcc} onChange={(e) => setQpSubmitAcc(e.target.checked)} className="accent-rose-600" />
+            <span>ارسال همزمان به صف بررسی حسابداری (نیازمند تصویر فاکتور)</span>
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 space-y-1.5">
+              <div className="font-bold">تصویر فاکتور {qpSubmitAcc ? '*' : ''}</div>
+              <input type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0] || null, setQpInvoiceImg)} className="text-[10.5px]" />
+              {qpInvoiceImg && <img src={qpInvoiceImg} alt="فاکتور" className="h-20 w-full object-cover rounded-lg" />}
+            </div>
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 space-y-1.5">
+              <div className="font-bold">تصویر قطعه / داغی</div>
+              <input type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0] || null, setQpPartImg)} className="text-[10.5px]" />
+              {qpPartImg && <img src={qpPartImg} alt="قطعه" className="h-20 w-full object-cover rounded-lg" />}
+            </div>
+          </div>
+        </div>
+      </UnifiedModal>
     </div>
   );
 };

@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  HardHat,
   PauseCircle,
   Play,
   Printer,
@@ -23,6 +24,7 @@ import {
   sortWorkOrdersByPriority,
 } from '../../utils/maintenanceEngine';
 import { getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import { EmptyPeriodState, ErpButton, StatusText } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 import type { MaintenancePrintJob } from './MaintenancePrintViews';
 
@@ -98,27 +100,27 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
 
   return (
     <div className="space-y-4 max-w-2xl mx-auto">
-      <div className="flex items-center justify-between bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-3.5">
+      <div className="flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 shadow-xs">
         <div>
-          <div className="text-sm font-black text-slate-900 dark:text-zinc-100">
+          <div className="text-sm font-black text-slate-900 dark:text-slate-100">
             کارتابل روزانه مسئول نت
           </div>
           <div className="text-[11px] text-slate-500 tabular-nums">
             {myName || 'مسئول نت'} · {toPersianDigits(today)} · {toPersianDigits(openJobs.length)} کار باز
           </div>
         </div>
-        <button
-          type="button"
+        <ErpButton
+          variant="secondary"
+          size="sm"
+          icon={<Printer className="w-4 h-4" />}
           onClick={() => onPrint({ type: 'daily_technician', technicianName: myName, date: today })}
-          className="px-3 py-2 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
         >
-          <Printer className="h-4 w-4" />
-          <span>چاپ برگه روزانه</span>
-        </button>
+          چاپ برگه روزانه
+        </ErpButton>
       </div>
 
       {overduePms.length > 0 && (
-        <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs space-y-1">
+        <div className="p-3.5 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs space-y-1">
           <div className="font-black flex items-center gap-1.5">
             <AlertTriangle className="h-4 w-4" />
             <span>{toPersianDigits(overduePms.length)} برنامه نگهداری پیشگیرانه (PM) عقب‌افتاده دارید</span>
@@ -130,9 +132,11 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
       )}
 
       {openJobs.length === 0 ? (
-        <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl py-12 text-center text-xs text-slate-500">
-          در حال حاضر کار باز یا فوری برای انجام وجود ندارد.
-        </div>
+        <EmptyPeriodState
+          icon={HardHat}
+          title="در حال حاضر کار باز یا فوری برای انجام وجود ندارد"
+          description="تمامی دستورات کار فعال این دوره انجام شده‌اند یا منتظر تأیید سرپرست بخش هستند."
+        />
       ) : (
         <div className="space-y-3">
           {openJobs.map((wo) => {
@@ -141,31 +145,31 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
             return (
               <div
                 key={wo.id}
-                className={`bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 space-y-3 ${
+                className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3 shadow-xs ${
                   wo.urgency === 'critical'
                     ? 'border-r-4 border-r-rose-500'
                     : wo.urgency === 'urgent'
                       ? 'border-r-4 border-r-amber-500'
-                      : 'border-r-4 border-r-emerald-500'
+                      : 'border-r-4 border-r-cyan-500'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-sm font-black text-slate-900 dark:text-zinc-100">{wo.title}</div>
+                    <div className="text-sm font-black text-slate-900 dark:text-slate-100">{wo.title}</div>
                     <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
                       {asset ? `${asset.name} (${toPersianDigits(asset.assetCode)})` : '—'} · {deptName(wo.departmentId || asset?.departmentId)}
                     </div>
                   </div>
-                  <div className="text-left text-[11px] font-bold">
-                    <div className={wo.urgency === 'critical' ? 'text-rose-600' : 'text-slate-600 dark:text-zinc-300'}>
+                  <div className="text-left text-[11px] space-y-0.5">
+                    <StatusText tone={wo.urgency === 'critical' ? 'danger' : wo.urgency === 'urgent' ? 'warning' : 'info'}>
                       {URGENCY_LABELS[wo.urgency]}
-                    </div>
-                    <div className="text-slate-400 font-normal">{WO_SOURCE_LABELS[wo.source]} · {WO_STATUS_LABELS[wo.status]}</div>
+                    </StatusText>
+                    <div className="text-slate-400">{WO_SOURCE_LABELS[wo.source]} · {WO_STATUS_LABELS[wo.status]}</div>
                   </div>
                 </div>
 
                 {wo.problemDescription && (
-                  <p className="text-xs text-slate-700 dark:text-zinc-300 bg-slate-50 dark:bg-zinc-950/60 p-2.5 rounded-lg">
+                  <p className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/60 p-2.5 rounded-xl border border-slate-200/70 dark:border-slate-800">
                     {wo.problemDescription}
                   </p>
                 )}
@@ -177,7 +181,7 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
                       value={noteVal}
                       onChange={(e) => setReportNoteByWo((prev) => ({ ...prev, [wo.id]: e.target.value }))}
                       placeholder="یادداشت و گزارش انجام کار..."
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
 
                     <div className="grid grid-cols-2 gap-2">
@@ -195,7 +199,7 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
                               'کار شروع شد.'
                             )
                           }
-                          className="min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           <Play className="h-4 w-4" />
                           <span>شروع کار</span>
@@ -217,7 +221,7 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
                         <span>توقف (منتظر قطعه)</span>
                       </button>
 
-                      <label className="min-h-[44px] rounded-xl border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer">
+                      <label className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer">
                         <Camera className="h-4 w-4" />
                         <span>ثبت عکس گزارش</span>
                         <input
@@ -239,10 +243,10 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
                               actionTaken: noteVal,
                               completedAt: new Date().toISOString(),
                             },
-                            'کار تکمیل شد و برای تأیید سرپرست بخش ارسال گردید.'
+                            'کار تکمیل شد و برای تأیید سرپرست بخش ارسال گردید (بدون صدور سند خودکار).'
                           )
                         }
-                        className="min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="min-h-[44px] rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle2 className="h-4 w-4" />
                         <span>اتمام کار</span>
@@ -255,9 +259,9 @@ export const TechnicianWorkspace: React.FC<TechnicianWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenWorkOrder(wo.id)}
-                    className="w-full py-2 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                    className="w-full py-2 text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
                   >
-                    باز کردن جزئیات کامل و ثبت مصرف قطعه یدکی ←
+                    باز کردن جزئیات کامل، مصرف قطعه یا خرید مستقیم ←
                   </button>
                 )}
               </div>

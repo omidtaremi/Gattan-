@@ -80,6 +80,7 @@ export const COLLECTION_ID_PREFIXES: Record<string, string> = {
   taxBrackets: 'txb',
   payrollSettings: 'pset',
   personnelSettlements: 'stl',
+  orgPositions: 'posn',
 
   // Overheads, Scales, Barcodes & System Security
   periodOverheads: 'oh',

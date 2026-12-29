@@ -12,12 +12,13 @@ import type {
 import {
   type CopySectionKey,
   type SectionCopyDedupPreview,
+  MASTER_DATA_COPY_SECTIONS,
   executeCopyFromPeriod,
   getCopyPreviewItems,
   previewSectionCopyDeduplication,
-} from './periodCopyEngine';
-import { createSimpleIdGenerator } from './simpleId';
-import { normalizePersianString } from './persianUtils';
+} from './periodCopyEngine.ts';
+import { createSimpleIdGenerator } from './simpleId.ts';
+import { normalizePersianString } from './persianUtils.ts';
 
 export interface OpeningMasterGroup {
   id: string;
@@ -58,6 +59,7 @@ export const OPENING_MASTER_GROUPS: OpeningMasterGroup[] = [
     sections: [
       'personnelCategories',
       'productionSections',
+      'orgPositions',
       'personnel',
       'personnelCapabilities',
       'personnelContracts',
@@ -772,9 +774,13 @@ export function applyOperationalOpeningImport(
   let skippedDuplicateCount = 0;
 
   // 1) Master data sections in strict topological order (append + Persian/code/phone dedup)
+  const topoIndex = (s: CopySectionKey) => {
+    const idx = MASTER_DATA_COPY_SECTIONS.indexOf(s);
+    return idx >= 0 ? idx : MASTER_DATA_COPY_SECTIONS.length;
+  };
   const orderedSections = ALL_OPENING_MASTER_SECTIONS.filter((s) =>
     options.selectedMasterSections.includes(s)
-  );
+  ).sort((a, b) => topoIndex(a) - topoIndex(b));
   for (const section of orderedSections) {
     const previewItems = getCopyPreviewItems(working, section, options.sourcePeriodId);
     if (previewItems.length === 0) continue;
