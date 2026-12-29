@@ -7777,6 +7777,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                                     <button
                                       type="button"
+                                      onClick={() => setShowWorkshopModal(true)}
+                                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5"
+                                    >
+                                      <Layers className="h-3.5 w-3.5" />
+                                      <span>ویرایش / ورود چندمرحله‌ای بچ (تمام‌صفحه)</span>
+                                    </button>
+                                    <button
+                                      type="button"
                                       onClick={handleSaveBatchSpecExplicit}
                                       className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5"
                                     >
@@ -7813,6 +7821,89 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     )}
                                   </div>
                                 </div>
+
+                                {/* Saved Multi-Stage Summary Card (keeps Batch tab and Workshop modal strictly in sync) */}
+                                {selectedProductData && activeFormulaData && hasMultiStageConfig(activeFormulaData) && (() => {
+                                  const msSummary = calculateMultiStageFormula({
+                                    formula: activeFormulaData,
+                                    product: selectedProductData,
+                                    items: rawItems,
+                                    products,
+                                    conversions,
+                                    wipCostMap: Object.fromEntries(
+                                      Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { totalCOGSPrice: number }).totalCOGSPrice])
+                                    ),
+                                    resolveRawPrice: resolveEffectiveRawPrice,
+                                  });
+                                  const isUnitProd = selectedProductData.unit === 'عدد';
+                                  const targetW = activeFormulaData.batchSpec?.targetWeight || 1000;
+                                  return (
+                                    <div className="rounded-2xl border border-indigo-500/35 bg-indigo-950/25 p-3.5 space-y-3">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <Layers className="h-4 w-4 text-indigo-400 shrink-0" />
+                                          <div>
+                                            <div className="text-xs font-black text-indigo-200">
+                                              خلاصه مراحل فرمولاسیون چندمرحله‌ای ({toPersianDigits(msSummary.stages.length)} مرحله)
+                                            </div>
+                                            <div className="text-[10.5px] text-indigo-300/80 tabular-nums">
+                                              {isUnitProd
+                                                ? `مبنای فرمول: ۱ عدد · خروجی سالم بچ: ${toPersianDigits(msSummary.finalOutputQty || 0)} عدد`
+                                                : `وزن هدف فرمول: ${formatWithCommas(Math.round(targetW))} گرم · خروجی سالم بچ: ${formatWithCommas(Math.round(msSummary.finalOutputWeight))} گرم`}
+                                              {msSummary.packagingCost > 0 && (
+                                                <> · بسته‌بندی (فقط ریالی): {formatWithCommas(Math.round(msSummary.packagingCost))} ریال</>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => setShowWorkshopModal(true)}
+                                          className="px-3 py-1.5 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                                        >
+                                          <Edit className="h-3.5 w-3.5" />
+                                          <span>ویرایش مراحل در مودال تمام‌صفحه</span>
+                                        </button>
+                                      </div>
+
+                                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 tabular-nums">
+                                        {msSummary.stages.map((st, idx) => (
+                                          <div
+                                            key={st.stageId}
+                                            className="rounded-xl bg-slate-950/70 border border-slate-800/90 p-2.5 text-[11px] space-y-1"
+                                          >
+                                            <div className="font-black text-slate-100 truncate">
+                                              {toPersianDigits(idx + 1)}. {st.stageName}
+                                            </div>
+                                            <div className="flex justify-between text-slate-400">
+                                              <span>ورودی:</span>
+                                              <span className="text-slate-200">{formatWithCommas(Math.round(st.inputWeight))} گرم</span>
+                                            </div>
+                                            <div className="flex justify-between text-slate-400">
+                                              <span>خروجی سالم:</span>
+                                              <span className="text-emerald-400 font-bold">
+                                                {isUnitProd && st.outputQty > 0
+                                                  ? `${toPersianDigits(st.outputQty)} عدد (${formatWithCommas(Math.round(st.outputWeight))} گرم)`
+                                                  : `${formatWithCommas(Math.round(st.outputWeight))} گرم`}
+                                              </span>
+                                            </div>
+                                            <div className="flex justify-between text-slate-400">
+                                              <span>افت طبیعی / ضایعات:</span>
+                                              <span className="text-sky-300">
+                                                {formatWithCommas(Math.round(st.naturalLossWeight))} گرم ({toPersianDigits(st.naturalLossPercent.toFixed(1))}٪)
+                                                {st.scrapWeight > 0 && (
+                                                  <span className="text-amber-300">
+                                                    {' '}/ {formatWithCommas(Math.round(st.scrapWeight))} گرم
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
 
                                 {/* Inline Copy Batch From Another Product Drawer */}
                                 {showCopyBatchDrawer && (

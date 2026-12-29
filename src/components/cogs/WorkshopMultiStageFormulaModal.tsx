@@ -754,7 +754,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
         title="ورود سریع فرم کارگاهی و فرمولاسیون چندمرحله‌ای"
         subtitle={`هم‌شکل با برگه چاپی کارگاه — محاسبه نرخ دستمزد بر مبنای ${PERSIAN_MONTHS[selectedMonth - 1]} ${toPersianDigits(selectedYear)}`}
         icon={<Layers className="w-5 h-5" />}
-        maxWidth="5xl"
+        maxWidthClass="max-w-[96vw] xl:max-w-[1400px]"
         footer={
           <div className="w-full flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums">
@@ -784,7 +784,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                 onClick={handleSave}
                 disabled={isPeriodLocked || !selectedProduct}
               >
-                ثبت و تبدیل به فرمول و بهای تمام‌شده
+                ذخیره بچ و انتقال به فرمول (وزن هدف)
               </ErpButton>
             </div>
           </div>
@@ -1200,9 +1200,18 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                 </div>
                               </div>
                               <div>
-                                <div className="text-slate-500 dark:text-slate-400">خروجی سالم</div>
+                                <div className="text-slate-500 dark:text-slate-400">
+                                  {isUnitBased && stageCalc.outputQty > 0 ? 'تعداد / وزن سالم خروجی' : 'خروجی سالم'}
+                                </div>
                                 <div className="font-black text-emerald-700 dark:text-emerald-400">
-                                  {formatWithCommas(Math.round(stageCalc.outputWeight))} گرم
+                                  {isUnitBased && stageCalc.outputQty > 0
+                                    ? `${formatWithCommas(stageCalc.outputQty)} عدد`
+                                    : `${formatWithCommas(Math.round(stageCalc.outputWeight))} گرم`}
+                                  {isUnitBased && stageCalc.outputQty > 0 && stageCalc.outputWeight > 0 && (
+                                    <span className="mr-1 font-bold text-[9px] text-emerald-600/80 dark:text-emerald-300/80">
+                                      ({formatWithCommas(Math.round(stageCalc.outputWeight))} گرم)
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                               <div>
@@ -1214,7 +1223,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                               <div>
                                 <div className="text-slate-500 dark:text-slate-400">خراب‌شده / شکسته</div>
                                 <div className="font-black text-amber-700 dark:text-amber-400">
-                                  {formatWithCommas(Math.round(stageCalc.scrapWeight))} گرم ({toPersianDigits(stageCalc.scrapPercent.toFixed(1))}٪)
+                                  {isUnitBased && stageCalc.scrapQty > 0
+                                    ? `${toPersianDigits(stageCalc.scrapQty)} عدد`
+                                    : `${formatWithCommas(Math.round(stageCalc.scrapWeight))} گرم (${toPersianDigits(stageCalc.scrapPercent.toFixed(1))}٪)`}
                                 </div>
                               </div>
                               <div>

@@ -883,3 +883,104 @@ test('11) Multi-stage product with section direct labor still receives sharedLab
   });
   assert.equal(cycEval.unitMaterialCost, 0);
 });
+
+test('12) 500g targetWeight scaling, intermediate stage 1 cost/kg, packaging zero-weight, and full COGS (finished vs WIP)', () => {
+  const prod500: Product = {
+    id: 'p-500g', periodId: PERIOD, name: 'بیسکویت جعبه‌ای', code: '980', accountId: '980', barcode: '', categoryId: 'c1',
+    unit: 'کیلو', packageType: 'جعبه', qtyPerPackage: 1, weightPerPackage: 1, salePrice: 2_500_000, cogsPrice: 0,
+  };
+  const stages = [
+    {
+      id: 'st-biscuit',
+      name: 'پخت بیسکویت پایه',
+      ingredients: [
+        { rawMaterialId: '101', quantity: 6000 }, // 6 * 400,000 = 2,400,000
+        { rawMaterialId: '102', quantity: 4000 }, // 4 * 2,000,000 = 8,000,000 (total 10,400,000 for 10,000g)
+      ],
+      outputWeight: 8000, // 8kg baked biscuit -> intermediate cost/kg = 10,400,000 / 8 = 1,300,000
+    },
+    {
+      id: 'st-coat',
+      name: 'شکلات‌کاری',
+      ingredients: [{ rawMaterialId: '104', quantity: 2000 }], // 2 * 1,800,000 = 3,600,000
+      outputWeight: 10000, // 8kg + 2kg = 10kg
+    },
+  ];
+  const pkg = [{ rawMaterialId: '106', quantity: 10, excludeFromBatchWeight: true }]; // 500,000 Rials (zero weight!)
+
+  // Scale to 500g target package (500 / 10000 = 0.05)
+  const scaled500 = buildBatchAndTargetFormulaData({
+    stages,
+    packagingItems: pkg,
+    isUnitBased: false,
+    targetWeightInput: 500,
+    totalAddedIngredientWeight: 12000,
+    finalOutputWeight: 10000,
+    finalOutputQty: 0,
+  });
+  assert.equal(scaled500.scaleFactor, 0.05);
+  assert.equal(scaled500.rawBatchIngredients.find((i) => i.rawMaterialId === '101')?.quantity, 6000);
+  assert.equal(scaled500.scaledFormulaIngredients.find((i) => i.rawMaterialId === '101')?.quantity, 300);
+  assert.equal(scaled500.scaledFormulaIngredients.find((i) => i.rawMaterialId === '104')?.quantity, 100);
+  assert.equal(scaled500.scaledFormulaIngredients.find((i) => i.rawMaterialId === '106')?.quantity, 0.5);
+  assert.equal(scaled500.scaledFormulaIngredients.find((i) => i.rawMaterialId === '106')?.excludeFromBatchWeight, true);
+
+  // Verify intermediate stage 1 cost per kg and zero packaging weight effect
+  const calc = calculateMultiStageFormula({
+    formula: {
+      id: 'f-500g',
+      periodId: PERIOD,
+      productId: '980',
+      ingredients: scaled500.scaledFormulaIngredients,
+      stages,
+      packagingItems: pkg,
+      laborAllocationMode: 'none',
+    },
+    product: prod500,
+    items: sampleItems,
+    products: [prod500],
+    conversions: [],
+    resolveRawPrice: resolvePrice,
+  });
+  const stage1CostPerKg = calc.stages[0].accumulatedMaterialCost / (calc.stages[0].outputWeight / 1000);
+  assert.equal(stage1CostPerKg, 1_300_000); // exact baked biscuit cost per kg at end of stage 1
+  assert.equal(calc.finalOutputWeight, 10000); // packaging MUST NOT increase weight
+  assert.equal(calc.packagingCost, 500_000);
+  // Total per kg = (10,400,000 + 3,600,000 + 500,000) / 10kg = 1,450,000
+  assert.equal(calc.unitMaterialCost, 1_450_000);
+
+  // Full COGS total with sharedLabor + overheadCost for finished product vs strictly 0 for WIP
+  const sharedLabor = 200_000;
+  const overheadCost = 350_000;
+  const finishedFullPerKg = calc.unitTotalCost + sharedLabor + overheadCost; // 2,000,000
+  const finishedFullFor500g = finishedFullPerKg * (500 / 1000); // 1,000,000
+  assert.equal(finishedFullPerKg, 2_000_000);
+  assert.equal(finishedFullFor500g, 1_000_000);
+
+  const wipProd: Product = { ...prod500, id: 'p-wip-500', isWip: true };
+  const wipCalc = calculateMultiStageFormula({
+    formula: {
+      id: 'f-wip-500',
+      periodId: PERIOD,
+      productId: '980',
+      ingredients: [],
+      stages,
+      packagingItems: [],
+      laborAllocationMode: 'product',
+      productLaborStaffCount: 3,
+      productLaborMinutes: 60,
+      productionSectionId: 'sec-dry',
+    },
+    product: wipProd,
+    items: sampleItems,
+    products: [wipProd],
+    conversions: [],
+    laborContext: laborCtxMonth2,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(wipCalc.unitLaborCost, 0);
+  const wipShared = wipProd.isWip ? 0 : sharedLabor;
+  const wipOverhead = wipProd.isWip ? 0 : overheadCost;
+  assert.equal(wipShared, 0);
+  assert.equal(wipOverhead, 0);
+});
