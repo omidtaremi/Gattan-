@@ -139,7 +139,7 @@ test('1) 3-stage product (شیرینی آلمانی): stage baking loss + jam/ch
           { rawMaterialId: '103', quantity: 200 }, // jam: 240,000
           { rawMaterialId: '104', quantity: 100 }, // choc: 180,000
         ],
-        outputWeight: 1120, // 850 + 300 = 1150 input -> 30 natural loss
+        outputWeight: 270, // standalone stage 2: 300 input -> 270 healthy (30 natural loss)
       },
       {
         id: 'st-decor',
@@ -147,7 +147,7 @@ test('1) 3-stage product (شیرینی آلمانی): stage baking loss + jam/ch
         ingredients: [
           { rawMaterialId: '105', quantity: 50 }, // pistachio: 500,000
         ],
-        outputWeight: 1170, // 1120 + 50 = 1170 input -> 0 loss
+        outputWeight: 50, // standalone stage 3: 50 input -> 50 healthy (0 loss)
       },
     ],
     packagingItems: [
@@ -174,11 +174,12 @@ test('1) 3-stage product (شیرینی آلمانی): stage baking loss + jam/ch
   assert.equal(res.stages[0].naturalLossPercent, 10);
   assert.equal(res.stages[0].scrapPercent, 5);
 
-  // Stage 2 & 3 checks
-  assert.equal(res.stages[1].inputWeight, 1150);
+  // Stage 2 & 3 checks (standalone weights; finalOutputWeight = sum of stage outputWeights)
+  assert.equal(res.stages[1].inputWeight, 300);
   assert.equal(res.stages[1].naturalLossWeight, 30);
-  assert.equal(res.stages[2].inputWeight, 1170);
-  assert.equal(res.finalOutputWeight, 1170); // packaging MUST NOT affect weight
+  assert.equal(res.stages[2].inputWeight, 50);
+  assert.equal(res.stages[2].naturalLossWeight, 0);
+  assert.equal(res.finalOutputWeight, 1170); // 850 + 270 + 50; packaging MUST NOT affect weight
 
   // Material + packaging cost
   assert.equal(res.packagingCost, 100000);
@@ -904,7 +905,7 @@ test('12) 500g targetWeight scaling, intermediate stage 1 cost/kg, packaging zer
       id: 'st-coat',
       name: 'شکلات‌کاری',
       ingredients: [{ rawMaterialId: '104', quantity: 2000 }], // 2 * 1,800,000 = 3,600,000
-      outputWeight: 10000, // 8kg + 2kg = 10kg
+      outputWeight: 2000, // standalone stage 2: 2kg chocolate -> 2kg output (total final = 8kg + 2kg = 10kg)
     },
   ];
   const pkg = [{ rawMaterialId: '106', quantity: 10, excludeFromBatchWeight: true }]; // 500,000 Rials (zero weight!)
@@ -1096,3 +1097,236 @@ test('14) Unit-based products auto-derive outputQty from outputWeight / targetWe
   assert.equal(scaled.effectiveTargetWeight, 80);
   assert.equal(scaled.scaledFormulaIngredients[0].quantity, 100);
 });
+
+test('15) Standalone per-stage weights sum into finalOutputWeight and compute independent loss per stage', () => {
+  const prod: Product = {
+    id: 'p-indep',
+    periodId: PERIOD,
+    name: 'کیک دو مرحله‌ای مستقل',
+    code: '995',
+    accountId: '995',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'کیلو',
+    packageType: 'جعبه',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    salePrice: 0,
+    cogsPrice: 0,
+  };
+  const formula: ProductFormula = {
+    id: 'f-indep',
+    periodId: PERIOD,
+    productId: '995',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 'st-1',
+        name: 'کیک پایه',
+        ingredients: [{ rawMaterialId: '101', quantity: 1000 }], // 400,000
+        outputWeight: 850, // loss 150g (15%)
+      },
+      {
+        id: 'st-2',
+        name: 'کرم روکش',
+        ingredients: [{ rawMaterialId: '104', quantity: 300 }], // 540,000
+        outputWeight: 280, // loss 20g (6.67%)
+      },
+    ],
+  };
+
+  const res = calculateMultiStageFormula({
+    formula,
+    product: prod,
+    items: sampleItems,
+    products: [prod],
+    conversions: [],
+    resolveRawPrice: resolvePrice,
+  });
+
+  assert.equal(res.stages[0].inputWeight, 1000);
+  assert.equal(res.stages[0].naturalLossWeight, 150);
+  assert.equal(res.stages[1].inputWeight, 300);
+  assert.equal(res.stages[1].previousOutputWeight, 0);
+  assert.equal(res.stages[1].naturalLossWeight, 20);
+  assert.equal(res.finalOutputWeight, 1130); // 850 + 280
+  assert.equal(res.totalMaterialCostBatch, 940_000);
+  assert.equal(res.unitMaterialCost, Math.round(940_000 / 1.13));
+});
+
+test('16) Live-linked non-WIP product supports 3-tier price basis and single-stage live links', () => {
+  const sourceProd: Product = {
+    id: 'p-src',
+    periodId: PERIOD,
+    name: 'کیک پایه کارگاهی',
+    code: '501',
+    accountId: '501',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'کیلو',
+    packageType: 'جعبه',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    salePrice: 2_500_000, // 2.5M / kg sale price
+    cogsPrice: 1_500_000,
+  };
+  const sourceFormula: ProductFormula = {
+    id: 'f-src',
+    periodId: PERIOD,
+    productId: '501',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 'src-st-1',
+        name: 'خمیر و پخت',
+        ingredients: [{ rawMaterialId: '101', quantity: 1000 }], // 400,000 / kg
+        outputWeight: 1000,
+      },
+      {
+        id: 'src-st-2',
+        name: 'کرم شکلاتی',
+        ingredients: [{ rawMaterialId: '104', quantity: 1000 }], // 1,800,000 / kg
+        outputWeight: 1000,
+      },
+    ],
+  };
+  const targetProd: Product = {
+    ...sourceProd,
+    id: 'p-tgt',
+    name: 'دسر ترکیبی',
+    code: '502',
+    accountId: '502',
+    salePrice: 3_500_000,
+  };
+
+  const wipMaterialCostMap = { [sourceProd.id]: 1_100_000 };
+  const wipCostMap = { [sourceProd.id]: 1_600_000 };
+
+  const makeTargetFormula = (basis?: 'material_only' | 'full_cogs' | 'sale_price', stageId?: string): ProductFormula => ({
+    id: 'f-tgt',
+    periodId: PERIOD,
+    productId: '502',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 'tgt-st-1',
+        name: 'ترکیب',
+        ingredients: [
+          {
+            rawMaterialId: '501',
+            quantity: 500, // 0.5 kg
+            ...(basis ? { linkedPriceBasis: basis } : {}),
+            ...(stageId ? { linkedSourceStageId: stageId } : {}),
+          },
+        ],
+        outputWeight: 500,
+      },
+    ],
+  });
+
+  // Default (omitted) -> material_only (1,100,000 / kg => 550,000 for 500g)
+  const rDefault = calculateMultiStageFormula({
+    formula: makeTargetFormula(undefined),
+    product: targetProd,
+    items: sampleItems,
+    products: [sourceProd, targetProd],
+    conversions: [],
+    wipMaterialCostMap,
+    wipCostMap,
+    formulas: [sourceFormula],
+    periodId: PERIOD,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(rDefault.totalMaterialCostBatch, 550_000);
+
+  // Explicit full_cogs (1,600,000 / kg => 800,000 for 500g)
+  const rFull = calculateMultiStageFormula({
+    formula: makeTargetFormula('full_cogs'),
+    product: targetProd,
+    items: sampleItems,
+    products: [sourceProd, targetProd],
+    conversions: [],
+    wipMaterialCostMap,
+    wipCostMap,
+    formulas: [sourceFormula],
+    periodId: PERIOD,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(rFull.totalMaterialCostBatch, 800_000);
+
+  // Explicit sale_price (2,500,000 / kg => 1,250,000 for 500g)
+  const rSale = calculateMultiStageFormula({
+    formula: makeTargetFormula('sale_price'),
+    product: targetProd,
+    items: sampleItems,
+    products: [sourceProd, targetProd],
+    conversions: [],
+    wipMaterialCostMap,
+    wipCostMap,
+    formulas: [sourceFormula],
+    periodId: PERIOD,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(rSale.totalMaterialCostBatch, 1_250_000);
+
+  // Single-stage live link to src-st-1 (400,000 / kg => 200,000 for 500g)
+  const rStage = calculateMultiStageFormula({
+    formula: makeTargetFormula('material_only', 'src-st-1'),
+    product: targetProd,
+    items: sampleItems,
+    products: [sourceProd, targetProd],
+    conversions: [],
+    wipMaterialCostMap,
+    wipCostMap,
+    formulas: [sourceFormula],
+    periodId: PERIOD,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(rStage.totalMaterialCostBatch, 200_000);
+});
+
+test('17) Cycle protection detects and zeroes circular links between non-WIP products', () => {
+  const prodA: Product = {
+    id: 'p-cyc-a', periodId: PERIOD, name: 'محصول الف', code: '601', accountId: '601', barcode: '', categoryId: 'c1',
+    unit: 'کیلو', packageType: 'جعبه', qtyPerPackage: 1, weightPerPackage: 1, salePrice: 1_000_000, cogsPrice: 900_000,
+  };
+  const prodB: Product = {
+    ...prodA, id: 'p-cyc-b', name: 'محصول ب', code: '602', accountId: '602',
+  };
+  const formA: ProductFormula = {
+    id: 'f-cyc-a', periodId: PERIOD, productId: '601', ingredients: [],
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '602', quantity: 500, linkedPriceBasis: 'material_only' }], outputWeight: 500 }],
+  };
+  const formB: ProductFormula = {
+    id: 'f-cyc-b', periodId: PERIOD, productId: '602', ingredients: [],
+    stages: [{ id: 's1', name: 'پخت', ingredients: [{ rawMaterialId: '601', quantity: 500, linkedPriceBasis: 'material_only' }], outputWeight: 500 }],
+  };
+
+  const topo = resolveWipTopologicalOrder(
+    [prodA, prodB],
+    (pid) => (pid === 'p-cyc-a' ? formA : formB),
+    (key) => [prodA, prodB].find((p) => p.accountId === key)
+  );
+  assert.equal(topo.cycleProductIds.has('p-cyc-a'), true);
+  assert.equal(topo.cycleProductIds.has('p-cyc-b'), true);
+
+  const wipCostMap: Record<string, number> = { 'p-cyc-a': 0, 'p-cyc-b': 0 };
+  const wipMaterialCostMap: Record<string, number> = { 'p-cyc-a': 0, 'p-cyc-b': 0 };
+  const res = calculateMultiStageFormula({
+    formula: formA,
+    product: prodA,
+    items: sampleItems,
+    products: [prodA, prodB],
+    conversions: [],
+    wipCostMap,
+    wipMaterialCostMap,
+    formulas: [formA, formB],
+    periodId: PERIOD,
+    resolveRawPrice: resolvePrice,
+  });
+  assert.equal(res.unitMaterialCost, 0);
+});
+

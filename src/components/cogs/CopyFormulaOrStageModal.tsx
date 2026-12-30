@@ -13,6 +13,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Copy, Layers, AlertTriangle, CheckSquare, Square, Link2, Unlink, Scale } from 'lucide-react';
 import type {
   Item,
+  LinkedFormulaPriceBasis,
   Product,
   ProductFormula,
   ProductFormulaItem,
@@ -26,10 +27,16 @@ import {
   evaluateFormulaItem,
   hasMultiStageConfig,
   resolveFormulaMaterial,
+  resolveLinkedProductPricePerMainUnit,
   type CopyFormulaScope,
   type CopyWipMode,
 } from '../../utils/multiStageCogsEngine';
-import { doesFormulaMatchProduct, formatWithCommas, toPersianDigits } from '../../utils/persianUtils';
+import {
+  doesFormulaMatchProduct,
+  formatWithCommas,
+  getProductFormulaKey,
+  toPersianDigits,
+} from '../../utils/persianUtils';
 
 export interface CopyFormulaOrStageModalProps {
   open: boolean;
@@ -41,11 +48,15 @@ export interface CopyFormulaOrStageModalProps {
   formulas: ProductFormula[];
   items: Item[];
   conversions: UnitConversion[];
+  resolveRawPrice?: (rawItem: Item) => number;
+  wipCostMap?: Record<string, number>;
+  wipMaterialCostMap?: Record<string, number>;
   onApply: (result: {
     copiedItems: ProductFormulaItem[];
     copiedPackagingItems: ProductFormulaItem[];
     sourceProductName: string;
     copiedStageName?: string;
+    isLiveLinked?: boolean;
   }) => void;
 }
 
@@ -59,15 +70,19 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
   formulas,
   items,
   conversions,
+  resolveRawPrice,
+  wipCostMap,
+  wipMaterialCostMap,
   onApply,
 }) => {
   const [sourceProductId, setSourceProductId] = useState('');
   const [scope, setScope] = useState<CopyFormulaScope>('full_formula');
   const [selectedStageId, setSelectedStageId] = useState('');
-  const [scaleMode, setScaleMode] = useState<'multiplier' | 'weight'>('multiplier');
+  const [scaleMode, setScaleMode] = useState<'multiplier' | 'weight'>('weight');
   const [scaleFactor, setScaleFactor] = useState<string>('1');
   const [targetWeightGrams, setTargetWeightGrams] = useState<string>('');
   const [wipMode, setWipMode] = useState<CopyWipMode>('link_live');
+  const [priceBasis, setPriceBasis] = useState<LinkedFormulaPriceBasis>('material_only');
   const [excludedKeys, setExcludedKeys] = useState<Set<string>>(new Set());
 
   const periodProducts = useMemo(
@@ -130,10 +145,11 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
     setSourceProductId('');
     setScope('full_formula');
     setSelectedStageId('');
-    setScaleMode('multiplier');
+    setScaleMode('weight');
     setScaleFactor('1');
     setTargetWeightGrams('');
     setWipMode('link_live');
+    setPriceBasis('material_only');
     setExcludedKeys(new Set());
   }, [open]);
 
@@ -145,34 +161,28 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
       setScope('full_formula');
       setSelectedStageId('');
     }
-    if (sourceProduct?.isWip) {
-      setWipMode('link_live');
-    }
-  }, [sourceProductId, isSourceMulti, sourceStages, sourceProduct?.isWip]);
+    setWipMode('link_live');
+    setPriceBasis('material_only');
+  }, [sourceProductId, isSourceMulti, sourceStages]);
 
-  // Does source itself or any item inside selected scope involve a semi-finished (WIP) product?
-  const containsWip = useMemo(() => {
-    if (!sourceProduct) return false;
-    if (sourceProduct.isWip) return true;
-    const list: ProductFormulaItem[] =
-      scope === 'single_stage' && isSourceMulti
-        ? sourceStages.find((s) => s.id === selectedStageId)?.ingredients || []
-        : isSourceMulti
-          ? sourceStages.flatMap((s) => s.ingredients || [])
-          : sourceFormula?.ingredients || [];
-    return list.some((it) => resolveFormulaMaterial(it.rawMaterialId, items, periodProducts).isWip);
-  }, [sourceProduct, sourceFormula, sourceStages, scope, selectedStageId, isSourceMulti, items, periodProducts]);
+  const evalOptions = useMemo(
+    () => ({
+      resolveRawPrice,
+      wipCostMap,
+      wipMaterialCostMap,
+      formulas: periodFormulas,
+      periodId,
+    }),
+    [resolveRawPrice, wipCostMap, wipMaterialCostMap, periodFormulas, periodId]
+  );
 
-  // Cycle check when linking a WIP product live
+  // Cycle check when linking ANY product live (prevents A -> B -> A)
   const liveCycleCheck = useMemo(() => {
     if (!sourceProduct || wipMode !== 'link_live' || !targetProductId) {
       return { hasCycle: false, cyclePath: [] as string[] };
     }
-    if (sourceProduct.isWip && scope === 'full_formula') {
-      return detectWipCycle(targetProductId, sourceProduct.id, periodFormulas, periodProducts, periodId);
-    }
-    return { hasCycle: false, cyclePath: [] as string[] };
-  }, [sourceProduct, wipMode, targetProductId, scope, periodFormulas, periodProducts, periodId]);
+    return detectWipCycle(targetProductId, sourceProduct.id, periodFormulas, periodProducts, periodId);
+  }, [sourceProduct, wipMode, targetProductId, periodFormulas, periodProducts, periodId]);
 
   const toggleExclude = (key: string) => {
     setExcludedKeys((prev) => {
@@ -183,7 +193,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
     });
   };
 
-  // Checklist rows shown to user
+  // Checklist rows shown to user (read-only tree preview in link_live mode, interactive checkboxes in flatten mode)
   const checklistSections = useMemo(() => {
     if (!sourceFormula) return [];
     if (scope === 'single_stage' && isSourceMulti) {
@@ -196,7 +206,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
           items: (st.ingredients || []).map((item, idx) => ({
             key: `${st.id}::${idx}`,
             item,
-            evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions),
+            evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
           })),
         },
       ];
@@ -208,7 +218,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         items: (st.ingredients || []).map((item, idx) => ({
           key: `${st.id}::${idx}`,
           item,
-          evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions),
+          evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
         })),
       }));
     }
@@ -219,17 +229,128 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         items: (sourceFormula.ingredients || []).map((item, idx) => ({
           key: `flat::${idx}`,
           item,
-          evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions),
+          evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
         })),
       },
     ];
-  }, [sourceFormula, scope, isSourceMulti, sourceStages, selectedStageId, items, periodProducts, conversions]);
+  }, [sourceFormula, scope, isSourceMulti, sourceStages, selectedStageId, items, periodProducts, conversions, evalOptions]);
 
   const parsedFactor = Number(scaleFactor);
   const parsedTargetWeight = Number(targetWeightGrams);
 
+  const sourceIsUnitBased = sourceProduct?.unit === 'عدد';
+  const sourceRefWeightOrQty = useMemo(() => {
+    if (!sourceProduct || !sourceFormula) return sourceIsUnitBased ? 1 : 1000;
+    if (scope === 'single_stage' && isSourceMulti) {
+      const st = sourceStages.find((s) => s.id === selectedStageId);
+      if (!st) return sourceIsUnitBased ? 1 : 1000;
+      if (sourceIsUnitBased && st.outputQty && st.outputQty > 0) return st.outputQty;
+      if (st.outputWeight && st.outputWeight > 0) return st.outputWeight;
+      const wSum = (st.ingredients || []).reduce(
+        (s, it) => s + evaluateFormulaItem(it, items, periodProducts, conversions, evalOptions).weightGrams,
+        0
+      );
+      return wSum > 0 ? wSum : 1000;
+    }
+    if (isSourceMulti) {
+      const sumOut = sourceStages.reduce((s, st) => {
+        if (st.outputWeight && st.outputWeight > 0) return s + st.outputWeight;
+        const wSum = (st.ingredients || []).reduce(
+          (ws, it) => ws + evaluateFormulaItem(it, items, periodProducts, conversions, evalOptions).weightGrams,
+          0
+        );
+        return s + Math.max(0, wSum - Math.max(0, st.scrapWeight || 0));
+      }, 0);
+      if (sourceIsUnitBased) {
+        const lastOutQty = sourceStages[sourceStages.length - 1]?.outputQty || 0;
+        if (lastOutQty > 0) return lastOutQty;
+      }
+      return sumOut > 0 ? sumOut : sourceIsUnitBased ? 1 : 1000;
+    }
+    if (sourceIsUnitBased) return 1;
+    if (sourceFormula.batchSpec?.outputWeight && sourceFormula.batchSpec.outputWeight > 0) {
+      return sourceFormula.batchSpec.outputWeight;
+    }
+    if (sourceFormula.batchSpec?.targetWeight && sourceFormula.batchSpec.targetWeight > 0) {
+      return sourceFormula.batchSpec.targetWeight;
+    }
+    const flatW = (sourceFormula.ingredients || []).reduce(
+      (s, it) => s + evaluateFormulaItem(it, items, periodProducts, conversions, evalOptions).weightGrams,
+      0
+    );
+    return flatW > 0 ? flatW : 1000;
+  }, [sourceProduct, sourceFormula, sourceIsUnitBased, scope, isSourceMulti, sourceStages, selectedStageId, items, periodProducts, conversions, evalOptions]);
+
+  const linkedPreviewPrices = useMemo(() => {
+    if (!sourceProduct) {
+      return { material_only: 0, full_cogs: 0, sale_price: 0 };
+    }
+    const stageIdArg = scope === 'single_stage' && selectedStageId ? selectedStageId : undefined;
+    return {
+      material_only: resolveLinkedProductPricePerMainUnit(
+        sourceProduct,
+        'material_only',
+        items,
+        periodProducts,
+        conversions,
+        evalOptions,
+        stageIdArg
+      ),
+      full_cogs: resolveLinkedProductPricePerMainUnit(
+        sourceProduct,
+        'full_cogs',
+        items,
+        periodProducts,
+        conversions,
+        evalOptions,
+        stageIdArg
+      ),
+      sale_price: resolveLinkedProductPricePerMainUnit(
+        sourceProduct,
+        'sale_price',
+        items,
+        periodProducts,
+        conversions,
+        evalOptions,
+        stageIdArg
+      ),
+    };
+  }, [sourceProduct, scope, selectedStageId, items, periodProducts, conversions, evalOptions]);
+
+  const liveLinkedQuantity = useMemo(() => {
+    if (scaleMode === 'weight' && parsedTargetWeight > 0) {
+      return parsedTargetWeight;
+    }
+    if (scaleMode === 'multiplier' && parsedFactor > 0) {
+      return Number((sourceRefWeightOrQty * parsedFactor).toFixed(2));
+    }
+    return sourceRefWeightOrQty > 0 ? Number(sourceRefWeightOrQty.toFixed(2)) : sourceIsUnitBased ? 1 : 1000;
+  }, [scaleMode, parsedTargetWeight, parsedFactor, sourceRefWeightOrQty, sourceIsUnitBased]);
+
   const previewResult = useMemo(() => {
     if (!sourceProduct) return null;
+    if (wipMode === 'link_live') {
+      const linkedStageName =
+        scope === 'single_stage' && isSourceMulti
+          ? sourceStages.find((s) => s.id === selectedStageId)?.name
+          : undefined;
+      const singleLinkedItem: ProductFormulaItem = {
+        rawMaterialId: getProductFormulaKey(sourceProduct),
+        quantity: liveLinkedQuantity,
+        linkedPriceBasis: priceBasis,
+        ...(scope === 'single_stage' && selectedStageId ? { linkedSourceStageId: selectedStageId } : {}),
+      };
+      return {
+        ok: true,
+        copiedItems: [singleLinkedItem],
+        copiedPackagingItems: [] as ProductFormulaItem[],
+        effectiveScaleFactor:
+          sourceRefWeightOrQty > 0 ? liveLinkedQuantity / sourceRefWeightOrQty : 1,
+        sourceReferenceWeightGrams: sourceIsUnitBased ? 0 : sourceRefWeightOrQty,
+        copiedStageName: linkedStageName,
+        error: undefined as string | undefined,
+      };
+    }
     return buildCopiedIngredientsFromSource({
       sourceProduct,
       sourceFormula,
@@ -251,11 +372,17 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
     sourceFormula,
     targetProductId,
     scope,
+    isSourceMulti,
+    sourceStages,
     selectedStageId,
     scaleMode,
     parsedFactor,
     parsedTargetWeight,
     wipMode,
+    priceBasis,
+    liveLinkedQuantity,
+    sourceRefWeightOrQty,
+    sourceIsUnitBased,
     excludedKeys,
     items,
     periodProducts,
@@ -272,6 +399,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
       copiedPackagingItems: previewResult.copiedPackagingItems,
       sourceProductName: sourceProduct.name,
       copiedStageName: previewResult.copiedStageName,
+      isLiveLinked: wipMode === 'link_live',
     });
     onClose();
   };
@@ -282,6 +410,11 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
       (previewResult.copiedItems.length > 0 || previewResult.copiedPackagingItems.length > 0) &&
       !liveCycleCheck.hasCycle
   );
+
+  // Check if the product has any WIP or can be flattened
+  const canFlatten = Boolean(sourceFormula && (sourceFormula.ingredients?.length || 0) + (sourceStages.reduce((s, st) => s + (st.ingredients?.length || 0), 0)) > 0);
+  const _keepUnusedImportCheck = resolveFormulaMaterial;
+  void _keepUnusedImportCheck;
 
   return (
     <UnifiedModal
@@ -391,13 +524,41 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
               )}
             </div>
 
-            {/* Step 3: Scaling */}
+            {/* Step 3: Quantity / Weight */}
             <div className="space-y-2">
               <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                 <Scale className="w-3.5 h-3.5 text-slate-500" />
-                <span>۳. مقیاس‌پذیری خودکار مقدار مواد</span>
+                <span>۳. مقدار مصرف / مقیاس‌پذیری</span>
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-800/40 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-300">
+                  <input
+                    type="radio"
+                    name="scaleMode"
+                    checked={scaleMode === 'weight'}
+                    onChange={() => setScaleMode('weight')}
+                    className="text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>{sourceIsUnitBased ? 'تعداد مصرف:' : 'وزن مورد نیاز:'}</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    placeholder={
+                      sourceRefWeightOrQty > 0
+                        ? `مثلاً ${Math.round(sourceRefWeightOrQty)}`
+                        : sourceIsUnitBased
+                          ? 'مثلاً 2'
+                          : 'مثلاً 500'
+                    }
+                    value={targetWeightGrams}
+                    disabled={scaleMode !== 'weight'}
+                    onChange={(e) => setTargetWeightGrams(e.target.value)}
+                    className="w-28 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-center tabular-nums text-xs font-bold disabled:opacity-50"
+                  />
+                  <span>{sourceIsUnitBased ? 'عدد' : 'گرم'}</span>
+                </label>
+
                 <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-300">
                   <input
                     type="radio"
@@ -414,98 +575,133 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
                     value={scaleFactor}
                     disabled={scaleMode !== 'multiplier'}
                     onChange={(e) => setScaleFactor(e.target.value)}
-                    className="w-20 h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-center tabular-nums text-xs disabled:opacity-50"
+                    className="w-24 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-center tabular-nums text-xs font-bold disabled:opacity-50"
                   />
                   <span>برابر</span>
-                </label>
-
-                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-300">
-                  <input
-                    type="radio"
-                    name="scaleMode"
-                    checked={scaleMode === 'weight'}
-                    onChange={() => setScaleMode('weight')}
-                    className="text-rose-600 focus:ring-rose-500"
-                  />
-                  <span>وزن مورد نیاز:</span>
-                  <input
-                    type="number"
-                    min="1"
-                    placeholder="مثلاً 600"
-                    value={targetWeightGrams}
-                    disabled={scaleMode !== 'weight'}
-                    onChange={(e) => setTargetWeightGrams(e.target.value)}
-                    className="w-24 h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-center tabular-nums text-xs disabled:opacity-50"
-                  />
-                  <span>گرم</span>
                 </label>
               </div>
               {previewResult && (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  ضریب مؤثر محاسبه‌شده: <strong>{toPersianDigits(Number(previewResult.effectiveScaleFactor.toFixed(3)))}×</strong>
-                  {previewResult.sourceReferenceWeightGrams > 0 && (
-                    <> (وزن مبنای مبدأ: {formatWithCommas(Math.round(previewResult.sourceReferenceWeightGrams))} گرم)</>
+                  مقدار درج‌شده در فرمول:{' '}
+                  <strong className="text-slate-800 dark:text-slate-100">
+                    {formatWithCommas(liveLinkedQuantity)} {sourceIsUnitBased ? 'عدد' : 'گرم'}
+                  </strong>{' '}
+                  · ضریب مؤثر:{' '}
+                  <strong>{toPersianDigits(Number(previewResult.effectiveScaleFactor.toFixed(3)))}×</strong>
+                  {!sourceIsUnitBased && sourceRefWeightOrQty > 0 && (
+                    <> (وزن مبنای مبدأ: {formatWithCommas(Math.round(sourceRefWeightOrQty))} گرم)</>
                   )}
                 </p>
               )}
             </div>
 
-            {/* Step 4: WIP Mode (only shown if source is or contains semi-finished) */}
-            {containsWip && (
+            {/* Step 4: Link Mode (Live Tree Default) */}
+            <div className="space-y-2">
+              <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                ۴. روش افزودن به جدول مواد
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-all ${
+                    wipMode === 'link_live'
+                      ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="wipMode"
+                    checked={wipMode === 'link_live'}
+                    onChange={() => setWipMode('link_live')}
+                    className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>لینک زنده و نمایش درختی (پیشنهادی)</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      فقط نام «{sourceProduct.name}» اضافه می‌شود و زیرفرمول آن به‌صورت درختی و فقط‌خواندنی زیر آن نمایش داده می‌شود.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border transition-all ${
+                    !canFlatten
+                      ? 'opacity-50 cursor-not-allowed border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/40'
+                      : wipMode === 'flatten_ingredients'
+                        ? 'cursor-pointer border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                        : 'cursor-pointer border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="wipMode"
+                    disabled={!canFlatten}
+                    checked={wipMode === 'flatten_ingredients'}
+                    onChange={() => setWipMode('flatten_ingredients')}
+                    className="mt-0.5 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Unlink className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>کپی مستقل مواد خام</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      مواد خام مبدأ به‌صورت ردیف‌های مجزا و قابل ویرایش در همین مرحله کپی می‌شوند.
+                    </p>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Step 5: 3-tier Price Basis (shown when linking live) */}
+            {wipMode === 'link_live' && (
               <div className="space-y-2">
                 <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                  ۴. روش افزودن پایه مشترک / نیمه‌ساخته
+                  ۵. مبنای محاسبه قیمت «{sourceProduct.name}»
                 </label>
-                <div className="space-y-2">
-                  <label
-                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-all ${
-                      wipMode === 'link_live'
-                        ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="wipMode"
-                      checked={wipMode === 'link_live'}
-                      onChange={() => setWipMode('link_live')}
-                      className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <Link2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                        <span>خود نیمه‌ساخته را اضافه کن (لینک زنده)</span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
+                  {(
+                    [
+                      {
+                        id: 'material_only' as const,
+                        title: 'صرفاً قیمت مواد اولیه',
+                        desc: 'بدون دستمزد و سربار (پیش‌فرض)',
+                        price: linkedPreviewPrices.material_only,
+                      },
+                      {
+                        id: 'full_cogs' as const,
+                        title: 'مواد + حقوق و سربار',
+                        desc: 'بهای تمام‌شده کامل مبدأ',
+                        price: linkedPreviewPrices.full_cogs,
+                      },
+                      {
+                        id: 'sale_price' as const,
+                        title: 'قیمت فروش محصول',
+                        desc: 'بر اساس قیمت فروش فعال',
+                        price: linkedPreviewPrices.sale_price,
+                      },
+                    ]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPriceBasis(opt.id)}
+                      className={`p-2.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        priceBasis === opt.id
+                          ? 'border-rose-500 bg-rose-50/80 dark:bg-rose-950/35 text-rose-900 dark:text-rose-100 ring-1 ring-rose-500/30'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="text-[11px] font-black">{opt.title}</div>
+                      <div className="text-[10px] opacity-75 mt-0.5">{opt.desc}</div>
+                      <div className="text-xs font-black text-emerald-700 dark:text-emerald-400 mt-1.5">
+                        {formatWithCommas(Math.round(opt.price))} ریال / {sourceIsUnitBased ? 'عدد' : 'کیلو'}
                       </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                        اگر قیمت مواد یا فرمول پایه مشترک تغییر کند، بهای این محصول هم خودکار به‌روز می‌شود.
-                      </p>
-                    </div>
-                  </label>
-
-                  <label
-                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-all ${
-                      wipMode === 'flatten_ingredients'
-                        ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="wipMode"
-                      checked={wipMode === 'flatten_ingredients'}
-                      onChange={() => setWipMode('flatten_ingredients')}
-                      className="mt-0.5 text-emerald-600 focus:ring-emerald-500"
-                    />
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <Unlink className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                        <span>مواد اولیه داخل آن را منتقل کن (کپی مستقل و قابل ویرایش)</span>
-                      </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                        مواد خام داخل نیمه‌ساخته باز شده و مستقیم در فرمول جدید قرار می‌گیرند؛ بدون هیچ تغییری روی فرمول مبدأ.
-                      </p>
-                    </div>
-                  </label>
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -522,23 +718,29 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
               </div>
             )}
 
-            {/* Checklist (only when copying individual items / flattened / non-single-live-WIP) */}
-            {!(sourceProduct.isWip && wipMode === 'link_live' && scope === 'full_formula') &&
-              checklistSections.length > 0 && (
-                <div className="space-y-2">
-                  <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                    انتخاب اقلام جهت انتقال (برای حذف مثلاً «تزیین» تیک آن را بردارید):
-                  </div>
-                  <div className="space-y-2 max-h-56 overflow-y-auto pl-1">
-                    {checklistSections.map((sec) => {
-                      const stageKey = `stage::${sec.id}`;
-                      const stageExcluded = excludedKeys.has(stageKey);
-                      return (
-                        <div
-                          key={sec.id}
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 p-2.5 space-y-1.5"
-                        >
-                          {isSourceMulti && scope === 'full_formula' && (
+            {/* Tree Preview (read-only in link_live mode, selectable checklist in flatten mode) */}
+            {checklistSections.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                  {wipMode === 'link_live'
+                    ? 'پیش‌نمایش درختی فقط‌خواندنی (زیر نام محصول نمایش داده خواهد شد):'
+                    : 'انتخاب اقلام جهت انتقال (برای حذف مثلاً «تزیین» تیک آن را بردارید):'}
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto pl-1">
+                  {checklistSections.map((sec) => {
+                    const stageKey = `stage::${sec.id}`;
+                    const stageExcluded = wipMode === 'flatten_ingredients' && excludedKeys.has(stageKey);
+                    return (
+                      <div
+                        key={sec.id}
+                        className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 p-2.5 space-y-1.5"
+                      >
+                        {isSourceMulti && scope === 'full_formula' && (
+                          wipMode === 'link_live' ? (
+                            <div className="text-xs font-black text-indigo-800 dark:text-indigo-200">
+                              مرحله: {sec.name}
+                            </div>
+                          ) : (
                             <button
                               type="button"
                               onClick={() => toggleExclude(stageKey)}
@@ -553,55 +755,73 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
                                 مرحله: {sec.name}
                               </span>
                             </button>
-                          )}
-                          {!stageExcluded && (
-                            <div className="space-y-1 pr-2">
-                              {sec.items.map((row) => {
-                                const rowOff = excludedKeys.has(row.key);
-                                const mult = previewResult?.effectiveScaleFactor || 1;
-                                const previewQty = Number((row.item.quantity * mult).toFixed(2));
-                                return (
-                                  <button
-                                    key={row.key}
-                                    type="button"
-                                    onClick={() => toggleExclude(row.key)}
-                                    className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-white dark:hover:bg-slate-900/70 text-xs transition-colors cursor-pointer"
-                                  >
-                                    <span className="flex items-center gap-2 min-w-0">
-                                      {rowOff ? (
-                                        <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                      ) : (
-                                        <CheckSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                                      )}
-                                      <span
-                                        className={`truncate ${
-                                          rowOff
-                                            ? 'line-through text-slate-400'
-                                            : 'text-slate-700 dark:text-slate-200 font-medium'
-                                        }`}
-                                      >
-                                        {row.evalInfo.label}
-                                        {row.evalInfo.isWip && (
-                                          <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                                            (پایه مشترک)
-                                          </span>
-                                        )}
+                          )
+                        )}
+                        {!stageExcluded && (
+                          <div className="space-y-1 pr-3 border-r-2 border-indigo-200 dark:border-indigo-800/70">
+                            {sec.items.map((row) => {
+                              const rowOff = wipMode === 'flatten_ingredients' && excludedKeys.has(row.key);
+                              const mult = previewResult?.effectiveScaleFactor || 1;
+                              const previewQty = Number((row.item.quantity * mult).toFixed(2));
+                              return wipMode === 'link_live' ? (
+                                <div
+                                  key={row.key}
+                                  className="flex items-center justify-between gap-2 px-2 py-1 text-xs"
+                                >
+                                  <span className="text-slate-700 dark:text-slate-200 truncate">
+                                    {row.evalInfo.label}
+                                    {row.evalInfo.isWip && (
+                                      <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
+                                        (پایه مشترک)
                                       </span>
+                                    )}
+                                  </span>
+                                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                                    {formatWithCommas(previewQty)} {row.evalInfo.consumptionUnit}
+                                  </span>
+                                </div>
+                              ) : (
+                                <button
+                                  key={row.key}
+                                  type="button"
+                                  onClick={() => toggleExclude(row.key)}
+                                  className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-white dark:hover:bg-slate-900/70 text-xs transition-colors cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    {rowOff ? (
+                                      <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                    ) : (
+                                      <CheckSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                    )}
+                                    <span
+                                      className={`truncate ${
+                                        rowOff
+                                          ? 'line-through text-slate-400'
+                                          : 'text-slate-700 dark:text-slate-200 font-medium'
+                                      }`}
+                                    >
+                                      {row.evalInfo.label}
+                                      {row.evalInfo.isWip && (
+                                        <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
+                                          (پایه مشترک)
+                                        </span>
+                                      )}
                                     </span>
-                                    <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                                      {toPersianDigits(previewQty)} {row.evalInfo.consumptionUnit}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                                  </span>
+                                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                                    {formatWithCommas(previewQty)} {row.evalInfo.consumptionUnit}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
+            )}
           </>
         )}
       </div>

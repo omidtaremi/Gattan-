@@ -10,6 +10,7 @@ import type {
   Department,
   FormulaLaborMode,
   Item,
+  LinkedFormulaPriceBasis,
   MonthlyWorkdaySetting,
   PayrollItem,
   Personnel,
@@ -74,12 +75,15 @@ export function hasMultiStageConfig(formula?: ProductFormula | null): boolean {
 
 /**
  * Resolves a material key (accountId, id, or code) against items and WIP products in a single period.
+ * When `allowAnyProduct` is true (e.g. live-linked formula products), falls back to non-WIP products
+ * ONLY after checking all raw items and `isWip` products (100% backward compatible).
  */
 export function resolveFormulaMaterial(
   matKey: string,
   items: ReadonlyArray<Item>,
-  products: ReadonlyArray<Product>
-): { item?: Item; wip?: Product; isWip: boolean } {
+  products: ReadonlyArray<Product>,
+  options?: { allowAnyProduct?: boolean }
+): { item?: Item; wip?: Product; isWip: boolean; isLinkedProduct?: boolean } {
   if (!matKey) return { isWip: false };
   const norm = normalizeAccountingCode(matKey);
 
@@ -109,6 +113,21 @@ export function resolveFormulaMaterial(
     : undefined;
   if (wipByCode) return { wip: wipByCode, isWip: true };
 
+  if (options?.allowAnyProduct) {
+    const prodByAcc = norm
+      ? products.find((p) => p.accountId && normalizeAccountingCode(p.accountId) === norm)
+      : undefined;
+    if (prodByAcc) return { wip: prodByAcc, isWip: Boolean(prodByAcc.isWip), isLinkedProduct: true };
+
+    const prodById = products.find((p) => p.id === matKey);
+    if (prodById) return { wip: prodById, isWip: Boolean(prodById.isWip), isLinkedProduct: true };
+
+    const prodByCode = norm
+      ? products.find((p) => p.code && normalizeAccountingCode(p.code) === norm)
+      : undefined;
+    if (prodByCode) return { wip: prodByCode, isWip: Boolean(prodByCode.isWip), isLinkedProduct: true };
+  }
+
   return { isWip: false };
 }
 
@@ -133,10 +152,151 @@ export function findConversionForMaterial(
 export interface FormulaMaterialCostAndWeight {
   weightGrams: number;
   unitPrice: number;
+  /** Price per main purchase/product unit (1 kg for weight-based items, 1 unit for countable items). */
+  pricePerMainUnit: number;
+  mainUnitLabel: string;
   totalCost: number;
   consumptionUnit: string;
   isWip: boolean;
+  isLinkedProduct?: boolean;
+  linkedProductId?: string;
+  linkedPriceBasis?: LinkedFormulaPriceBasis;
   label: string;
+}
+
+export interface EvaluateFormulaItemOptions {
+  resolveRawPrice?: (rawItem: Item) => number;
+  /** Full COGS (materials + labor + overhead) per unit/kg by productId */
+  wipCostMap?: Record<string, number>;
+  /** Material-only unit cost per unit/kg by productId (used for default 'material_only') */
+  wipMaterialCostMap?: Record<string, number>;
+  /** Period formulas for recursive fallback evaluation of linked products/stages */
+  formulas?: ReadonlyArray<ProductFormula>;
+  /** Active periodId for resolving linked formulas */
+  periodId?: string;
+  /** Internal recursion guard against circular links */
+  visitedProductIds?: Set<string>;
+}
+
+function getMainUnitLabel(rawUnit: string): string {
+  const u = String(rawUnit || '').trim();
+  if (u === 'کیلویی' || u === 'کیلوگرم' || u === 'کیلو') return 'کیلو';
+  if (u === 'عددی' || u === 'عدد') return 'عدد';
+  return u || 'واحد';
+}
+
+/**
+ * Resolves the effective unit price per 1 kg (or 1 unit) of a linked product / WIP / stage
+ * under the chosen 3-tier price basis:
+ * - 'material_only' (default): pure raw material cost (zero labor/overhead)
+ * - 'full_cogs': material + labor + overhead (`wipCostMap`)
+ * - 'sale_price': active product `salePrice`
+ */
+export function resolveLinkedProductPricePerMainUnit(
+  linkedProd: Product,
+  basis: LinkedFormulaPriceBasis,
+  items: ReadonlyArray<Item>,
+  products: ReadonlyArray<Product>,
+  conversions: ReadonlyArray<UnitConversion>,
+  options?: EvaluateFormulaItemOptions,
+  sourceStageId?: string
+): number {
+  if (basis === 'sale_price') {
+    return Math.max(0, safeNum(linkedProd.salePrice));
+  }
+
+  const visited = options?.visitedProductIds ? new Set(options.visitedProductIds) : new Set<string>();
+  if (visited.has(linkedProd.id)) {
+    return 0;
+  }
+  visited.add(linkedProd.id);
+
+  // If a specific single stage is linked, compute its standalone cost when formulas are available
+  if (sourceStageId && options?.formulas && options.formulas.length > 0) {
+    const pId = options.periodId || linkedProd.periodId;
+    const srcFormula = findActiveFormulaForProduct(linkedProd, options.formulas, pId);
+    const srcStage = srcFormula?.stages?.find((s) => s.id === sourceStageId);
+    if (srcStage) {
+      const nextOpts: EvaluateFormulaItemOptions = { ...options, visitedProductIds: visited };
+      let stageMatCost = 0;
+      let stageWeightGrams = 0;
+      for (const sIng of srcStage.ingredients || []) {
+        const ev = evaluateFormulaItem(sIng, items, products, conversions, nextOpts);
+        stageMatCost += ev.totalCost;
+        stageWeightGrams += ev.weightGrams;
+      }
+      const isKg =
+        normalizeUnitText(linkedProd.unit) === 'کیلو' ||
+        normalizeUnitText(linkedProd.unit) === 'کیلوگرم' ||
+        normalizeUnitText(linkedProd.unit) === 'کیلویی';
+      const outWeight =
+        safeNum(srcStage.outputWeight) > 0
+          ? safeNum(srcStage.outputWeight)
+          : Math.max(0, stageWeightGrams - Math.max(0, safeNum(srcStage.scrapWeight)));
+      const matPerMainUnit = isKg
+        ? outWeight > 0
+          ? stageMatCost / (outWeight / 1000)
+          : 0
+        : safeNum(srcStage.outputQty) > 0
+          ? stageMatCost / safeNum(srcStage.outputQty)
+          : stageMatCost;
+
+      if (basis === 'material_only') {
+        return matPerMainUnit;
+      }
+      // For 'full_cogs' on a single-stage link: scale full COGS overhead/labor ratio from parent if known
+      const parentFull = options.wipCostMap?.[linkedProd.id];
+      const parentMat = options.wipMaterialCostMap?.[linkedProd.id];
+      if (parentFull !== undefined && parentMat !== undefined && parentFull >= parentMat) {
+        return matPerMainUnit + (parentFull - parentMat);
+      }
+      return matPerMainUnit;
+    }
+  }
+
+  if (basis === 'full_cogs') {
+    if (options?.wipCostMap && options.wipCostMap[linkedProd.id] !== undefined) {
+      return Math.max(0, safeNum(options.wipCostMap[linkedProd.id]));
+    }
+    return Math.max(0, safeNum(linkedProd.cogsPrice || linkedProd.purchaseCost || 0));
+  }
+
+  // Default: 'material_only'
+  if (options?.wipMaterialCostMap && options.wipMaterialCostMap[linkedProd.id] !== undefined) {
+    return Math.max(0, safeNum(options.wipMaterialCostMap[linkedProd.id]));
+  }
+  // Cycle guard: if caller explicitly zeroed out wipCostMap[id] to break a cycle, respect 0
+  if (options?.wipCostMap && options.wipCostMap[linkedProd.id] === 0 && linkedProd.isWip) {
+    return 0;
+  }
+  // Live recursive calculation from active source formula (pure material cost, NO labor)
+  if (options?.formulas && options.formulas.length > 0) {
+    const pId = options.periodId || linkedProd.periodId;
+    const srcFormula = findActiveFormulaForProduct(linkedProd, options.formulas, pId);
+    if (srcFormula) {
+      const subCalc = calculateMultiStageFormula({
+        formula: { ...srcFormula, laborAllocationMode: 'none' },
+        product: linkedProd,
+        items,
+        products,
+        conversions,
+        resolveRawPrice: options.resolveRawPrice,
+        wipCostMap: options.wipCostMap,
+        wipMaterialCostMap: options.wipMaterialCostMap,
+        formulas: options.formulas,
+        periodId: pId,
+        visitedProductIds: visited,
+      });
+      if (subCalc.unitMaterialCost > 0) {
+        return subCalc.unitMaterialCost;
+      }
+    }
+  }
+  // Fallback only if material cost map & formulas are unavailable
+  if (options?.wipCostMap && options.wipCostMap[linkedProd.id] !== undefined) {
+    return Math.max(0, safeNum(options.wipCostMap[linkedProd.id]));
+  }
+  return Math.max(0, safeNum(linkedProd.cogsPrice || linkedProd.purchaseCost || 0));
 }
 
 export function evaluateFormulaItem(
@@ -144,24 +304,71 @@ export function evaluateFormulaItem(
   items: ReadonlyArray<Item>,
   products: ReadonlyArray<Product>,
   conversions: ReadonlyArray<UnitConversion>,
-  options?: {
-    resolveRawPrice?: (rawItem: Item) => number;
-    wipCostMap?: Record<string, number>;
-  }
+  options?: EvaluateFormulaItemOptions
 ): FormulaMaterialCostAndWeight {
   const qty = safeNum(item.quantity);
+  const allowAny = Boolean(item.linkedPriceBasis || item.linkedSourceStageId);
+  const resolved = resolveFormulaMaterial(item.rawMaterialId, items, products, {
+    allowAnyProduct: allowAny || true,
+  });
+
   if (qty <= 0) {
+    const basis: LinkedFormulaPriceBasis = item.linkedPriceBasis || 'material_only';
+    if (resolved.item) {
+      const conv = findConversionForMaterial(item.rawMaterialId, conversions, resolved.item);
+      const profile = resolveItemCogsProfile(resolved.item, conv);
+      const purchasePrice = options?.resolveRawPrice
+        ? safeNum(options.resolveRawPrice(resolved.item))
+        : safeNum((resolved.item as any).effectivePrice ?? (resolved.item as any).unitPrice ?? (resolved.item as any).price ?? (resolved.item as any).purchasePrice ?? 0);
+      return {
+        weightGrams: 0,
+        unitPrice: 0,
+        pricePerMainUnit: purchasePrice * safeNum(profile.wasteMultiplier || 1),
+        mainUnitLabel: getMainUnitLabel(resolved.item.unit),
+        totalCost: 0,
+        consumptionUnit: profile.consumptionUnit || 'گرم',
+        isWip: false,
+        label: resolved.item.name || resolved.item.accountId || resolved.item.id,
+      };
+    }
+    if (resolved.wip) {
+      const isKg =
+        normalizeUnitText(resolved.wip.unit) === 'کیلو' ||
+        normalizeUnitText(resolved.wip.unit) === 'کیلوگرم' ||
+        normalizeUnitText(resolved.wip.unit) === 'کیلویی';
+      return {
+        weightGrams: 0,
+        unitPrice: 0,
+        pricePerMainUnit: resolveLinkedProductPricePerMainUnit(
+          resolved.wip,
+          basis,
+          items,
+          products,
+          conversions,
+          options,
+          item.linkedSourceStageId
+        ),
+        mainUnitLabel: isKg ? 'کیلو' : getMainUnitLabel(resolved.wip.unit),
+        totalCost: 0,
+        consumptionUnit: isKg ? 'گرم' : 'عدد',
+        isWip: true,
+        isLinkedProduct: Boolean(resolved.isLinkedProduct || item.linkedSourceStageId || item.linkedPriceBasis),
+        linkedProductId: resolved.wip.id,
+        linkedPriceBasis: basis,
+        label: resolved.wip.name || resolved.wip.accountId || resolved.wip.id,
+      };
+    }
     return {
       weightGrams: 0,
       unitPrice: 0,
+      pricePerMainUnit: 0,
+      mainUnitLabel: 'کیلو',
       totalCost: 0,
       consumptionUnit: 'گرم',
       isWip: false,
       label: item.rawMaterialId || '',
     };
   }
-
-  const resolved = resolveFormulaMaterial(item.rawMaterialId, items, products);
 
   if (resolved.item) {
     const raw = resolved.item;
@@ -171,14 +378,20 @@ export function evaluateFormulaItem(
     const effectivePurchasePrice = options?.resolveRawPrice
       ? safeNum(options.resolveRawPrice(raw))
       : safeNum((raw as any).effectivePrice ?? (raw as any).unitPrice ?? (raw as any).price ?? (raw as any).purchasePrice ?? 0);
-    const unitPrice = (effectivePurchasePrice / factor) * safeNum(profile.wasteMultiplier || 1);
+    const wasteMult = safeNum(profile.wasteMultiplier || 1);
+    const unitPrice = (effectivePurchasePrice / factor) * wasteMult;
+    const pricePerMainUnit = effectivePurchasePrice * wasteMult;
 
     let weightGrams = 0;
     if (!item.excludeFromBatchWeight) {
       const unitMult = getUnitWeightGrams(profile.consumptionUnit);
       if (unitMult !== null) {
         weightGrams = qty * unitMult;
-      } else if (normalizeUnitText(raw.unit) === 'کیلویی' || normalizeUnitText(raw.unit) === 'کیلو' || normalizeUnitText(raw.unit) === 'کیلوگرم') {
+      } else if (
+        normalizeUnitText(raw.unit) === 'کیلویی' ||
+        normalizeUnitText(raw.unit) === 'کیلو' ||
+        normalizeUnitText(raw.unit) === 'کیلوگرم'
+      ) {
         weightGrams = qty * (1000 / factor);
       }
     }
@@ -186,6 +399,8 @@ export function evaluateFormulaItem(
     return {
       weightGrams,
       unitPrice,
+      pricePerMainUnit,
+      mainUnitLabel: getMainUnitLabel(raw.unit),
       totalCost: qty * unitPrice,
       consumptionUnit: profile.consumptionUnit || 'گرم',
       isWip: false,
@@ -195,11 +410,20 @@ export function evaluateFormulaItem(
 
   if (resolved.wip) {
     const wip = resolved.wip;
-    const isKg = normalizeUnitText(wip.unit) === 'کیلو' || normalizeUnitText(wip.unit) === 'کیلوگرم' || normalizeUnitText(wip.unit) === 'کیلویی';
-    const wipBaseCost =
-      options?.wipCostMap && options.wipCostMap[wip.id] !== undefined
-        ? safeNum(options.wipCostMap[wip.id])
-        : safeNum(wip.cogsPrice || wip.purchaseCost || 0);
+    const basis: LinkedFormulaPriceBasis = item.linkedPriceBasis || 'material_only';
+    const isKg =
+      normalizeUnitText(wip.unit) === 'کیلو' ||
+      normalizeUnitText(wip.unit) === 'کیلوگرم' ||
+      normalizeUnitText(wip.unit) === 'کیلویی';
+    const wipBaseCost = resolveLinkedProductPricePerMainUnit(
+      wip,
+      basis,
+      items,
+      products,
+      conversions,
+      options,
+      item.linkedSourceStageId
+    );
     const factor = isKg ? 1000 : 1;
     const unitPrice = factor > 0 ? wipBaseCost / factor : 0;
 
@@ -215,16 +439,23 @@ export function evaluateFormulaItem(
     return {
       weightGrams,
       unitPrice,
+      pricePerMainUnit: wipBaseCost,
+      mainUnitLabel: isKg ? 'کیلو' : getMainUnitLabel(wip.unit),
       totalCost: qty * unitPrice,
       consumptionUnit: isKg ? 'گرم' : 'عدد',
       isWip: true,
+      isLinkedProduct: Boolean(resolved.isLinkedProduct || item.linkedSourceStageId || item.linkedPriceBasis),
+      linkedProductId: wip.id,
+      linkedPriceBasis: basis,
       label: wip.name || wip.accountId || wip.id,
     };
   }
 
   return {
-    weightGrams: item.excludeFromBatchWeight ? 0 : 0,
+    weightGrams: 0,
     unitPrice: 0,
+    pricePerMainUnit: 0,
+    mainUnitLabel: 'کیلو',
     totalCost: 0,
     consumptionUnit: 'گرم',
     isWip: false,
@@ -606,12 +837,23 @@ export interface MultiStageCalcInput {
   laborContext?: LaborRateContext;
   fallbackDepartmentId?: string;
   resolveRawPrice?: (rawItem: Item) => number;
+  /** Full COGS (materials + labor + overhead) per unit/kg by productId */
   wipCostMap?: Record<string, number>;
+  /** Material-only cost per unit/kg by productId (used for default 'material_only') */
+  wipMaterialCostMap?: Record<string, number>;
+  /** Period formulas for resolving live-linked products/stages recursively */
+  formulas?: ReadonlyArray<ProductFormula>;
+  /** Active periodId */
+  periodId?: string;
+  /** Internal cycle guard */
+  visitedProductIds?: Set<string>;
 }
 
 /**
  * Computes full stage-by-stage material, natural baking loss, scrap/damaged,
  * packaging (non-weight), and direct labor (finished goods only — WIP strictly 0 labor).
+ * Each stage is STANDALONE: `inputWeight` = this stage's ingredients only,
+ * `outputWeight` = this stage's healthy output only, and `finalOutputWeight` = sum of all stages' outputs.
  */
 export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiStageCogsResult {
   const {
@@ -624,11 +866,24 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
     fallbackDepartmentId,
     resolveRawPrice,
     wipCostMap,
+    wipMaterialCostMap,
+    formulas,
+    periodId,
+    visitedProductIds,
   } = input;
 
   const isWip = Boolean(product.isWip);
   const isUnitBased = normalizeUnitText(product.unit) === 'عدد';
-  const evalOpts = { resolveRawPrice, wipCostMap };
+  const nextVisited = visitedProductIds ? new Set(visitedProductIds) : new Set<string>();
+  nextVisited.add(product.id);
+  const evalOpts: EvaluateFormulaItemOptions = {
+    resolveRawPrice,
+    wipCostMap,
+    wipMaterialCostMap,
+    formulas,
+    periodId: periodId || product.periodId,
+    visitedProductIds: nextVisited,
+  };
 
   // Strict backward compatibility for legacy formulas without `stages`
   if (!hasMultiStageConfig(formula)) {
@@ -669,7 +924,8 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
 
   const stageResults: StageCalculationResult[] = [];
   const warnings: MultiStageCogsResult['warnings'] = [];
-  let prevOutputWeight = 0;
+  let totalOutputWeight = 0;
+  let totalStageOutputQty = 0;
   let prevAccumulatedCost = 0;
   let totalNaturalLossWeight = 0;
   let totalScrapWeight = 0;
@@ -685,7 +941,8 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
 
     const addedIngredientWeight = itemsBreakdown.reduce((s, b) => s + b.eval.weightGrams, 0);
     const addedMaterialCost = itemsBreakdown.reduce((s, b) => s + b.eval.totalCost, 0);
-    const inputWeight = prevOutputWeight + addedIngredientWeight;
+    // Standalone stage math: inputWeight is STRICTLY this stage's own added ingredients
+    const inputWeight = addedIngredientWeight;
     const scrapWeight = Math.max(0, safeNum(st.scrapWeight));
     const scrapQty = Math.max(0, safeNum(st.scrapQty));
 
@@ -732,7 +989,7 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
     stageResults.push({
       stageId: st.id,
       stageName: st.name || 'مرحله',
-      previousOutputWeight: prevOutputWeight,
+      previousOutputWeight: 0,
       addedIngredientWeight,
       inputWeight,
       outputWeight,
@@ -752,7 +1009,8 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
       itemsBreakdown,
     });
 
-    prevOutputWeight = outputWeight;
+    totalOutputWeight += outputWeight;
+    totalStageOutputQty += outputQty;
     prevAccumulatedCost = accumulatedMaterialCost;
     totalNaturalLossWeight += naturalLossWeight;
     totalScrapWeight += scrapWeight;
@@ -796,8 +1054,8 @@ export function calculateMultiStageFormula(input: MultiStageCalcInput): MultiSta
   }
 
   const lastStage = stageResults[stageResults.length - 1];
-  const finalOutputWeight = lastStage ? lastStage.outputWeight : 0;
-  const rawFinalOutputQty = lastStage ? lastStage.outputQty : 0;
+  const finalOutputWeight = totalOutputWeight;
+  const rawFinalOutputQty = lastStage && lastStage.outputQty > 0 ? lastStage.outputQty : totalStageOutputQty;
   const unitTargetWeightFallback =
     safeNum(formula.batchSpec?.targetWeight) > 0
       ? safeNum(formula.batchSpec?.targetWeight)
@@ -868,7 +1126,9 @@ export function syncFlatIngredientsFromStages(
     const qty = safeNum(item.quantity);
     if (!keyId || qty <= 0) return;
     const excluded = forceExclude || Boolean(item.excludeFromBatchWeight);
-    const mapKey = `${normalizeAccountingCode(keyId) || keyId}::${excluded ? 'ex' : 'wt'}`;
+    const basisPart = item.linkedPriceBasis || '';
+    const stagePart = item.linkedSourceStageId || '';
+    const mapKey = `${normalizeAccountingCode(keyId) || keyId}::${excluded ? 'ex' : 'wt'}::${basisPart}::${stagePart}`;
     const existing = merged.get(mapKey);
     if (existing) {
       existing.quantity = Number((existing.quantity + qty).toFixed(6));
@@ -877,6 +1137,8 @@ export function syncFlatIngredientsFromStages(
         rawMaterialId: keyId,
         quantity: Number(qty.toFixed(6)),
         ...(excluded ? { excludeFromBatchWeight: true } : {}),
+        ...(item.linkedPriceBasis ? { linkedPriceBasis: item.linkedPriceBasis } : {}),
+        ...(item.linkedSourceStageId ? { linkedSourceStageId: item.linkedSourceStageId } : {}),
       });
     }
   };
@@ -944,7 +1206,9 @@ export function detectWipCycle(
     return { hasCycle: false, cyclePath: [] };
   }
 
-  const candidateWip = resolveFormulaMaterial(candidateWipKey, [], periodProducts).wip;
+  const candidateWip = resolveFormulaMaterial(candidateWipKey, [], periodProducts, {
+    allowAnyProduct: true,
+  }).wip;
   if (!candidateWip) {
     // Also check if candidateWipKey literally matches target product
     if (
@@ -972,7 +1236,9 @@ export function detectWipCycle(
     if (!activeF) return null;
 
     for (const refKey of getReferencedWipKeysFromFormula(activeF)) {
-      const resolved = resolveFormulaMaterial(refKey, [], periodProducts).wip;
+      const resolved = resolveFormulaMaterial(refKey, [], periodProducts, {
+        allowAnyProduct: true,
+      }).wip;
       if (resolved) {
         const found = dfs(resolved, [...path, current.name]);
         if (found) return found;

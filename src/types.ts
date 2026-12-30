@@ -436,10 +436,16 @@ export interface UnitConversion {
   factor: number; // e.g. 1000 (1 kg = 1000g)
 }
 
+export type LinkedFormulaPriceBasis = 'material_only' | 'full_cogs' | 'sale_price';
+
 export interface ProductFormulaItem {
-  rawMaterialId: string; // کد معین حسابداری ماده اولیه یا کد حسابداری نیمه‌ساخته (یا شناسه در صورت نبود کد)
+  rawMaterialId: string; // کد معین حسابداری ماده اولیه یا کد حسابداری نیمه‌ساخته/محصول لینک‌شده (یا شناسه در صورت نبود کد)
   quantity: number; // مصرف بر اساس واحد مصرف
   excludeFromBatchWeight?: boolean; // عدم تأثیر وزنی در وزن بچ تولید (صرفاً ریالی، مانند لیبل یا بسته‌بندی)
+  /** مبنای قیمت‌گذاری محصول/فرمول لینک‌شده (پیش‌فرض: صرفاً قیمت مواد اولیه) */
+  linkedPriceBasis?: LinkedFormulaPriceBasis;
+  /** در صورت لینک فقط یک مرحله از فرمول محصول مبدأ، شناسه همان مرحله نگهداری می‌شود */
+  linkedSourceStageId?: string;
 }
 
 export interface DailyProductionSegment {

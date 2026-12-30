@@ -61,6 +61,7 @@ import {
   hasMultiStageConfig,
   partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
+  resolveFormulaMaterial,
   resolveWipTopologicalOrder,
   type LaborRateContext,
 } from '../utils/multiStageCogsEngine';
@@ -3102,6 +3103,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         conversions,
         laborContext: laborRateCtx,
         fallbackDepartmentId: pDeptId !== UNASSIGNED_DEPT_ID ? pDeptId : undefined,
+        formulas,
+        periodId: activePeriodId,
         resolveRawPrice: resolveEffectiveRawPrice,
       });
       if (msRes.totalPersonMinutes > 0 && msRes.unitLaborCost > 0) {
@@ -3368,11 +3371,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     });
 
-    // Solve WIP dependencies via exact Topological Sort (arbitrary depth > 3, stops cycles cleanly)
+    // Solve WIP & linked product dependencies via exact Topological Sort (arbitrary depth > 3, stops cycles cleanly)
     const topoOrder = resolveWipTopologicalOrder(
       products,
       (pid) => activeRecipeByProductId[pid],
-      (rawMatId) => resolveMaterialByKey(rawMatId).wip
+      (rawMatId) => resolveFormulaMaterial(rawMatId, rawItems, products, { allowAnyProduct: true }).wip
     );
 
     topoOrder.orderedProducts.forEach(p => {
@@ -3384,12 +3387,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       if (!isResaleDirect && hasFormula && recipe) {
         if (hasMultiStageConfig(recipe)) {
           const wipCostSnapshot: Record<string, number> = {};
+          const wipMaterialCostSnapshot: Record<string, number> = {};
           Object.keys(results).forEach(pid => {
             wipCostSnapshot[pid] = safeNum(results[pid].totalCOGSPrice);
+            wipMaterialCostSnapshot[pid] = safeNum(results[pid].materialCost);
           });
-          // Explicitly zero out cyclic WIPs so evaluateFormulaItem never falls back to stale wip.cogsPrice
+          // Explicitly zero out cyclic links so evaluateFormulaItem never falls back to stale cogsPrice
           topoOrder.cycleProductIds.forEach(cid => {
             wipCostSnapshot[cid] = 0;
+            wipMaterialCostSnapshot[cid] = 0;
           });
           const msRes = calculateMultiStageFormula({
             formula: recipe,
@@ -3398,6 +3404,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             products,
             conversions,
             wipCostMap: wipCostSnapshot,
+            wipMaterialCostMap: wipMaterialCostSnapshot,
+            formulas,
+            periodId: activePeriodId,
             resolveRawPrice: resolveEffectiveRawPrice,
           });
           ingredientsSum = Math.round(safeNum(msRes.unitMaterialCost));
@@ -3420,18 +3429,32 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               const effectivePrice = safeNum(resolveEffectiveRawPrice(raw));
               const unitPrice = factor > 0 ? (effectivePrice / factor) * profile.wasteMultiplier : 0;
               rawIngSum += ingQty * unitPrice * itemWasteMult;
-            } else if (resolved.wip) {
-              const wipProduct = resolved.wip;
-              // Guard cyclic WIP links cleanly: never read uncomputed/stale cyclic values
-              const isCycleRef = topoOrder.cycleProductIds.has(p.id) && topoOrder.cycleProductIds.has(wipProduct.id);
-              const wipCogs = isCycleRef
-                ? 0
-                : (results[wipProduct.id] !== undefined
-                    ? safeNum(results[wipProduct.id].totalCOGSPrice)
-                    : (hasFormulaByProductId[wipProduct.id] ? 0 : getPurchasedBaseCost(wipProduct)));
-              const factor = wipProduct.unit === 'کیلو' ? 1000 : 1;
-              const unitPrice = factor > 0 ? (wipCogs / factor) : 0;
-              rawIngSum += ingQty * unitPrice * itemWasteMult;
+            } else {
+              const linkedProduct =
+                resolved.wip ||
+                resolveFormulaMaterial(ing.rawMaterialId, rawItems, products, { allowAnyProduct: true }).wip;
+              if (linkedProduct) {
+                // Guard cyclic links cleanly: never read uncomputed/stale cyclic values
+                const isCycleRef = topoOrder.cycleProductIds.has(p.id) && topoOrder.cycleProductIds.has(linkedProduct.id);
+                const basis = ing.linkedPriceBasis || (linkedProduct.isWip ? 'full_cogs' : 'material_only');
+                let linkedBaseCost = 0;
+                if (isCycleRef) {
+                  linkedBaseCost = 0;
+                } else if (basis === 'sale_price') {
+                  linkedBaseCost = safeNum(linkedProduct.salePrice);
+                } else if (basis === 'material_only') {
+                  linkedBaseCost = results[linkedProduct.id] !== undefined
+                    ? safeNum(results[linkedProduct.id].materialCost)
+                    : (hasFormulaByProductId[linkedProduct.id] ? 0 : getPurchasedBaseCost(linkedProduct));
+                } else {
+                  linkedBaseCost = results[linkedProduct.id] !== undefined
+                    ? safeNum(results[linkedProduct.id].totalCOGSPrice)
+                    : (hasFormulaByProductId[linkedProduct.id] ? 0 : getPurchasedBaseCost(linkedProduct));
+                }
+                const factor = linkedProduct.unit === 'کیلو' ? 1000 : 1;
+                const unitPrice = factor > 0 ? (linkedBaseCost / factor) : 0;
+                rawIngSum += ingQty * unitPrice * itemWasteMult;
+              }
             }
           });
           ingredientsSum = Math.round(safeNum(rawIngSum * legacyResolved.scaleFactor));
@@ -3467,7 +3490,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     const topoCheck = resolveWipTopologicalOrder(
       products,
       (pid) => activeRecipeMap[pid],
-      (rawMatId) => resolveMaterialByKey(rawMatId).wip
+      (rawMatId) => resolveFormulaMaterial(rawMatId, rawItems, products, { allowAnyProduct: true }).wip
     );
 
     const missingWeightByDept: Record<string, Product[]> = {};
@@ -8111,6 +8134,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     wipCostMap: Object.fromEntries(
                                       Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { totalCOGSPrice: number }).totalCOGSPrice])
                                     ),
+                                    wipMaterialCostMap: Object.fromEntries(
+                                      Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { materialCost: number }).materialCost])
+                                    ),
+                                    formulas,
+                                    periodId: activePeriodId,
                                     resolveRawPrice: resolveEffectiveRawPrice,
                                   });
                                   const isUnitProd = selectedProductData.unit === 'عدد';
@@ -12332,6 +12360,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         resolveRawPrice={resolveEffectiveRawPrice}
         wipCostMap={Object.fromEntries(
           Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { totalCOGSPrice: number }).totalCOGSPrice])
+        )}
+        wipMaterialCostMap={Object.fromEntries(
+          Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => [pid, (v as { materialCost: number }).materialCost])
         )}
         estimatedPoolByProductId={Object.fromEntries(
           Object.entries(fullCalculatedCOGSMap).map(([pid, v]) => {

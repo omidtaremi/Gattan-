@@ -26,12 +26,16 @@ import {
   Scale,
   Users,
   Edit,
+  ChevronDown,
+  ChevronLeft,
+  Link2,
 } from 'lucide-react';
 import type {
   AppDatabase,
   Department,
   FormulaLaborMode,
   Item,
+  LinkedFormulaPriceBasis,
   Product,
   ProductCategory,
   ProductFormula,
@@ -47,6 +51,7 @@ import { nextSimpleId } from '../../utils/simpleId';
 import {
   buildBatchAndTargetFormulaData,
   calculateMultiStageFormula,
+  evaluateFormulaItem,
   findConversionForMaterial,
   hasMultiStageConfig,
   resolveFormulaMaterial,
@@ -76,7 +81,10 @@ export interface WorkshopMultiStageFormulaModalProps {
   defaultYear?: number;
   defaultMonth?: number;
   resolveRawPrice?: (rawItem: Item) => number;
+  /** Full COGS (materials + labor + overhead) per unit/kg by productId */
   wipCostMap?: Record<string, number>;
+  /** Pure material-only cost per unit/kg by productId (default for linked products) */
+  wipMaterialCostMap?: Record<string, number>;
   /** Estimated monthly shared labor and overhead per product unit (1 kg or 1 unit) from CogsManagement. */
   estimatedPoolByProductId?: Record<string, { sharedLabor: number; overheadCost: number }>;
   /** Opens the quick inline item & calibration editor modal in CogsManagement. */
@@ -111,6 +119,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   defaultMonth,
   resolveRawPrice,
   wipCostMap,
+  wipMaterialCostMap,
   estimatedPoolByProductId,
   onQuickEditItem,
   onUpdateDb,
@@ -167,6 +176,17 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
 
   // Copy modal state
   const [copyModalTargetStageId, setCopyModalTargetStageId] = useState<string | null>(null);
+  // Expand/collapse state for read-only linked formula trees (UI-only)
+  const [expandedTreeKeys, setExpandedTreeKeys] = useState<Set<string>>(new Set());
+
+  const toggleTreeExpanded = (rowKey: string) => {
+    setExpandedTreeKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
 
   const selectedProduct = useMemo(
     () => periodProducts.find((p) => p.id === targetProductId),
@@ -196,14 +216,6 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       })),
     [periodProducts]
   );
-
-  const formatUnitPriceDisplay = (price: number): string => {
-    if (!Number.isFinite(price) || price <= 0) return '۰';
-    if (price >= 100 || Number.isInteger(price)) {
-      return formatWithCommas(Math.round(price));
-    }
-    return formatWithCommas(Number(price.toFixed(price < 10 ? 2 : 1)));
-  };
 
   interface WorkshopMaterialMeta {
     key: string;
@@ -274,9 +286,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
         const consumptionUnit = isKg ? 'گرم' : 'عدد';
         const factor = isKg ? 1000 : 1;
         const purchasePrice =
-          wipCostMap && wipCostMap[w.id] !== undefined
-            ? Number(wipCostMap[w.id] || 0)
-            : Number(w.cogsPrice || w.purchaseCost || 0);
+          wipMaterialCostMap && wipMaterialCostMap[w.id] !== undefined
+            ? Number(wipMaterialCostMap[w.id] || 0)
+            : wipCostMap && wipCostMap[w.id] !== undefined
+              ? Number(wipCostMap[w.id] || 0)
+              : Number(w.cogsPrice || w.purchaseCost || 0);
         const unitPricePerConsumption = factor > 0 ? purchasePrice / factor : 0;
 
         metaMap[key] = {
@@ -307,12 +321,14 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       materialOptions: [...wipOpts, ...rawOpts],
       materialMetaByKey: metaMap,
     };
-  }, [periodItems, periodProducts, periodConversions, targetProductId, resolveRawPrice, wipCostMap]);
+  }, [periodItems, periodProducts, periodConversions, targetProductId, resolveRawPrice, wipCostMap, wipMaterialCostMap]);
 
   const resolveWorkshopMaterialMeta = (matKey: string): WorkshopMaterialMeta | undefined => {
     if (!matKey) return undefined;
     if (materialMetaByKey[matKey]) return materialMetaByKey[matKey];
-    const resolved = resolveFormulaMaterial(matKey, periodItems, periodProducts);
+    const resolved = resolveFormulaMaterial(matKey, periodItems, periodProducts, {
+      allowAnyProduct: true,
+    });
     if (resolved.item) {
       const it = resolved.item;
       const conv = findConversionForMaterial(matKey, periodConversions, it);
@@ -344,9 +360,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       const unitLabel = isKg ? 'کیلو' : w.unit;
       const factor = isKg ? 1000 : 1;
       const purchasePrice =
-        wipCostMap && wipCostMap[w.id] !== undefined
-          ? Number(wipCostMap[w.id] || 0)
-          : Number(w.cogsPrice || w.purchaseCost || 0);
+        wipMaterialCostMap && wipMaterialCostMap[w.id] !== undefined
+          ? Number(wipMaterialCostMap[w.id] || 0)
+          : wipCostMap && wipCostMap[w.id] !== undefined
+            ? Number(wipCostMap[w.id] || 0)
+            : Number(w.cogsPrice || w.purchaseCost || 0);
       return {
         key: matKey,
         isWip: true,
@@ -635,6 +653,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       fallbackDepartmentId: targetDeptId,
       resolveRawPrice,
       wipCostMap,
+      wipMaterialCostMap,
+      formulas: periodFormulas,
+      periodId: activePeriodId,
     });
   }, [
     selectedProduct,
@@ -648,11 +669,13 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     productMinutes,
     periodItems,
     periodProducts,
+    periodFormulas,
     periodConversions,
     laborContext,
     targetDeptId,
     resolveRawPrice,
     wipCostMap,
+    wipMaterialCostMap,
   ]);
 
   // Live batch vs target-weight scaling metadata
@@ -782,23 +805,193 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     copiedPackagingItems: ProductFormulaItem[];
     sourceProductName: string;
     copiedStageName?: string;
+    isLiveLinked?: boolean;
   }) => {
     if (!copyModalTargetStageId) return;
+    const targetStageId = copyModalTargetStageId;
+    const currentStage = stages.find((s) => s.id === targetStageId);
+    const startIdx = currentStage?.ingredients?.length || 0;
+
     setStages((prev) =>
       prev.map((s) =>
-        s.id === copyModalTargetStageId
+        s.id === targetStageId
           ? { ...s, ingredients: [...(s.ingredients || []), ...res.copiedItems] }
           : s
       )
     );
+    if (res.isLiveLinked && res.copiedItems.length > 0) {
+      setExpandedTreeKeys((prev) => {
+        const next = new Set(prev);
+        res.copiedItems.forEach((_, idx) => {
+          next.add(`${targetStageId}::${startIdx + idx}`);
+        });
+        return next;
+      });
+    }
     if (res.copiedPackagingItems.length > 0) {
       setPackagingItems((prev) => [...prev, ...res.copiedPackagingItems]);
       setShowPackaging(true);
     }
     feedback.success(
-      `${toPersianDigits(res.copiedItems.length)} قلم از «${res.sourceProductName}»${
-        res.copiedStageName ? ` (${res.copiedStageName})` : ''
-      } اضافه شد.`
+      res.isLiveLinked
+        ? `«${res.sourceProductName}»${res.copiedStageName ? ` (${res.copiedStageName})` : ''} به‌صورت لینک زنده و درختی اضافه شد.`
+        : `${toPersianDigits(res.copiedItems.length)} قلم از «${res.sourceProductName}»${
+            res.copiedStageName ? ` (${res.copiedStageName})` : ''
+          } اضافه شد.`
+    );
+  };
+
+  // Recursive read-only tree renderer for live-linked products/formulas
+  const renderLinkedFormulaTree = (
+    linkedProduct: Product,
+    quantity: number,
+    sourceStageId?: string,
+    depth = 0,
+    visited: Set<string> = new Set()
+  ): React.ReactNode => {
+    if (depth > 4 || visited.has(linkedProduct.id)) {
+      return (
+        <div className="text-[10px] text-amber-600 dark:text-amber-400 font-bold py-1">
+          {visited.has(linkedProduct.id) ? 'حلقه وابستگی شناسایی شد' : 'حداکثر عمق نمایش درختی'}
+        </div>
+      );
+    }
+    const activeF =
+      periodFormulas.find((f) => doesFormulaMatchProduct(f.productId, linkedProduct) && f.isActive) ||
+      periodFormulas.find((f) => doesFormulaMatchProduct(f.productId, linkedProduct));
+    if (!activeF) {
+      return (
+        <div className="text-[10px] text-slate-500 dark:text-slate-400 py-1">
+          برای «{linkedProduct.name}» فرمول فعالی در این دوره ثبت نشده است.
+        </div>
+      );
+    }
+
+    const nextVisited = new Set(visited);
+    nextVisited.add(linkedProduct.id);
+    const evalOpts = {
+      resolveRawPrice,
+      wipCostMap,
+      wipMaterialCostMap,
+      formulas: periodFormulas,
+      periodId: activePeriodId,
+      visitedProductIds: nextVisited,
+    };
+
+    const isMulti = hasMultiStageConfig(activeF);
+    const treeStages = isMulti
+      ? sourceStageId
+        ? (activeF.stages || []).filter((s) => s.id === sourceStageId)
+        : activeF.stages || []
+      : [{ id: 'flat', name: activeF.name || 'مواد فرمول', ingredients: activeF.ingredients || [], outputWeight: activeF.batchSpec?.outputWeight }];
+
+    const isSrcUnit = String(linkedProduct.unit || '').trim() === 'عدد';
+    const srcRefWeightOrQty = (() => {
+      if (isMulti) {
+        const sumOut = treeStages.reduce((sum, st) => {
+          if (st.outputWeight && st.outputWeight > 0) return sum + st.outputWeight;
+          const wSum = (st.ingredients || []).reduce(
+            (ws, it) => ws + evaluateFormulaItem(it, periodItems, periodProducts, periodConversions, evalOpts).weightGrams,
+            0
+          );
+          return sum + Math.max(0, wSum - Math.max(0, st.scrapWeight || 0));
+        }, 0);
+        if (isSrcUnit) {
+          const lastQ = treeStages[treeStages.length - 1]?.outputQty || 0;
+          if (lastQ > 0) return lastQ;
+        }
+        return sumOut > 0 ? sumOut : isSrcUnit ? 1 : 1000;
+      }
+      if (isSrcUnit) return 1;
+      if (activeF.batchSpec?.outputWeight && activeF.batchSpec.outputWeight > 0) {
+        return activeF.batchSpec.outputWeight;
+      }
+      if (activeF.batchSpec?.targetWeight && activeF.batchSpec.targetWeight > 0) {
+        return activeF.batchSpec.targetWeight;
+      }
+      const flatW = (activeF.ingredients || []).reduce(
+        (ws, it) => ws + evaluateFormulaItem(it, periodItems, periodProducts, periodConversions, evalOpts).weightGrams,
+        0
+      );
+      return flatW > 0 ? flatW : 1000;
+    })();
+
+    const scaleRatio = srcRefWeightOrQty > 0 && quantity > 0 ? quantity / srcRefWeightOrQty : 1;
+
+    return (
+      <div className="space-y-1.5 pr-3 border-r-2 border-indigo-300/80 dark:border-indigo-700/80">
+        {treeStages.map((tStage) => (
+          <div key={tStage.id} className="space-y-1">
+            {isMulti && treeStages.length > 0 && (
+              <div className="text-[10.5px] font-black text-indigo-800 dark:text-indigo-200 flex items-center gap-1.5">
+                <span>مرحله: {tStage.name}</span>
+                {tStage.outputWeight && tStage.outputWeight > 0 && (
+                  <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                    (خروجی مبدأ: {formatWithCommas(Math.round(tStage.outputWeight))} گرم)
+                  </span>
+                )}
+              </div>
+            )}
+            {(tStage.ingredients || []).length === 0 ? (
+              <div className="text-[10px] text-slate-400 pr-2">بدون ماده اولیه ثبت‌شده</div>
+            ) : (
+              <div className="space-y-0.5 pr-2">
+                {(tStage.ingredients || []).map((subIng, subIdx) => {
+                  const subEval = evaluateFormulaItem(
+                    subIng,
+                    periodItems,
+                    periodProducts,
+                    periodConversions,
+                    evalOpts
+                  );
+                  const scaledQty = Number((subIng.quantity * scaleRatio).toFixed(2));
+                  const scaledCost = Math.round(subEval.totalCost * scaleRatio);
+                  const nestedProd = subEval.linkedProductId
+                    ? periodProducts.find((p) => p.id === subEval.linkedProductId)
+                    : undefined;
+                  return (
+                    <div key={`${tStage.id}-${subIdx}`} className="space-y-0.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] py-0.5 px-2 rounded bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 tabular-nums">
+                        <span className="font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 min-w-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 dark:bg-indigo-500 shrink-0" />
+                          <span className="truncate">{subEval.label || subIng.rawMaterialId}</span>
+                          {nestedProd && (
+                            <span className="text-[9.5px] text-indigo-600 dark:text-indigo-400 font-bold shrink-0">
+                              (لینک زنده)
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-3 shrink-0 text-[10.5px]">
+                          <span className="font-bold text-slate-700 dark:text-slate-300">
+                            {formatWithCommas(scaledQty)} {subEval.consumptionUnit}
+                          </span>
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                            {formatWithCommas(Math.round(subEval.pricePerMainUnit))} ریال / {subEval.mainUnitLabel}
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400 font-bold min-w-[68px] text-left">
+                            {formatWithCommas(scaledCost)} ریال
+                          </span>
+                        </div>
+                      </div>
+                      {nestedProd && depth < 3 && (
+                        <div className="pr-3 pt-0.5">
+                          {renderLinkedFormulaTree(
+                            nestedProd,
+                            scaledQty,
+                            subIng.linkedSourceStageId,
+                            depth + 1,
+                            nextVisited
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
     );
   };
 
@@ -1154,100 +1347,229 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                         </div>
                       </div>
 
-                      {/* Ingredients list */}
+                      {/* Ingredients list (reordered: Name | Quantity | Unit Price kg/unit only | Cost | Actions + Read-only Live Tree) */}
                       {(stage.ingredients || []).length > 0 && (
                         <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
                           <table className="w-full text-xs">
                             <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
                               <tr>
-                                <th className="py-1.5 px-2 text-right font-bold">ماده اولیه / پایه مشترک</th>
-                                <th className="py-1.5 px-2 text-center font-bold w-32">قیمت واحد (ریال)</th>
-                                <th className="py-1.5 px-2 text-center font-bold w-28">مقدار</th>
-                                <th className="py-1.5 px-2 text-left font-bold w-28">هزینه (ریال)</th>
-                                <th className="py-1.5 px-2 w-16 text-center font-bold">عملیات</th>
+                                <th className="py-2 px-2.5 text-right font-bold min-w-[190px]">
+                                  ماده اولیه / محصول لینک‌شده
+                                </th>
+                                <th className="py-2 px-2 text-center font-bold w-44">مقدار</th>
+                                <th className="py-2 px-2 text-center font-bold w-36">قیمت واحد (کیلو / عدد)</th>
+                                <th className="py-2 px-2 text-left font-bold w-32">مبلغ مصرف (ریال)</th>
+                                <th className="py-2 px-2 w-16 text-center font-bold">عملیات</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
                               {(stage.ingredients || []).map((ing, iIdx) => {
+                                const rowKey = `${stage.id}::${iIdx}`;
                                 const info = stageCalc?.itemsBreakdown[iIdx]?.eval;
                                 const matMeta = resolveWorkshopMaterialMeta(ing.rawMaterialId);
-                                const purchaseUnitLabel = matMeta?.unitLabel || 'کیلو';
-                                const consumptionUnitLabel = info?.consumptionUnit || matMeta?.consumptionUnit || 'گرم';
-                                const effectivePurchasePrice = matMeta?.purchasePrice || 0;
+                                const linkedProd =
+                                  info?.linkedProductId
+                                    ? periodProducts.find((p) => p.id === info.linkedProductId)
+                                    : matMeta?.wipProduct;
+                                const isLinkedRow = Boolean(
+                                  linkedProd ||
+                                    info?.isWip ||
+                                    info?.isLinkedProduct ||
+                                    ing.linkedPriceBasis ||
+                                    ing.linkedSourceStageId
+                                );
+                                const isExpanded = isLinkedRow && expandedTreeKeys.has(rowKey);
+                                const activeBasis: LinkedFormulaPriceBasis =
+                                  ing.linkedPriceBasis || 'material_only';
+                                const displayUnitLabel =
+                                  info?.mainUnitLabel || matMeta?.unitLabel || 'کیلو';
+                                const consumptionUnitLabel =
+                                  info?.consumptionUnit || matMeta?.consumptionUnit || 'گرم';
+                                const displayMainUnitPrice =
+                                  info?.pricePerMainUnit && info.pricePerMainUnit > 0
+                                    ? info.pricePerMainUnit
+                                    : matMeta?.purchasePrice || 0;
+                                const linkedStageLabel =
+                                  linkedProd && ing.linkedSourceStageId
+                                    ? periodFormulas
+                                        .find(
+                                          (f) =>
+                                            doesFormulaMatchProduct(f.productId, linkedProd) && f.isActive
+                                        )
+                                        ?.stages?.find((s) => s.id === ing.linkedSourceStageId)?.name
+                                    : undefined;
+
                                 return (
-                                  <tr key={`${stage.id}-${iIdx}`}>
-                                    <td className="py-1.5 px-2 font-medium text-slate-800 dark:text-slate-100">
-                                      <div>
-                                        {info?.label || ing.rawMaterialId}
-                                        {info?.isWip && (
-                                          <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                                            (پایه مشترک)
-                                          </span>
-                                        )}
-                                      </div>
-                                    </td>
-                                    <td className="py-1.5 px-2 text-center">
-                                      <div className="font-bold text-emerald-700 dark:text-emerald-400">
-                                        {formatWithCommas(Math.round(effectivePurchasePrice))}{' '}
-                                        <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
-                                          / {purchaseUnitLabel}
-                                        </span>
-                                      </div>
-                                      {consumptionUnitLabel !== purchaseUnitLabel && (info?.unitPrice || 0) > 0 && (
-                                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                          {formatUnitPriceDisplay(info?.unitPrice || 0)} ریال / {consumptionUnitLabel}
+                                  <React.Fragment key={rowKey}>
+                                    <tr
+                                      className={
+                                        isLinkedRow
+                                          ? 'bg-indigo-50/40 dark:bg-indigo-950/20'
+                                          : undefined
+                                      }
+                                    >
+                                      <td className="py-2 px-2.5 font-medium text-slate-800 dark:text-slate-100">
+                                        <div className="space-y-1.5">
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            {isLinkedRow && (
+                                              <button
+                                                type="button"
+                                                onClick={() => toggleTreeExpanded(rowKey)}
+                                                title={
+                                                  isExpanded
+                                                    ? 'بستن جزئیات درختی'
+                                                    : 'نمایش درختی فرمول'
+                                                }
+                                                className="w-5 h-5 rounded-md bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 inline-flex items-center justify-center shrink-0 hover:bg-indigo-200 dark:hover:bg-indigo-800 transition-colors cursor-pointer"
+                                              >
+                                                {isExpanded ? (
+                                                  <ChevronDown className="w-3.5 h-3.5" />
+                                                ) : (
+                                                  <ChevronLeft className="w-3.5 h-3.5" />
+                                                )}
+                                              </button>
+                                            )}
+                                            <span className="font-bold">
+                                              {info?.label || ing.rawMaterialId}
+                                            </span>
+                                            {isLinkedRow && (
+                                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-100/90 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 text-[9.5px] font-bold">
+                                                <Link2 className="w-2.5 h-2.5" />
+                                                <span>
+                                                  {linkedStageLabel
+                                                    ? `لینک مرحله: ${linkedStageLabel}`
+                                                    : 'لینک زنده درختی'}
+                                                </span>
+                                              </span>
+                                            )}
+                                          </div>
+                                          {isLinkedRow && (
+                                            <div className="flex items-center gap-1.5 pr-6">
+                                              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                                مبنای قیمت:
+                                              </span>
+                                              <select
+                                                disabled={isPeriodLocked}
+                                                value={activeBasis}
+                                                onChange={(e) => {
+                                                  const nextBasis = e.target
+                                                    .value as LinkedFormulaPriceBasis;
+                                                  const next = [...(stage.ingredients || [])];
+                                                  next[iIdx] = {
+                                                    ...next[iIdx],
+                                                    linkedPriceBasis: nextBasis,
+                                                  };
+                                                  updateStage(stage.id, { ingredients: next });
+                                                }}
+                                                className="h-7 px-2 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-[10.5px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer disabled:opacity-50"
+                                              >
+                                                <option value="material_only">
+                                                  صرفاً مواد اولیه
+                                                </option>
+                                                <option value="full_cogs">
+                                                  مواد + حقوق و سربار
+                                                </option>
+                                                <option value="sale_price">
+                                                  قیمت فروش محصول
+                                                </option>
+                                              </select>
+                                            </div>
+                                          )}
                                         </div>
-                                      )}
-                                    </td>
-                                    <td className="py-1.5 px-2 text-center">
-                                      <div className="inline-flex items-center gap-1">
-                                        <input
-                                          type="number"
-                                          min="0"
-                                          step="0.1"
-                                          value={ing.quantity}
-                                          onChange={(e) => {
-                                            const next = [...(stage.ingredients || [])];
-                                            next[iIdx] = {
-                                              ...next[iIdx],
-                                              quantity: Number(e.target.value) || 0,
-                                            };
-                                            updateStage(stage.id, { ingredients: next });
-                                          }}
-                                          className="w-16 h-7 px-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center text-xs"
-                                        />
-                                        <span className="text-[10px] text-slate-500">
-                                          {consumptionUnitLabel}
-                                        </span>
-                                      </div>
-                                    </td>
-                                    <td className="py-1.5 px-2 text-left font-bold text-slate-700 dark:text-slate-200">
-                                      {formatWithCommas(Math.round(info?.totalCost || 0))}
-                                    </td>
-                                    <td className="py-1.5 px-1 text-center">
-                                      <div className="inline-flex items-center justify-center gap-1">
-                                        {!matMeta?.isWip && matMeta?.rawItem && onQuickEditItem && (
+                                      </td>
+
+                                      {/* 2. Quantity (larger input so full number is clearly visible) */}
+                                      <td className="py-2 px-2 text-center">
+                                        <div className="inline-flex items-center gap-1.5">
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            step="any"
+                                            value={ing.quantity}
+                                            onChange={(e) => {
+                                              const next = [...(stage.ingredients || [])];
+                                              next[iIdx] = {
+                                                ...next[iIdx],
+                                                quantity: Number(e.target.value) || 0,
+                                              };
+                                              updateStage(stage.id, { ingredients: next });
+                                            }}
+                                            className="w-28 sm:w-32 h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-center text-sm font-black text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+                                          />
+                                          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                            {consumptionUnitLabel}
+                                          </span>
+                                        </div>
+                                      </td>
+
+                                      {/* 3. Unit Price (ONLY per kg for weighted items, per unit for countable items — NO per-gram line) */}
+                                      <td className="py-2 px-2 text-center whitespace-nowrap">
+                                        <div className="font-bold text-emerald-700 dark:text-emerald-400 text-xs">
+                                          {formatWithCommas(Math.round(displayMainUnitPrice))}{' '}
+                                          <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                            / {displayUnitLabel}
+                                          </span>
+                                        </div>
+                                      </td>
+
+                                      {/* 4. Line Consumption Cost */}
+                                      <td className="py-2 px-2 text-left font-black text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                                        {formatWithCommas(Math.round(info?.totalCost || 0))}
+                                      </td>
+
+                                      {/* 5. Actions */}
+                                      <td className="py-2 px-1 text-center">
+                                        <div className="inline-flex items-center justify-center gap-1">
+                                          {!isLinkedRow &&
+                                            !matMeta?.isWip &&
+                                            matMeta?.rawItem &&
+                                            onQuickEditItem && (
+                                              <button
+                                                type="button"
+                                                disabled={isPeriodLocked}
+                                                onClick={() => onQuickEditItem(matMeta.rawItem!)}
+                                                title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+                                                className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                              >
+                                                <Edit className="w-3.5 h-3.5" />
+                                              </button>
+                                            )}
                                           <button
                                             type="button"
-                                            disabled={isPeriodLocked}
-                                            onClick={() => onQuickEditItem(matMeta.rawItem!)}
-                                            title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
-                                            className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                            onClick={() => removeIngredientFromStage(stage.id, iIdx)}
+                                            title="حذف از مرحله"
+                                            className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
                                           >
-                                            <Edit className="w-3.5 h-3.5" />
+                                            <Trash2 className="w-3.5 h-3.5" />
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          onClick={() => removeIngredientFromStage(stage.id, iIdx)}
-                                          title="حذف از مرحله"
-                                          className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                                        >
-                                          <Trash2 className="w-3.5 h-3.5" />
-                                        </button>
-                                      </div>
-                                    </td>
-                                  </tr>
+                                        </div>
+                                      </td>
+                                    </tr>
+
+                                    {/* Read-only live sub-formula tree row */}
+                                    {isLinkedRow && isExpanded && linkedProd && (
+                                      <tr className="bg-indigo-50/25 dark:bg-slate-950/50">
+                                        <td colSpan={5} className="px-3 py-2.5">
+                                          <div className="space-y-1.5">
+                                            <div className="flex items-center justify-between text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                                              <span>
+                                                زیرفرمول زنده «{linkedProd.name}» (فقط‌خواندنی · مقیاس‌شده برای{' '}
+                                                {formatWithCommas(ing.quantity)} {consumptionUnitLabel})
+                                              </span>
+                                              <span className="text-slate-500 dark:text-slate-400 font-normal">
+                                                تغییرات از فرمول مبدأ خودکار اعمال می‌شود
+                                              </span>
+                                            </div>
+                                            {renderLinkedFormulaTree(
+                                              linkedProd,
+                                              ing.quantity,
+                                              ing.linkedSourceStageId
+                                            )}
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </React.Fragment>
                                 );
                               })}
                             </tbody>
@@ -1262,7 +1584,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                           const draftMeta = resolveWorkshopMaterialMeta(draftMatKey);
                           return (
                             <>
-                              <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_auto] gap-2 items-center">
+                              <div className="grid grid-cols-1 sm:grid-cols-[1fr_155px_auto] gap-2 items-center">
                                 <SearchableSelect
                                   options={materialOptions}
                                   value={draftMatKey}
@@ -1273,7 +1595,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                 <input
                                   type="number"
                                   min="0"
-                                  step="0.1"
+                                  step="any"
                                   placeholder={`مقدار (${draftMeta?.consumptionUnit || 'گرم'})`}
                                   value={draftQtyByStage[stage.id] || ''}
                                   onChange={(e) => setDraftQtyByStage((p) => ({ ...p, [stage.id]: e.target.value }))}
@@ -1283,7 +1605,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                       addIngredientToStage(stage.id);
                                     }
                                   }}
-                                  className="h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-center tabular-nums"
+                                  className="h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-bold text-center tabular-nums"
                                 />
                                 <ErpButton
                                   variant="secondary"
@@ -1300,18 +1622,19 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                         })()}
                       </div>
 
-                      {/* Output weight / qty row (matches printed workshop form!) */}
+                      {/* Output weight / qty row (STRICTLY standalone for this stage) */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
                         <div>
                           <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                            وزن واقعی سالم پس از فر / این مرحله (گرم)
+                            وزن واقعی سالم پس از فر / این مرحله (گرم) — فقط همین مرحله
                           </label>
                           <input
                             type="number"
                             min="0"
+                            step="any"
                             placeholder={
-                              stageCalc && stageCalc.inputWeight > 0
-                                ? `ورودی: ${Math.round(stageCalc.inputWeight)} گرم`
+                              stageCalc && stageCalc.addedIngredientWeight > 0
+                                ? `ورودی این مرحله: ${Math.round(stageCalc.addedIngredientWeight)} گرم`
                                 : 'مثلاً 850'
                             }
                             value={stage.outputWeight ?? ''}
@@ -1455,9 +1778,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                           stage.outputWeight > 0 &&
                           stageCalc.inputWeight > 0 &&
                           stage.outputWeight > stageCalc.inputWeight;
-                        const accumCostPerKg =
+                        const stageCostPerKg =
                           stageCalc.outputWeight > 0
-                            ? stageCalc.accumulatedMaterialCost / (stageCalc.outputWeight / 1000)
+                            ? stageCalc.addedMaterialCost / (stageCalc.outputWeight / 1000)
                             : 0;
                         return (
                           <div className="space-y-1.5 pt-2 border-t border-dashed border-slate-200 dark:border-slate-700">
@@ -1465,13 +1788,13 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                               <div className="p-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 text-[11px] font-bold flex items-center gap-1.5">
                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                                 <span>
-                                  وزن خروجی ({formatWithCommas(Math.round(stage.outputWeight || 0))} گرم) بیشتر از وزن ورودی ({formatWithCommas(Math.round(stageCalc.inputWeight))} گرم) است؛ لطفاً مقادیر را بررسی کنید.
+                                  وزن خروجی ({formatWithCommas(Math.round(stage.outputWeight || 0))} گرم) بیشتر از وزن ورودی همین مرحله ({formatWithCommas(Math.round(stageCalc.inputWeight))} گرم) است؛ لطفاً مقادیر را بررسی کنید.
                                 </span>
                               </div>
                             )}
                             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 rounded-lg bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 p-2 text-[10px] tabular-nums">
                               <div>
-                                <div className="text-slate-500 dark:text-slate-400">وزن ورودی</div>
+                                <div className="text-slate-500 dark:text-slate-400">وزن ورودی این مرحله</div>
                                 <div className="font-black text-slate-800 dark:text-slate-100">
                                   {formatWithCommas(Math.round(stageCalc.inputWeight))} گرم
                                 </div>
@@ -1484,7 +1807,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                               </div>
                               <div>
                                 <div className="text-slate-500 dark:text-slate-400">
-                                  {isUnitBased && stageCalc.outputQty > 0 ? 'تعداد / وزن سالم خروجی' : 'خروجی سالم'}
+                                  {isUnitBased && stageCalc.outputQty > 0 ? 'تعداد / وزن سالم این مرحله' : 'خروجی سالم این مرحله'}
                                 </div>
                                 <div className="font-black text-emerald-700 dark:text-emerald-400">
                                   {isUnitBased && stageCalc.outputQty > 0
@@ -1512,9 +1835,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                 </div>
                               </div>
                               <div>
-                                <div className="text-slate-500 dark:text-slate-400">انباشته تا اینجا (کیلو)</div>
+                                <div className="text-slate-500 dark:text-slate-400">بهای هر کیلو این مرحله</div>
                                 <div className="font-black text-rose-700 dark:text-rose-400">
-                                  {accumCostPerKg > 0 ? `${formatWithCommas(Math.round(accumCostPerKg))} ریال` : '—'}
+                                  {stageCostPerKg > 0 ? `${formatWithCommas(Math.round(stageCostPerKg))} ریال` : '—'}
                                 </div>
                               </div>
                             </div>
@@ -1604,7 +1927,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                       const draftPkgMeta = resolveWorkshopMaterialMeta(draftPkgMat);
                       return (
                         <>
-                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_auto] gap-2 items-center">
+                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_155px_auto] gap-2 items-center">
                             <SearchableSelect
                               options={materialOptions}
                               value={draftPkgMat}
@@ -1615,11 +1938,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                             <input
                               type="number"
                               min="0"
-                              step="0.1"
+                              step="any"
                               placeholder={`مقدار (${draftPkgMeta?.consumptionUnit || 'عدد'})`}
                               value={draftPkgQty}
                               onChange={(e) => setDraftPkgQty(e.target.value)}
-                              className="h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
+                              className="h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-bold text-center tabular-nums"
                             />
                             <ErpButton variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={addPackagingItem}>
                               افزودن
@@ -1800,6 +2123,12 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
 
                 {/* Totals (batch & unit breakdown) */}
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5 text-xs">
+                  <div className="flex justify-between text-slate-600 dark:text-slate-300 font-bold">
+                    <span>جمع خروجی سالم مراحل:</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      {formatWithCommas(Math.round(preview.finalOutputWeight))} گرم
+                    </span>
+                  </div>
                   <div className="flex justify-between text-slate-600 dark:text-slate-300">
                     <span>جمع مواد اولیه بچ:</span>
                     <span>{formatWithCommas(Math.round(preview.totalMaterialCostBatch - preview.packagingCost))} ریال</span>
@@ -1920,6 +2249,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
         formulas={periodFormulas}
         items={periodItems}
         conversions={periodConversions}
+        resolveRawPrice={resolveRawPrice}
+        wipCostMap={wipCostMap}
+        wipMaterialCostMap={wipMaterialCostMap}
         onApply={handleApplyCopy}
       />
     </>
