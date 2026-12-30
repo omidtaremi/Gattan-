@@ -50,10 +50,13 @@ import { useErpFeedback } from '../ui/ToastContext';
 import { nextSimpleId } from '../../utils/simpleId';
 import {
   buildBatchAndTargetFormulaData,
+  buildLinkedSubItemKey,
   calculateMultiStageFormula,
   evaluateFormulaItem,
   findConversionForMaterial,
   hasMultiStageConfig,
+  isLinkedFormulaItem,
+  isLinkedSubItemExcluded,
   resolveFormulaMaterial,
   syncFlatIngredientsFromStages,
   type LaborRateContext,
@@ -89,6 +92,8 @@ export interface WorkshopMultiStageFormulaModalProps {
   estimatedPoolByProductId?: Record<string, { sharedLabor: number; overheadCost: number }>;
   /** Opens the quick inline item & calibration editor modal in CogsManagement. */
   onQuickEditItem?: (item: Item) => void;
+  /** Called after quick workshop entry saves data into the product's batchSpec so parent can switch to Batch tab. */
+  onSavedToBatch?: (productId: string, formulaId: string) => void;
   onUpdateDb: (updated: AppDatabase) => void;
 }
 
@@ -122,6 +127,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   wipMaterialCostMap,
   estimatedPoolByProductId,
   onQuickEditItem,
+  onSavedToBatch,
   onUpdateDb,
 }) => {
   const feedback = useErpFeedback();
@@ -324,11 +330,15 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     };
   }, [periodItems, periodProducts, periodConversions, targetProductId, resolveRawPrice, wipCostMap, wipMaterialCostMap]);
 
-  const resolveWorkshopMaterialMeta = (matKey: string): WorkshopMaterialMeta | undefined => {
+  const resolveWorkshopMaterialMeta = (
+    matKey: string,
+    preferProduct = false
+  ): WorkshopMaterialMeta | undefined => {
     if (!matKey) return undefined;
-    if (materialMetaByKey[matKey]) return materialMetaByKey[matKey];
+    if (!preferProduct && materialMetaByKey[matKey]) return materialMetaByKey[matKey];
     const resolved = resolveFormulaMaterial(matKey, periodItems, periodProducts, {
       allowAnyProduct: true,
+      preferProduct,
     });
     if (resolved.item) {
       const it = resolved.item;
@@ -855,13 +865,15 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     );
   };
 
-  // Recursive read-only tree renderer for live-linked products/formulas
+  // Recursive tree renderer for live-linked products/formulas (supports per-formula exclusion at depth 0 without mutating source)
   const renderLinkedFormulaTree = (
     linkedProduct: Product,
     quantity: number,
     sourceStageId?: string,
     depth = 0,
-    visited: Set<string> = new Set()
+    visited: Set<string> = new Set(),
+    parentExcludedKeys?: ReadonlyArray<string>,
+    onToggleExcludeSubItem?: (subKey: string) => void
   ): React.ReactNode => {
     if (depth > 4 || visited.has(linkedProduct.id)) {
       return (
@@ -951,6 +963,10 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
             ) : (
               <div className="space-y-0.5 pr-2">
                 {(tStage.ingredients || []).map((subIng, subIdx) => {
+                  const subKey = buildLinkedSubItemKey(tStage.id, subIng.rawMaterialId, subIdx);
+                  const isExcludedHere =
+                    depth === 0 &&
+                    isLinkedSubItemExcluded(parentExcludedKeys, tStage.id, subIng.rawMaterialId, subIdx);
                   const subEval = evaluateFormulaItem(
                     subIng,
                     periodItems,
@@ -965,9 +981,27 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                     : undefined;
                   return (
                     <div key={`${tStage.id}-${subIdx}`} className="space-y-0.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] py-0.5 px-2 rounded bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 tabular-nums">
-                        <span className="font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 min-w-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 dark:bg-indigo-500 shrink-0" />
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 text-[11px] py-0.5 px-2 rounded border tabular-nums ${
+                          isExcludedHere
+                            ? 'bg-rose-50/60 dark:bg-rose-950/20 border-rose-200/70 dark:border-rose-900/60 opacity-75'
+                            : 'bg-white/80 dark:bg-slate-900/70 border-slate-200/70 dark:border-slate-800'
+                        }`}
+                      >
+                        <span
+                          className={`font-medium flex items-center gap-1.5 min-w-0 ${
+                            isExcludedHere
+                              ? 'line-through text-slate-400 dark:text-slate-500'
+                              : 'text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              isExcludedHere
+                                ? 'bg-rose-400 dark:bg-rose-500'
+                                : 'bg-indigo-400 dark:bg-indigo-500'
+                            }`}
+                          />
                           <span className="truncate">{subEval.label || subIng.rawMaterialId}</span>
                           {nestedProd && (
                             <span className="text-[9.5px] text-indigo-600 dark:text-indigo-400 font-bold shrink-0">
@@ -979,20 +1013,62 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                               (بدون تأثیر وزن)
                             </span>
                           )}
+                          {isExcludedHere && (
+                            <span className="text-[9.5px] text-rose-600 dark:text-rose-400 font-bold no-underline shrink-0">
+                              (حذف‌شده فقط در این فرمول)
+                            </span>
+                          )}
                         </span>
-                        <div className="flex items-center gap-3 shrink-0 text-[10.5px]">
-                          <span className="font-bold text-slate-700 dark:text-slate-300">
+                        <div className="flex items-center gap-2.5 shrink-0 text-[10.5px]">
+                          <span
+                            className={`font-bold ${
+                              isExcludedHere
+                                ? 'line-through text-slate-400'
+                                : 'text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
                             {formatWithCommas(scaledQty)} {subEval.consumptionUnit}
                           </span>
-                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          <span
+                            className={`font-semibold ${
+                              isExcludedHere
+                                ? 'line-through text-slate-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
                             {formatWithCommas(Math.round(subEval.pricePerMainUnit))} ریال / {subEval.mainUnitLabel}
                           </span>
-                          <span className="text-slate-500 dark:text-slate-400 font-bold min-w-[68px] text-left">
+                          <span
+                            className={`font-bold min-w-[68px] text-left ${
+                              isExcludedHere
+                                ? 'line-through text-slate-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
                             {formatWithCommas(scaledCost)} ریال
                           </span>
+                          {depth === 0 && onToggleExcludeSubItem && (
+                            <button
+                              type="button"
+                              disabled={isPeriodLocked}
+                              onClick={() => onToggleExcludeSubItem(subKey)}
+                              title={
+                                isExcludedHere
+                                  ? 'بازگرداندن این ماده به محاسبه این فرمول'
+                                  : 'حذف این ماده از محاسبه فقط در همین فرمول (بدون تغییر محصول مبدأ)'
+                              }
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                isExcludedHere
+                                  ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-800/60'
+                                  : 'text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                              }`}
+                            >
+                              {isExcludedHere ? 'بازگردانی' : <Trash2 className="w-3 h-3" />}
+                            </button>
+                          )}
                         </div>
                       </div>
-                      {nestedProd && depth < 3 && (
+                      {nestedProd && !isExcludedHere && depth < 3 && (
                         <div className="pr-3 pt-0.5">
                           {renderLinkedFormulaTree(
                             nestedProd,
@@ -1146,19 +1222,20 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
         (f.isActive || true)
     );
 
+    const existingFormula = existingIdx >= 0 ? nextFormulas[existingIdx] : undefined;
     const lastStage = finalizedStages[finalizedStages.length - 1];
     const formulaPayload: ProductFormula = {
-      id: existingIdx >= 0 ? nextFormulas[existingIdx].id : nextSimpleId(nextFormulas, 'frm'),
+      id: existingFormula ? existingFormula.id : nextSimpleId(nextFormulas, 'frm'),
       periodId: activePeriodId,
       productId: prodFormulaKey,
       name:
-        existingIdx >= 0 && nextFormulas[existingIdx].name
-          ? nextFormulas[existingIdx].name
+        existingFormula && existingFormula.name
+          ? existingFormula.name
           : 'فرمول اصلی',
       isActive: true,
-      // BOM tab receives quantities normalized to targetWeight (or 1 unit for unit-based products)
-      ingredients: batchScaled.scaledFormulaIngredients,
-      // Multi-stage engine reads RAW real batch values from `stages` (never double-scaled)
+      // Save Quick Workshop Entry ONLY into the Batch table (batchSpec + stages);
+      // active BOM `ingredients` are preserved until the user explicitly clicks "انتقال به فرمول فعال".
+      ingredients: existingFormula ? existingFormula.ingredients || [] : [],
       stages: finalizedStages,
       packagingItems: packagingItems.map((p) => ({ ...p, excludeFromBatchWeight: true })),
       laborAllocationMode: isTargetWip ? 'none' : laborMode,
@@ -1166,7 +1243,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
       productLaborStaffCount: Number(productStaffCount) > 0 ? Number(productStaffCount) : undefined,
       productLaborMinutes: Number(productMinutes) > 0 ? Number(productMinutes) : undefined,
       batchSpec: {
-        // Unscaled real full-batch quantities preserved separately from normalized `formula.ingredients`
+        // Unscaled real full-batch quantities ready inside the Batch tab
         ingredients: batchScaled.rawBatchIngredients,
         outputWeight: batchScaled.finalOutputWeight || lastStage?.outputWeight || undefined,
         targetWeight: batchScaled.effectiveTargetWeight,
@@ -1188,10 +1265,9 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     });
 
     feedback.success(
-      `فرمول «${selectedProduct.name}» با موفقیت ثبت شد (${
-        isUnitBased ? 'بهای تمام‌شده هر ۱ عدد' : 'بهای تمام‌شده هر کیلو'
-      }: ${formatWithCommas(fullUnitCogs)} ریال).`
+      `اطلاعات ورود سریع «${selectedProduct.name}» در جدول بچ ثبت شد؛ پس از بررسی، دکمه «انتقال به فرمول فعال» را بزنید تا به فرمول محصول منتقل و بچ ذخیره شود.`
     );
+    onSavedToBatch?.(selectedProduct.id, formulaPayload.id);
     onClose();
   };
 
@@ -1233,7 +1309,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                 onClick={handleSave}
                 disabled={isPeriodLocked || !selectedProduct}
               >
-                ذخیره بچ و انتقال به فرمول (وزن هدف)
+                ثبت در جدول بچ تولید
               </ErpButton>
             </div>
           </div>
@@ -1385,7 +1461,8 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                               {(stage.ingredients || []).map((ing, iIdx) => {
                                 const rowKey = `${stage.id}::${iIdx}`;
                                 const info = stageCalc?.itemsBreakdown[iIdx]?.eval;
-                                const matMeta = resolveWorkshopMaterialMeta(ing.rawMaterialId);
+                                const isPreferProd = isLinkedFormulaItem(ing);
+                                const matMeta = resolveWorkshopMaterialMeta(ing.rawMaterialId, isPreferProd);
                                 const linkedProd =
                                   info?.linkedProductId
                                     ? periodProducts.find((p) => p.id === info.linkedProductId)
@@ -1394,8 +1471,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                   linkedProd ||
                                     info?.isWip ||
                                     info?.isLinkedProduct ||
-                                    ing.linkedPriceBasis ||
-                                    ing.linkedSourceStageId
+                                    isPreferProd
                                 );
                                 const isExpanded = isLinkedRow && expandedTreeKeys.has(rowKey);
                                 const activeBasis: LinkedFormulaPriceBasis =
@@ -1602,24 +1678,47 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                       </td>
                                     </tr>
 
-                                    {/* Read-only live sub-formula tree row */}
+                                    {/* Live sub-formula tree row (per-formula exclusion without mutating source) */}
                                     {isLinkedRow && isExpanded && linkedProd && (
                                       <tr className="bg-indigo-50/25 dark:bg-slate-950/50">
                                         <td colSpan={5} className="px-3 py-2.5">
                                           <div className="space-y-1.5">
-                                            <div className="flex items-center justify-between text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
                                               <span>
-                                                زیرفرمول زنده «{linkedProd.name}» (فقط‌خواندنی · مقیاس‌شده برای{' '}
+                                                زیرفرمول زنده «{linkedProd.name}» (مقیاس‌شده برای{' '}
                                                 {formatWithCommas(ing.quantity)} {consumptionUnitLabel})
+                                                {ing.excludedLinkedKeys && ing.excludedLinkedKeys.length > 0 && (
+                                                  <span className="mr-1.5 text-rose-600 dark:text-rose-400">
+                                                    · {toPersianDigits(ing.excludedLinkedKeys.length)} ردیف حذف‌شده فقط در این فرمول
+                                                  </span>
+                                                )}
                                               </span>
                                               <span className="text-slate-500 dark:text-slate-400 font-normal">
-                                                تغییرات از فرمول مبدأ خودکار اعمال می‌شود
+                                                با دکمه سطل زباله می‌توانید هر ردیف را فقط در همین فرمول حذف کنید (محصول مبدأ تغییر نمی‌کند)
                                               </span>
                                             </div>
                                             {renderLinkedFormulaTree(
                                               linkedProd,
                                               ing.quantity,
-                                              ing.linkedSourceStageId
+                                              ing.linkedSourceStageId,
+                                              0,
+                                              new Set(),
+                                              ing.excludedLinkedKeys,
+                                              (subKey) => {
+                                                const next = [...(stage.ingredients || [])];
+                                                const curKeys = new Set<string>(next[iIdx].excludedLinkedKeys || []);
+                                                if (curKeys.has(subKey)) curKeys.delete(subKey);
+                                                else curKeys.add(subKey);
+                                                const updatedArr: string[] = Array.from(curKeys);
+                                                const updatedItem: ProductFormulaItem = { ...next[iIdx] };
+                                                if (updatedArr.length > 0) {
+                                                  updatedItem.excludedLinkedKeys = updatedArr;
+                                                } else {
+                                                  delete updatedItem.excludedLinkedKeys;
+                                                }
+                                                next[iIdx] = updatedItem;
+                                                updateStage(stage.id, { ingredients: next });
+                                              }
                                             )}
                                           </div>
                                         </td>

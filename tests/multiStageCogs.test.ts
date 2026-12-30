@@ -16,9 +16,11 @@ import type {
 import {
   buildBatchAndTargetFormulaData,
   buildCopiedIngredientsFromSource,
+  buildLinkedSubItemKey,
   calculateMultiStageFormula,
   computeBatchConversionParams,
   detectWipCycle,
+  evaluateFormulaItem,
   partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
   resolveSectionLaborRatePerMinute,
@@ -1384,5 +1386,185 @@ test('18) Stage-level excludeFromBatchWeight excludes item weight from stage inp
   assert.equal(flat.find((i) => i.rawMaterialId === '101')?.excludeFromBatchWeight, undefined);
   assert.equal(flat.find((i) => i.rawMaterialId === '104')?.excludeFromBatchWeight, true);
 });
+
+test('19) Linked finished product prioritizes Product over colliding raw Item accounting code', () => {
+  const collidingRawItem: Item = {
+    id: 'it-collide',
+    periodId: PERIOD,
+    name: 'کد مشترک مواد اولیه',
+    accountId: '500',
+    unit: 'کیلویی',
+    isActive: true,
+    unitPrice: 100_000,
+  } as any;
+  const collidingProduct: Product = {
+    id: 'p-collide',
+    periodId: PERIOD,
+    name: 'محصول نهایی با کد ۵۰۰',
+    code: '500',
+    accountId: '500',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'کیلو',
+    packageType: 'جعبه',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    salePrice: 3_000_000,
+    cogsPrice: 1_500_000,
+  };
+
+  // Plain item without link metadata -> resolves to raw Item (100,000 / kg => 100,000 for 1000g)
+  const plainEval = evaluateFormulaItem(
+    { rawMaterialId: '500', quantity: 1000 },
+    [...sampleItems, collidingRawItem],
+    [collidingProduct],
+    sampleConversions,
+    {
+      resolveRawPrice: resolvePrice,
+      wipMaterialCostMap: { 'p-collide': 1_200_000 },
+      wipCostMap: { 'p-collide': 1_800_000 },
+    }
+  );
+  assert.equal(plainEval.isLinkedProduct, undefined);
+  assert.equal(plainEval.totalCost, 100_000);
+
+  // Explicitly linked item -> MUST prioritize finished Product over raw Item with same accountId!
+  const linkedEval = evaluateFormulaItem(
+    { rawMaterialId: '500', quantity: 1000, linkedPriceBasis: 'material_only' },
+    [...sampleItems, collidingRawItem],
+    [collidingProduct],
+    sampleConversions,
+    {
+      resolveRawPrice: resolvePrice,
+      wipMaterialCostMap: { 'p-collide': 1_200_000 },
+      wipCostMap: { 'p-collide': 1_800_000 },
+    }
+  );
+  assert.equal(linkedEval.linkedProductId, 'p-collide');
+  assert.equal(linkedEval.label, 'محصول نهایی با کد ۵۰۰');
+  assert.equal(linkedEval.totalCost, 1_200_000);
+});
+
+test('20) excludedLinkedKeys removes sub-ingredient cost only in target formula across all 3 price bases and preserves flag on flat sync', () => {
+  const srcProd: Product = {
+    id: 'p-sub-src',
+    periodId: PERIOD,
+    name: 'کیک پایه',
+    code: '701',
+    accountId: '701',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'کیلو',
+    packageType: 'جعبه',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    salePrice: 2_000_000,
+    cogsPrice: 1_500_000,
+  };
+  const srcFormula: ProductFormula = {
+    id: 'f-sub-src',
+    periodId: PERIOD,
+    productId: '701',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 'st-base',
+        name: 'پخت',
+        ingredients: [{ rawMaterialId: '101', quantity: 1000 }], // 400,000
+        outputWeight: 1000,
+      },
+      {
+        id: 'st-top',
+        name: 'شکلات',
+        ingredients: [{ rawMaterialId: '104', quantity: 1000 }], // 1,800,000
+        outputWeight: 1000,
+      },
+    ],
+  };
+  const tgtProd: Product = {
+    ...srcProd,
+    id: 'p-sub-tgt',
+    name: 'دسر بدون شکلات',
+    code: '702',
+    accountId: '702',
+  };
+
+  // Source total = 400,000 + 1,800,000 = 2,200,000 for 2kg => 1,100,000 / kg
+  // Excluding chocolate (1,800,000 / 2kg = 900,000 / kg deduction) leaves 200,000 / kg material cost!
+  const exKey = buildLinkedSubItemKey('st-top', '104', 0);
+  const commonOpts = {
+    resolveRawPrice: resolvePrice,
+    wipMaterialCostMap: { 'p-sub-src': 1_100_000 },
+    wipCostMap: { 'p-sub-src': 1_600_000 },
+    formulas: [srcFormula],
+    periodId: PERIOD,
+  };
+
+  const matOnly = calculateMultiStageFormula({
+    formula: {
+      id: 'f-tgt-m',
+      periodId: PERIOD,
+      productId: '702',
+      ingredients: [],
+      laborAllocationMode: 'none',
+      stages: [
+        {
+          id: 't1',
+          name: 'ترکیب',
+          ingredients: [
+            { rawMaterialId: '701', quantity: 1000, linkedPriceBasis: 'material_only', excludedLinkedKeys: [exKey] },
+          ],
+          outputWeight: 1000,
+        },
+      ],
+    },
+    product: tgtProd,
+    items: sampleItems,
+    products: [srcProd, tgtProd],
+    conversions: [],
+    ...commonOpts,
+  });
+  assert.equal(matOnly.totalMaterialCostBatch, 200_000);
+
+  // Full COGS (1,600,000 - 900,000 = 700,000 / kg)
+  const fullEval = evaluateFormulaItem(
+    { rawMaterialId: '701', quantity: 1000, linkedPriceBasis: 'full_cogs', excludedLinkedKeys: [exKey] },
+    sampleItems,
+    [srcProd, tgtProd],
+    [],
+    commonOpts
+  );
+  assert.equal(fullEval.totalCost, 700_000);
+
+  // Sale price (2,000,000 - 900,000 = 1,100,000 / kg)
+  const saleEval = evaluateFormulaItem(
+    { rawMaterialId: '701', quantity: 1000, linkedPriceBasis: 'sale_price', excludedLinkedKeys: [exKey] },
+    sampleItems,
+    [srcProd, tgtProd],
+    [],
+    commonOpts
+  );
+  assert.equal(saleEval.totalCost, 1_100_000);
+
+  // Source formula remains 100% untouched
+  assert.equal(srcFormula.stages![1].ingredients.length, 1);
+
+  // Flat sync preserves excludedLinkedKeys
+  const flat = syncFlatIngredientsFromStages(
+    [
+      {
+        id: 't1',
+        name: 'ترکیب',
+        ingredients: [
+          { rawMaterialId: '701', quantity: 1000, linkedPriceBasis: 'material_only', excludedLinkedKeys: [exKey] },
+        ],
+      },
+    ],
+    []
+  );
+  assert.deepEqual(flat[0].excludedLinkedKeys, [exKey]);
+});
+
 
 

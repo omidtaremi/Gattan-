@@ -23,10 +23,10 @@ import { UnifiedModal, ErpButton } from '../ui/UnifiedErpUi';
 import SearchableSelect from '../SearchableSelect';
 import {
   buildCopiedIngredientsFromSource,
+  buildLinkedSubItemKey,
   detectWipCycle,
   evaluateFormulaItem,
   hasMultiStageConfig,
-  resolveFormulaMaterial,
   resolveLinkedProductPricePerMainUnit,
   type CopyFormulaScope,
   type CopyWipMode,
@@ -205,6 +205,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
           name: st.name,
           items: (st.ingredients || []).map((item, idx) => ({
             key: `${st.id}::${idx}`,
+            linkedSubKey: buildLinkedSubItemKey(st.id, item.rawMaterialId, idx),
             item,
             evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
           })),
@@ -217,6 +218,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         name: st.name,
         items: (st.ingredients || []).map((item, idx) => ({
           key: `${st.id}::${idx}`,
+          linkedSubKey: buildLinkedSubItemKey(st.id, item.rawMaterialId, idx),
           item,
           evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
         })),
@@ -228,6 +230,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         name: sourceFormula.name || 'مواد فرمول مبدأ',
         items: (sourceFormula.ingredients || []).map((item, idx) => ({
           key: `flat::${idx}`,
+          linkedSubKey: buildLinkedSubItemKey('flat', item.rawMaterialId, idx),
           item,
           evalInfo: evaluateFormulaItem(item, items, periodProducts, conversions, evalOptions),
         })),
@@ -281,11 +284,25 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
     return flatW > 0 ? flatW : 1000;
   }, [sourceProduct, sourceFormula, sourceIsUnitBased, scope, isSourceMulti, sourceStages, selectedStageId, items, periodProducts, conversions, evalOptions]);
 
+  const liveExcludedLinkedKeys = useMemo(() => {
+    if (wipMode !== 'link_live') return [] as string[];
+    const keys: string[] = [];
+    for (const sec of checklistSections) {
+      for (const row of sec.items) {
+        if (excludedKeys.has(row.key)) {
+          keys.push(row.linkedSubKey);
+        }
+      }
+    }
+    return keys;
+  }, [wipMode, checklistSections, excludedKeys]);
+
   const linkedPreviewPrices = useMemo(() => {
     if (!sourceProduct) {
       return { material_only: 0, full_cogs: 0, sale_price: 0 };
     }
     const stageIdArg = scope === 'single_stage' && selectedStageId ? selectedStageId : undefined;
+    const exArg = liveExcludedLinkedKeys.length > 0 ? liveExcludedLinkedKeys : undefined;
     return {
       material_only: resolveLinkedProductPricePerMainUnit(
         sourceProduct,
@@ -294,7 +311,8 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         periodProducts,
         conversions,
         evalOptions,
-        stageIdArg
+        stageIdArg,
+        exArg
       ),
       full_cogs: resolveLinkedProductPricePerMainUnit(
         sourceProduct,
@@ -303,7 +321,8 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         periodProducts,
         conversions,
         evalOptions,
-        stageIdArg
+        stageIdArg,
+        exArg
       ),
       sale_price: resolveLinkedProductPricePerMainUnit(
         sourceProduct,
@@ -312,10 +331,11 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         periodProducts,
         conversions,
         evalOptions,
-        stageIdArg
+        stageIdArg,
+        exArg
       ),
     };
-  }, [sourceProduct, scope, selectedStageId, items, periodProducts, conversions, evalOptions]);
+  }, [sourceProduct, scope, selectedStageId, items, periodProducts, conversions, evalOptions, liveExcludedLinkedKeys]);
 
   const liveLinkedQuantity = useMemo(() => {
     if (scaleMode === 'weight' && parsedTargetWeight > 0) {
@@ -339,6 +359,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
         quantity: liveLinkedQuantity,
         linkedPriceBasis: priceBasis,
         ...(scope === 'single_stage' && selectedStageId ? { linkedSourceStageId: selectedStageId } : {}),
+        ...(liveExcludedLinkedKeys.length > 0 ? { excludedLinkedKeys: liveExcludedLinkedKeys } : {}),
       };
       return {
         ok: true,
@@ -384,6 +405,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
     sourceRefWeightOrQty,
     sourceIsUnitBased,
     excludedKeys,
+    liveExcludedLinkedKeys,
     items,
     periodProducts,
     periodFormulas,
@@ -413,8 +435,6 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
 
   // Check if the product has any WIP or can be flattened
   const canFlatten = Boolean(sourceFormula && (sourceFormula.ingredients?.length || 0) + (sourceStages.reduce((s, st) => s + (st.ingredients?.length || 0), 0)) > 0);
-  const _keepUnusedImportCheck = resolveFormulaMaterial;
-  void _keepUnusedImportCheck;
 
   return (
     <UnifiedModal
@@ -723,7 +743,7 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
               <div className="space-y-2">
                 <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
                   {wipMode === 'link_live'
-                    ? 'پیش‌نمایش درختی فقط‌خواندنی (زیر نام محصول نمایش داده خواهد شد):'
+                    ? 'پیش‌نمایش درختی (با برداشتن تیک می‌توانید هر ردیف را فقط در همین فرمول حذف کنید):'
                     : 'انتخاب اقلام جهت انتقال (برای حذف مثلاً «تزیین» تیک آن را بردارید):'}
                 </div>
                 <div className="space-y-2 max-h-56 overflow-y-auto pl-1">
@@ -760,27 +780,10 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
                         {!stageExcluded && (
                           <div className="space-y-1 pr-3 border-r-2 border-indigo-200 dark:border-indigo-800/70">
                             {sec.items.map((row) => {
-                              const rowOff = wipMode === 'flatten_ingredients' && excludedKeys.has(row.key);
+                              const rowOff = excludedKeys.has(row.key);
                               const mult = previewResult?.effectiveScaleFactor || 1;
                               const previewQty = Number((row.item.quantity * mult).toFixed(2));
-                              return wipMode === 'link_live' ? (
-                                <div
-                                  key={row.key}
-                                  className="flex items-center justify-between gap-2 px-2 py-1 text-xs"
-                                >
-                                  <span className="text-slate-700 dark:text-slate-200 truncate">
-                                    {row.evalInfo.label}
-                                    {row.evalInfo.isWip && (
-                                      <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                                        (پایه مشترک)
-                                      </span>
-                                    )}
-                                  </span>
-                                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                                    {formatWithCommas(previewQty)} {row.evalInfo.consumptionUnit}
-                                  </span>
-                                </div>
-                              ) : (
+                              return (
                                 <button
                                   key={row.key}
                                   type="button"
@@ -806,9 +809,14 @@ export const CopyFormulaOrStageModal: React.FC<CopyFormulaOrStageModalProps> = (
                                           (پایه مشترک)
                                         </span>
                                       )}
+                                      {rowOff && wipMode === 'link_live' && (
+                                        <span className="mr-1.5 text-[10px] text-rose-500 font-bold">
+                                          (حذف‌شده فقط در این فرمول)
+                                        </span>
+                                      )}
                                     </span>
                                   </span>
-                                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                                  <span className={`text-[11px] font-bold tabular-nums shrink-0 ${rowOff ? 'line-through text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
                                     {formatWithCommas(previewQty)} {row.evalInfo.consumptionUnit}
                                   </span>
                                 </button>

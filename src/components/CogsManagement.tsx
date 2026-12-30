@@ -59,9 +59,11 @@ import {
   calculateMultiStageFormula,
   computeBatchConversionParams,
   hasMultiStageConfig,
+  isLinkedFormulaItem,
   partitionPayrollByShareAllocations,
   resolveEffectiveLegacyIngredients,
   resolveFormulaMaterial,
+  resolveLinkedProductPricePerMainUnit,
   resolveWipTopologicalOrder,
   type LaborRateContext,
 } from '../utils/multiStageCogsEngine';
@@ -1539,26 +1541,35 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     );
   }, [products]);
 
-  const resolveMaterialByKey = React.useCallback((matKey: string): { item?: Item; wip?: Product; isWip: boolean } => {
-    if (!matKey) return { isWip: false };
-    const norm = normalizeAccountingCode(matKey);
-    const itemByAcc = norm ? rawItems.find(i => i.accountId && normalizeAccountingCode(i.accountId) === norm) : undefined;
-    if (itemByAcc) return { item: itemByAcc, isWip: false };
-    const wipByAcc = norm ? products.find(p => p.isWip && p.accountId && normalizeAccountingCode(p.accountId) === norm) : undefined;
-    if (wipByAcc) return { wip: wipByAcc, isWip: true };
+  const resolveMaterialByKey = React.useCallback(
+    (
+      matKey: string,
+      options?: { allowAnyProduct?: boolean; preferProduct?: boolean }
+    ): { item?: Item; wip?: Product; isWip: boolean; isLinkedProduct?: boolean } => {
+      if (!matKey) return { isWip: false };
+      if (options?.preferProduct || options?.allowAnyProduct) {
+        return resolveFormulaMaterial(matKey, rawItems, products, options);
+      }
+      const norm = normalizeAccountingCode(matKey);
+      const itemByAcc = norm ? rawItems.find(i => i.accountId && normalizeAccountingCode(i.accountId) === norm) : undefined;
+      if (itemByAcc) return { item: itemByAcc, isWip: false };
+      const wipByAcc = norm ? products.find(p => p.isWip && p.accountId && normalizeAccountingCode(p.accountId) === norm) : undefined;
+      if (wipByAcc) return { wip: wipByAcc, isWip: true };
 
-    const itemById = rawItems.find(i => i.id === matKey);
-    if (itemById) return { item: itemById, isWip: false };
-    const wipById = products.find(p => p.isWip && p.id === matKey);
-    if (wipById) return { wip: wipById, isWip: true };
+      const itemById = rawItems.find(i => i.id === matKey);
+      if (itemById) return { item: itemById, isWip: false };
+      const wipById = products.find(p => p.isWip && p.id === matKey);
+      if (wipById) return { wip: wipById, isWip: true };
 
-    const itemByCode = norm ? rawItems.find(i => i.code && normalizeAccountingCode(i.code) === norm) : undefined;
-    if (itemByCode) return { item: itemByCode, isWip: false };
-    const wipByCode = norm ? products.find(p => p.isWip && p.code && normalizeAccountingCode(p.code) === norm) : undefined;
-    if (wipByCode) return { wip: wipByCode, isWip: true };
+      const itemByCode = norm ? rawItems.find(i => i.code && normalizeAccountingCode(i.code) === norm) : undefined;
+      if (itemByCode) return { item: itemByCode, isWip: false };
+      const wipByCode = norm ? products.find(p => p.isWip && p.code && normalizeAccountingCode(p.code) === norm) : undefined;
+      if (wipByCode) return { wip: wipByCode, isWip: true };
 
-    return { isWip: false };
-  }, [rawItems, products]);
+      return { isWip: false };
+    },
+    [rawItems, products]
+  );
 
   const findMaterialConversion = React.useCallback((matKey: string, resolvedItem?: Item | null): UnitConversion | undefined => {
     const normKey = normalizeAccountingCode(matKey);
@@ -2025,11 +2036,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     return getConsumptionUnitWeightMultiplierGrams(unit) === null;
   }, [getConsumptionUnitWeightMultiplierGrams]);
 
-  const resolveBatchMaterialProfile = React.useCallback((rawMaterialId: string) => {
+  const resolveBatchMaterialProfile = React.useCallback((rawMaterialId: string, preferProduct = false) => {
     if (!rawMaterialId) {
       return { consumptionUnit: 'گرم', factor: 1, standardWastePercent: 0, wasteMultiplier: 1, source: 'legacy_default' as const };
     }
-    const resolved = resolveMaterialByKey(rawMaterialId);
+    const resolved = resolveMaterialByKey(rawMaterialId, preferProduct ? { allowAnyProduct: true, preferProduct: true } : undefined);
     if (resolved.item) {
       return resolveItemCogsProfile(resolved.item, findMaterialConversion(rawMaterialId, resolved.item));
     }
@@ -2057,12 +2068,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     if (item.excludeFromBatchWeight) return 0;
     const qty = Number(item.quantity) || 0;
     if (qty <= 0) return 0;
-    const profile = resolveBatchMaterialProfile(item.rawMaterialId);
+    const preferProd = isLinkedFormulaItem(item);
+    const profile = resolveBatchMaterialProfile(item.rawMaterialId, preferProd);
     const unitMult = getConsumptionUnitWeightMultiplierGrams(profile.consumptionUnit);
     if (unitMult !== null) {
       return qty * unitMult;
     }
-    const resolved = resolveMaterialByKey(item.rawMaterialId);
+    const resolved = resolveMaterialByKey(item.rawMaterialId, preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined);
     if (resolved.wip && typeof resolved.wip.weight === 'number' && resolved.wip.weight > 0) {
       return qty * resolved.wip.weight;
     }
@@ -2086,12 +2098,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     nextTargetWeight: number | ''
   ): ProductFormulaBatchSpec => ({
     ingredients: nextIngredients.map(item => {
-      const resolved = resolveMaterialByKey(item.rawMaterialId);
+      const preferProd = isLinkedFormulaItem(item);
+      const resolved = resolveMaterialByKey(item.rawMaterialId, preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined);
       const ent = resolved.item || resolved.wip;
       return {
         rawMaterialId: ent ? getMaterialFormulaKey(ent) : (normalizeAccountingCode(item.rawMaterialId) || item.rawMaterialId),
         quantity: item.quantity,
-        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
+        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {}),
+        ...(item.linkedPriceBasis ? { linkedPriceBasis: item.linkedPriceBasis } : {}),
+        ...(item.linkedSourceStageId ? { linkedSourceStageId: item.linkedSourceStageId } : {}),
+        ...(item.excludedLinkedKeys && item.excludedLinkedKeys.length > 0
+          ? { excludedLinkedKeys: item.excludedLinkedKeys }
+          : {}),
       };
     }),
     outputWeight: typeof nextOutputWeight === 'number' && Number.isFinite(nextOutputWeight) && nextOutputWeight > 0 ? nextOutputWeight : undefined,
@@ -2381,25 +2399,6 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     const matchedRecipeObj = activeFormulaData;
     const isMultiStageRecipe = Boolean(matchedRecipeObj && hasMultiStageConfig(matchedRecipeObj));
-    let shouldClearStages = false;
-
-    if (isMultiStageRecipe) {
-      const confirmed = await feedback.confirm({
-        title: 'تبدیل فرمول چندمرحله‌ای به تک‌مرحله‌ای',
-        message:
-          'این محصول دارای مراحل ذخیره‌شده چندمرحله‌ای است. برای حفظ دقت مراحل و ضایعات، توصیه می‌شود از دکمه «ویرایش / ورود چندمرحله‌ای بچ (تمام‌صفحه)» استفاده کنید. آیا مایلید مراحل قبلی پاک شوند و فقط این جدول بچ به فرمول فعال منتقل گردد؟',
-        confirmLabel: 'پاکسازی مراحل و انتقال بچ',
-        variant: 'danger',
-      });
-      if (!confirmed) {
-        setBatchFeedback({
-          type: 'info',
-          text: 'این محصول چندمرحله‌ای است؛ برای ویرایش هماهنگ مراحل و فرمول از دکمه «ویرایش / ورود چندمرحله‌ای بچ (تمام‌صفحه)» استفاده کنید.',
-        });
-        return;
-      }
-      shouldClearStages = true;
-    }
 
     const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + getBatchWeightContributionGrams(item), 0);
     const targetW =
@@ -2414,20 +2413,27 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       targetWeight: targetW,
     });
 
-    // Transfer strictly from the converted column — batchSpec remains 100% untouched!
-    // When explicit batchOutputWeight > 0, finalScaleFactor already reflects baking loss (no wastage double-counting).
-    // When auto outputWeight, wastageMultiplierForWeightItems applies only to weight-bearing items.
+    // Transfer strictly from the converted column — batchSpec & multi-stage workshop stages remain 100% preserved!
     const finalIngredients: ProductFormulaItem[] = batchIngredients.map(item => {
       const baseQty = item.quantity * conv.finalScaleFactor;
       const quantityWithWastage = item.excludeFromBatchWeight
         ? baseQty
         : baseQty * conv.wastageMultiplierForWeightItems;
-      const resolved = resolveMaterialByKey(item.rawMaterialId);
+      const preferProd = isLinkedFormulaItem(item);
+      const resolved = resolveMaterialByKey(
+        item.rawMaterialId,
+        preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined
+      );
       const ent = resolved.item || resolved.wip;
       return {
         rawMaterialId: ent ? getMaterialFormulaKey(ent) : (normalizeAccountingCode(item.rawMaterialId) || item.rawMaterialId),
         quantity: Number(quantityWithWastage.toFixed(4)),
-        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
+        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {}),
+        ...(item.linkedPriceBasis ? { linkedPriceBasis: item.linkedPriceBasis } : {}),
+        ...(item.linkedSourceStageId ? { linkedSourceStageId: item.linkedSourceStageId } : {}),
+        ...(item.excludedLinkedKeys && item.excludedLinkedKeys.length > 0
+          ? { excludedLinkedKeys: item.excludedLinkedKeys }
+          : {}),
       };
     });
 
@@ -2448,7 +2454,6 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
               productId: selectedProductFormulaKey,
               ingredients: finalIngredients,
               batchSpec: preservedBatchSpec,
-              ...(shouldClearStages ? { stages: undefined, packagingItems: undefined } : {}),
             }
           : f
       );
@@ -2470,9 +2475,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     setBatchFeedback({
       type: 'applied',
-      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(conv.displayWastagePercent)}٪) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.${
-        shouldClearStages ? ' مراحل چندمرحله‌ای قبلی برای جلوگیری از تضاد پاک شدند.' : ''
-      }`
+      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(conv.displayWastagePercent)}٪) با موفقیت به فرمولاسیون فعال منتقل شد و بچ تولید${
+        isMultiStageRecipe ? ' و مراحل چندمرحله‌ای' : ''
+      } ذخیره و حفظ گردید.`
     });
   };
 
@@ -2632,12 +2637,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     const savedBatch = activeFormulaData?.batchSpec;
     if (savedBatch) {
       const mapped: ProductFormulaItem[] = (savedBatch.ingredients || []).map(item => {
-        const resolved = resolveMaterialByKey(item.rawMaterialId);
+        const preferProd = isLinkedFormulaItem(item);
+        const resolved = resolveMaterialByKey(
+          item.rawMaterialId,
+          preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined
+        );
         const ent = resolved.item || resolved.wip;
         return {
           rawMaterialId: ent ? getMaterialFormulaKey(ent) : item.rawMaterialId,
           quantity: item.quantity,
-          ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
+          ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {}),
+          ...(item.linkedPriceBasis ? { linkedPriceBasis: item.linkedPriceBasis } : {}),
+          ...(item.linkedSourceStageId ? { linkedSourceStageId: item.linkedSourceStageId } : {}),
+          ...(item.excludedLinkedKeys && item.excludedLinkedKeys.length > 0
+            ? { excludedLinkedKeys: item.excludedLinkedKeys }
+            : {}),
         };
       });
       setBatchIngredients(mapped);
@@ -2669,7 +2683,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setEditingBomExcludeWeight(false);
     setDraftMaterialExcludeWeight(false);
     setBatchFeedback(null);
-  }, [activeFormulaData?.id, selectedProductId]);
+  }, [activeFormulaData?.id, activeFormulaData?.batchSpec?.updatedAt, selectedProductId]);
 
   const sourceProductsForCopy = useMemo(() => {
     if (!showCopyFormulaDrawer) return [];
@@ -3375,7 +3389,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     const topoOrder = resolveWipTopologicalOrder(
       products,
       (pid) => activeRecipeByProductId[pid],
-      (rawMatId) => resolveFormulaMaterial(rawMatId, rawItems, products, { allowAnyProduct: true }).wip
+      (rawMatId, meta) =>
+        resolveFormulaMaterial(rawMatId, rawItems, products, {
+          allowAnyProduct: true,
+          preferProduct: Boolean(meta?.isLinkedProduct),
+        }).wip
     );
 
     topoOrder.orderedProducts.forEach(p => {
@@ -3421,7 +3439,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             const ingQty = safeNum(ing.quantity);
             if (ingQty <= 0) return;
             const itemWasteMult = ing.excludeFromBatchWeight ? 1 : legacyResolved.wastageMultiplier;
-            const resolved = resolveMaterialByKey(ing.rawMaterialId);
+            const preferProd = isLinkedFormulaItem(ing);
+            const resolved = resolveMaterialByKey(
+              ing.rawMaterialId,
+              preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined
+            );
             if (resolved.item) {
               const raw = resolved.item;
               const profile = resolveItemCogsProfile(raw, findMaterialConversion(ing.rawMaterialId, raw));
@@ -3432,7 +3454,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             } else {
               const linkedProduct =
                 resolved.wip ||
-                resolveFormulaMaterial(ing.rawMaterialId, rawItems, products, { allowAnyProduct: true }).wip;
+                resolveFormulaMaterial(ing.rawMaterialId, rawItems, products, {
+                  allowAnyProduct: true,
+                  preferProduct: preferProd,
+                }).wip;
               if (linkedProduct) {
                 // Guard cyclic links cleanly: never read uncomputed/stale cyclic values
                 const isCycleRef = topoOrder.cycleProductIds.has(p.id) && topoOrder.cycleProductIds.has(linkedProduct.id);
@@ -3440,6 +3465,32 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                 let linkedBaseCost = 0;
                 if (isCycleRef) {
                   linkedBaseCost = 0;
+                } else if (
+                  (ing.excludedLinkedKeys && ing.excludedLinkedKeys.length > 0) ||
+                  ing.linkedSourceStageId
+                ) {
+                  const matMapSnap: Record<string, number> = {};
+                  const fullMapSnap: Record<string, number> = {};
+                  Object.keys(results).forEach(pid => {
+                    matMapSnap[pid] = safeNum(results[pid].materialCost);
+                    fullMapSnap[pid] = safeNum(results[pid].totalCOGSPrice);
+                  });
+                  linkedBaseCost = resolveLinkedProductPricePerMainUnit(
+                    linkedProduct,
+                    basis,
+                    rawItems,
+                    products,
+                    conversions,
+                    {
+                      resolveRawPrice: resolveEffectiveRawPrice,
+                      wipCostMap: fullMapSnap,
+                      wipMaterialCostMap: matMapSnap,
+                      formulas,
+                      periodId: activePeriodId,
+                    },
+                    ing.linkedSourceStageId,
+                    ing.excludedLinkedKeys
+                  );
                 } else if (basis === 'sale_price') {
                   linkedBaseCost = safeNum(linkedProduct.salePrice);
                 } else if (basis === 'material_only') {
@@ -3490,7 +3541,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     const topoCheck = resolveWipTopologicalOrder(
       products,
       (pid) => activeRecipeMap[pid],
-      (rawMatId) => resolveFormulaMaterial(rawMatId, rawItems, products, { allowAnyProduct: true }).wip
+      (rawMatId, meta) =>
+        resolveFormulaMaterial(rawMatId, rawItems, products, {
+          allowAnyProduct: true,
+          preferProduct: Boolean(meta?.isLinkedProduct),
+        }).wip
     );
 
     const missingWeightByDept: Record<string, Product[]> = {};
@@ -7756,7 +7811,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                         <>
                                           {activeFormulaData.ingredients.map((ing, index) => {
                                             const isRowEditing = editingBomMatId === ing.rawMaterialId;
-                                            const resolved = resolveMaterialByKey(isRowEditing && editingBomSelectedMatId ? editingBomSelectedMatId : ing.rawMaterialId);
+                                            const preferProd = !isRowEditing && isLinkedFormulaItem(ing);
+                                            const resolved = resolveMaterialByKey(
+                                              isRowEditing && editingBomSelectedMatId ? editingBomSelectedMatId : ing.rawMaterialId,
+                                              preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined
+                                            );
                                             const item = resolved.item || resolved.wip;
 
                                             if (!item && !isRowEditing) {
@@ -8651,9 +8710,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                           </thead>
                                           <tbody className="divide-y divide-slate-800/60 font-medium">
                                             {filteredBatchIngredients.map((item, idx) => {
-                                              const res = resolveMaterialByKey(item.rawMaterialId);
+                                              const preferProd = isLinkedFormulaItem(item);
+                                              const res = resolveMaterialByKey(
+                                                item.rawMaterialId,
+                                                preferProd ? { allowAnyProduct: true, preferProduct: true } : undefined
+                                              );
                                               const rawMat = res.item || res.wip;
-                                              const rowProfile = resolveBatchMaterialProfile(item.rawMaterialId);
+                                              const rowProfile = resolveBatchMaterialProfile(item.rawMaterialId, preferProd);
                                               const rowUnit = rowProfile.consumptionUnit || 'گرم';
                                               const isExcludedFromWeight = Boolean(item.excludeFromBatchWeight);
                                               const itemWeightGrams = getBatchWeightContributionGrams(item);
@@ -12371,6 +12434,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
           })
         )}
         onQuickEditItem={openInlineItemEditor}
+        onSavedToBatch={(prodId, formulaId) => {
+          setSelectedProductId(prodId);
+          setSelectedFormulaId(formulaId);
+          setFormulaWorkspaceTab('batch');
+          window.setTimeout(() => {
+            setBatchFeedback({
+              type: 'info',
+              text: 'اطلاعات ورود سریع کارگاهی به جدول بچ منتقل شد. پس از بررسی، دکمه «انتقال به فرمول فعال» را بزنید تا به فرمول محصول منتقل و بچ ذخیره شود.',
+            });
+          }, 0);
+        }}
         onUpdateDb={onUpdateDb}
       />
 

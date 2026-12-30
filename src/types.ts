@@ -446,6 +446,8 @@ export interface ProductFormulaItem {
   linkedPriceBasis?: LinkedFormulaPriceBasis;
   /** در صورت لینک فقط یک مرحله از فرمول محصول مبدأ، شناسه همان مرحله نگهداری می‌شود */
   linkedSourceStageId?: string;
+  /** کلید اقلام حذف‌شده از زیرفرمول لینک‌شده فقط در همین فرمول (بدون تغییر در محصول مبدأ) */
+  excludedLinkedKeys?: string[];
 }
 
 export interface DailyProductionSegment {
