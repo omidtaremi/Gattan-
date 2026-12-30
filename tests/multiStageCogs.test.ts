@@ -1330,3 +1330,59 @@ test('17) Cycle protection detects and zeroes circular links between non-WIP pro
   assert.equal(res.unitMaterialCost, 0);
 });
 
+test('18) Stage-level excludeFromBatchWeight excludes item weight from stage inputWeight while preserving cost and flat sync flag', () => {
+  const prod: Product = {
+    id: 'p-stage-ex',
+    periodId: PERIOD,
+    name: 'کیک با تاپر و کاغذ کپسول',
+    code: '610',
+    accountId: '610',
+    barcode: '',
+    categoryId: 'c1',
+    unit: 'کیلو',
+    packageType: 'جعبه',
+    qtyPerPackage: 1,
+    weightPerPackage: 1,
+    salePrice: 0,
+    cogsPrice: 0,
+  };
+  const formula: ProductFormula = {
+    id: 'f-stage-ex',
+    periodId: PERIOD,
+    productId: '610',
+    ingredients: [],
+    laborAllocationMode: 'none',
+    stages: [
+      {
+        id: 'st-1',
+        name: 'پخت و تزئین',
+        ingredients: [
+          { rawMaterialId: '101', quantity: 1000 }, // flour 1000g = 400,000 (counts in weight)
+          { rawMaterialId: '104', quantity: 200, excludeFromBatchWeight: true }, // decor item 360,000 (cost only, NO weight)
+        ],
+        outputWeight: 900, // natural loss = 1000 - 900 = 100g (NOT 1200 - 900!)
+      },
+    ],
+  };
+
+  const res = calculateMultiStageFormula({
+    formula,
+    product: prod,
+    items: sampleItems,
+    products: [prod],
+    conversions: sampleConversions,
+    resolveRawPrice: resolvePrice,
+  });
+
+  assert.equal(res.stages[0].inputWeight, 1000);
+  assert.equal(res.stages[0].naturalLossWeight, 100);
+  assert.equal(res.stages[0].addedMaterialCost, 760_000);
+  assert.equal(res.finalOutputWeight, 900);
+  assert.equal(res.unitMaterialCost, Math.round(760_000 / 0.9));
+
+  const flat = syncFlatIngredientsFromStages(formula.stages!, []);
+  assert.equal(flat.find((i) => i.rawMaterialId === '101')?.excludeFromBatchWeight, undefined);
+  assert.equal(flat.find((i) => i.rawMaterialId === '104')?.excludeFromBatchWeight, true);
+});
+
+

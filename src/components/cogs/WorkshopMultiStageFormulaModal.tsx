@@ -171,6 +171,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   // Quick ingredient picker per stage
   const [draftMatByStage, setDraftMatByStage] = useState<Record<string, string>>({});
   const [draftQtyByStage, setDraftQtyByStage] = useState<Record<string, string>>({});
+  const [draftExcludeWeightByStage, setDraftExcludeWeightByStage] = useState<Record<string, boolean>>({});
   const [draftPkgMat, setDraftPkgMat] = useState('');
   const [draftPkgQty, setDraftPkgQty] = useState('');
 
@@ -571,6 +572,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     loadProductIntoForm(initId);
     setDraftMatByStage({});
     setDraftQtyByStage({});
+    setDraftExcludeWeightByStage({});
     setDraftPkgMat('');
     setDraftPkgQty('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -761,6 +763,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   const addIngredientToStage = (stageId: string) => {
     const matKey = draftMatByStage[stageId] || '';
     const qty = Number(draftQtyByStage[stageId] || 0);
+    const excludeWeight = Boolean(draftExcludeWeightByStage[stageId]);
     if (!matKey || !(qty > 0)) {
       feedback.warning('لطفاً ماده اولیه و مقدار مثبت را وارد کنید.');
       return;
@@ -768,12 +771,23 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     setStages((prev) =>
       prev.map((s) =>
         s.id === stageId
-          ? { ...s, ingredients: [...(s.ingredients || []), { rawMaterialId: matKey, quantity: qty }] }
+          ? {
+              ...s,
+              ingredients: [
+                ...(s.ingredients || []),
+                {
+                  rawMaterialId: matKey,
+                  quantity: qty,
+                  ...(excludeWeight ? { excludeFromBatchWeight: true } : {}),
+                },
+              ],
+            }
           : s
       )
     );
     setDraftMatByStage((p) => ({ ...p, [stageId]: '' }));
     setDraftQtyByStage((p) => ({ ...p, [stageId]: '' }));
+    setDraftExcludeWeightByStage((p) => ({ ...p, [stageId]: false }));
   };
 
   const removeIngredientFromStage = (stageId: string, idx: number) => {
@@ -958,6 +972,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                           {nestedProd && (
                             <span className="text-[9.5px] text-indigo-600 dark:text-indigo-400 font-bold shrink-0">
                               (لینک زنده)
+                            </span>
+                          )}
+                          {subIng.excludeFromBatchWeight && (
+                            <span className="text-[9.5px] text-amber-700 dark:text-amber-400 font-bold shrink-0">
+                              (بدون تأثیر وزن)
                             </span>
                           )}
                         </span>
@@ -1443,38 +1462,75 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                               </span>
                                             )}
                                           </div>
-                                          {isLinkedRow && (
-                                            <div className="flex items-center gap-1.5 pr-6">
-                                              <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                                                مبنای قیمت:
-                                              </span>
-                                              <select
+                                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                                            {isLinkedRow && (
+                                              <div className="flex items-center gap-1.5 pr-6">
+                                                <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                                  مبنای قیمت:
+                                                </span>
+                                                <select
+                                                  disabled={isPeriodLocked}
+                                                  value={activeBasis}
+                                                  onChange={(e) => {
+                                                    const nextBasis = e.target
+                                                      .value as LinkedFormulaPriceBasis;
+                                                    const next = [...(stage.ingredients || [])];
+                                                    next[iIdx] = {
+                                                      ...next[iIdx],
+                                                      linkedPriceBasis: nextBasis,
+                                                    };
+                                                    updateStage(stage.id, { ingredients: next });
+                                                  }}
+                                                  className="h-7 px-2 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-[10.5px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer disabled:opacity-50"
+                                                >
+                                                  <option value="material_only">
+                                                    صرفاً مواد اولیه
+                                                  </option>
+                                                  <option value="full_cogs">
+                                                    مواد + حقوق و سربار
+                                                  </option>
+                                                  <option value="sale_price">
+                                                    قیمت فروش محصول
+                                                  </option>
+                                                </select>
+                                              </div>
+                                            )}
+
+                                            <label
+                                              className={`inline-flex items-center gap-1.5 text-[10.5px] font-bold cursor-pointer select-none px-1.5 py-0.5 rounded border transition-colors ${
+                                                ing.excludeFromBatchWeight
+                                                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                                                  : 'bg-transparent border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                                              } ${isPeriodLocked ? 'opacity-50 cursor-not-allowed' : ''}`}
+                                              title="در صورت فعال بودن، فقط هزینه ریالی این کالا در فرمول لحاظ می‌شود و به وزن ورودی مرحله اضافه نمی‌شود."
+                                            >
+                                              <input
+                                                type="checkbox"
                                                 disabled={isPeriodLocked}
-                                                value={activeBasis}
+                                                checked={Boolean(ing.excludeFromBatchWeight)}
                                                 onChange={(e) => {
-                                                  const nextBasis = e.target
-                                                    .value as LinkedFormulaPriceBasis;
+                                                  const checked = e.target.checked;
                                                   const next = [...(stage.ingredients || [])];
-                                                  next[iIdx] = {
+                                                  const updatedItem: ProductFormulaItem = {
                                                     ...next[iIdx],
-                                                    linkedPriceBasis: nextBasis,
                                                   };
+                                                  if (checked) {
+                                                    updatedItem.excludeFromBatchWeight = true;
+                                                  } else {
+                                                    delete updatedItem.excludeFromBatchWeight;
+                                                  }
+                                                  next[iIdx] = updatedItem;
                                                   updateStage(stage.id, { ingredients: next });
                                                 }}
-                                                className="h-7 px-2 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-[10.5px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer disabled:opacity-50"
-                                              >
-                                                <option value="material_only">
-                                                  صرفاً مواد اولیه
-                                                </option>
-                                                <option value="full_cogs">
-                                                  مواد + حقوق و سربار
-                                                </option>
-                                                <option value="sale_price">
-                                                  قیمت فروش محصول
-                                                </option>
-                                              </select>
-                                            </div>
-                                          )}
+                                                className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                                              />
+                                              <span>
+                                                {ing.excludeFromBatchWeight
+                                                  ? 'بدون تأثیر وزن (فقط ریالی)'
+                                                  : 'بدون تأثیر وزن'}
+                                              </span>
+                                            </label>
+                                          </div>
                                         </div>
                                       </td>
 
@@ -1616,6 +1672,20 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                   افزودن
                                 </ErpButton>
                               </div>
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-400 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(draftExcludeWeightByStage[stage.id])}
+                                  onChange={(e) =>
+                                    setDraftExcludeWeightByStage((p) => ({
+                                      ...p,
+                                      [stage.id]: e.target.checked,
+                                    }))
+                                  }
+                                  className="rounded border-amber-300 text-amber-600 focus:ring-amber-500"
+                                />
+                                <span>بدون تأثیر وزن در این مرحله (فقط ریالی — مانند لیبل، خلال، کاغذ کپسول، سلفون میانی و…)</span>
+                              </label>
                               {renderSelectedMaterialBar(draftMeta)}
                             </>
                           );
@@ -1772,7 +1842,8 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                       )}
 
                       {/* Live per-stage summary strip */}
-                      {stageCalc && (stageCalc.inputWeight > 0 || stageCalc.outputWeight > 0) && (() => {
+                      {stageCalc && (stageCalc.inputWeight > 0 || stageCalc.outputWeight > 0 || stageCalc.addedMaterialCost > 0) && (() => {
+                        const excludedCount = (stage.ingredients || []).filter((i) => i.excludeFromBatchWeight).length;
                         const hasOutputOverInput =
                           stage.outputWeight !== undefined &&
                           stage.outputWeight > 0 &&
@@ -1798,6 +1869,11 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                 <div className="font-black text-slate-800 dark:text-slate-100">
                                   {formatWithCommas(Math.round(stageCalc.inputWeight))} گرم
                                 </div>
+                                {excludedCount > 0 && (
+                                  <div className="text-[9.5px] font-bold text-amber-700 dark:text-amber-400">
+                                    ({toPersianDigits(excludedCount)} قلم بدون تأثیر وزن)
+                                  </div>
+                                )}
                               </div>
                               <div>
                                 <div className="text-slate-500 dark:text-slate-400">هزینه مواد مرحله</div>
