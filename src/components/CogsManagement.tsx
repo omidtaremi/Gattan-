@@ -11716,7 +11716,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         const modalUnitLabel = editingItemInline.unit === 'کیلویی' ? 'کیلو' : editingItemInline.unit;
 
         return (
-          <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
+          <div className="fixed inset-0 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-[300] font-sans" dir="rtl">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -12313,7 +12313,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
       <WorkshopMultiStageFormulaModal
         open={showWorkshopModal}
-        onClose={() => setShowWorkshopModal(false)}
+        onClose={() => {
+          if (editingItemInline) {
+            setEditingItemInline(null);
+            return;
+          }
+          setShowWorkshopModal(false);
+        }}
         db={db}
         activePeriodId={activePeriodId}
         selectedYear={selectedCogsYear}
@@ -12333,6 +12339,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             return [pid, { sharedLabor: entry.sharedLabor, overheadCost: entry.overheadCost }];
           })
         )}
+        onQuickEditItem={openInlineItemEditor}
         onUpdateDb={onUpdateDb}
       />
 

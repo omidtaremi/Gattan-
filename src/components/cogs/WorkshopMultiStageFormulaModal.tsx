@@ -25,6 +25,7 @@ import {
   CheckCircle2,
   Scale,
   Users,
+  Edit,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -46,10 +47,13 @@ import { nextSimpleId } from '../../utils/simpleId';
 import {
   buildBatchAndTargetFormulaData,
   calculateMultiStageFormula,
+  findConversionForMaterial,
   hasMultiStageConfig,
+  resolveFormulaMaterial,
   syncFlatIngredientsFromStages,
   type LaborRateContext,
 } from '../../utils/multiStageCogsEngine';
+import { resolveItemCogsProfile } from '../../shared/itemSpecs';
 import {
   doesFormulaMatchProduct,
   formatWithCommas,
@@ -75,6 +79,8 @@ export interface WorkshopMultiStageFormulaModalProps {
   wipCostMap?: Record<string, number>;
   /** Estimated monthly shared labor and overhead per product unit (1 kg or 1 unit) from CogsManagement. */
   estimatedPoolByProductId?: Record<string, { sharedLabor: number; overheadCost: number }>;
+  /** Opens the quick inline item & calibration editor modal in CogsManagement. */
+  onQuickEditItem?: (item: Item) => void;
   onUpdateDb: (updated: AppDatabase) => void;
 }
 
@@ -106,6 +112,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
   resolveRawPrice,
   wipCostMap,
   estimatedPoolByProductId,
+  onQuickEditItem,
   onUpdateDb,
 }) => {
   const feedback = useErpFeedback();
@@ -190,23 +197,253 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
     [periodProducts]
   );
 
-  const materialOptions = useMemo(() => {
-    const rawOpts = periodItems.map((it) => ({
-      value: getMaterialFormulaKey(it),
-      label: it.name,
-      subLabel: `ماده اولیه · ${it.unit}`,
-      searchText: `${it.name} ${it.code || ''} ${it.accountId || ''}`,
-    }));
+  const formatUnitPriceDisplay = (price: number): string => {
+    if (!Number.isFinite(price) || price <= 0) return '۰';
+    if (price >= 100 || Number.isInteger(price)) {
+      return formatWithCommas(Math.round(price));
+    }
+    return formatWithCommas(Number(price.toFixed(price < 10 ? 2 : 1)));
+  };
+
+  interface WorkshopMaterialMeta {
+    key: string;
+    isWip: boolean;
+    rawItem?: Item;
+    wipProduct?: Product;
+    label: string;
+    code: string;
+    mainUnit: string;
+    unitLabel: string;
+    consumptionUnit: string;
+    factor: number;
+    standardWastePercent: number;
+    purchasePrice: number;
+    unitPricePerConsumption: number;
+    packageType?: string;
+  }
+
+  const { materialOptions, materialMetaByKey } = useMemo(() => {
+    const metaMap: Record<string, WorkshopMaterialMeta> = {};
+
+    const rawOpts = periodItems.map((it) => {
+      const key = getMaterialFormulaKey(it);
+      const conv = findConversionForMaterial(key, periodConversions, it);
+      const profile = resolveItemCogsProfile(it, conv);
+      const factor = profile.factor > 0 ? profile.factor : 1;
+      const purchasePrice = resolveRawPrice ? Number(resolveRawPrice(it) || 0) : Number(it.price || 0);
+      const unitLabel = it.unit === 'کیلویی' ? 'کیلو' : it.unit === 'عددی' ? 'عدد' : it.unit;
+      const unitPricePerConsumption =
+        (purchasePrice / factor) * (profile.wasteMultiplier && profile.wasteMultiplier > 0 ? profile.wasteMultiplier : 1);
+
+      metaMap[key] = {
+        key,
+        isWip: false,
+        rawItem: it,
+        label: it.name,
+        code: it.code || '',
+        mainUnit: it.unit,
+        unitLabel,
+        consumptionUnit: profile.consumptionUnit || 'گرم',
+        factor,
+        standardWastePercent: profile.standardWastePercent || 0,
+        purchasePrice,
+        unitPricePerConsumption,
+        packageType: it.packageType,
+      };
+
+      const pricePart = `${formatWithCommas(Math.round(purchasePrice))} ریال / ${unitLabel}`;
+      const consumptionPart =
+        profile.consumptionUnit && profile.consumptionUnit !== unitLabel
+          ? ` (مصرف: ${profile.consumptionUnit})`
+          : '';
+      return {
+        value: key,
+        label: it.name,
+        subLabel: `ماده اولیه · ${pricePart}${consumptionPart}${it.code ? ` · کد: ${toPersianDigits(it.code)}` : ''}`,
+        searchText: `${it.name} ${it.code || ''} ${it.accountId || ''} ${it.unit} ${profile.consumptionUnit || ''}`,
+      };
+    });
+
     const wipOpts = periodProducts
       .filter((p) => p.isWip && p.id !== targetProductId)
-      .map((w) => ({
-        value: getProductFormulaKey(w),
+      .map((w) => {
+        const key = getProductFormulaKey(w);
+        const wUnitStr = String(w.unit || '').trim();
+        const isKg = wUnitStr === 'کیلو' || wUnitStr === 'کیلوگرم' || wUnitStr === 'کیلویی';
+        const unitLabel = isKg ? 'کیلو' : w.unit;
+        const consumptionUnit = isKg ? 'گرم' : 'عدد';
+        const factor = isKg ? 1000 : 1;
+        const purchasePrice =
+          wipCostMap && wipCostMap[w.id] !== undefined
+            ? Number(wipCostMap[w.id] || 0)
+            : Number(w.cogsPrice || w.purchaseCost || 0);
+        const unitPricePerConsumption = factor > 0 ? purchasePrice / factor : 0;
+
+        metaMap[key] = {
+          key,
+          isWip: true,
+          wipProduct: w,
+          label: w.name,
+          code: w.code || '',
+          mainUnit: w.unit,
+          unitLabel,
+          consumptionUnit,
+          factor,
+          standardWastePercent: 0,
+          purchasePrice,
+          unitPricePerConsumption,
+          packageType: w.packageType,
+        };
+
+        return {
+          value: key,
+          label: w.name,
+          subLabel: `پایه مشترک · ${formatWithCommas(Math.round(purchasePrice))} ریال / ${unitLabel}${w.code ? ` · کد: ${toPersianDigits(w.code)}` : ''}`,
+          searchText: `${w.name} ${w.code || ''} ${w.accountId || ''} ${w.unit}`,
+        };
+      });
+
+    return {
+      materialOptions: [...wipOpts, ...rawOpts],
+      materialMetaByKey: metaMap,
+    };
+  }, [periodItems, periodProducts, periodConversions, targetProductId, resolveRawPrice, wipCostMap]);
+
+  const resolveWorkshopMaterialMeta = (matKey: string): WorkshopMaterialMeta | undefined => {
+    if (!matKey) return undefined;
+    if (materialMetaByKey[matKey]) return materialMetaByKey[matKey];
+    const resolved = resolveFormulaMaterial(matKey, periodItems, periodProducts);
+    if (resolved.item) {
+      const it = resolved.item;
+      const conv = findConversionForMaterial(matKey, periodConversions, it);
+      const profile = resolveItemCogsProfile(it, conv);
+      const factor = profile.factor > 0 ? profile.factor : 1;
+      const purchasePrice = resolveRawPrice ? Number(resolveRawPrice(it) || 0) : Number(it.price || 0);
+      const unitLabel = it.unit === 'کیلویی' ? 'کیلو' : it.unit === 'عددی' ? 'عدد' : it.unit;
+      return {
+        key: matKey,
+        isWip: false,
+        rawItem: it,
+        label: it.name,
+        code: it.code || '',
+        mainUnit: it.unit,
+        unitLabel,
+        consumptionUnit: profile.consumptionUnit || 'گرم',
+        factor,
+        standardWastePercent: profile.standardWastePercent || 0,
+        purchasePrice,
+        unitPricePerConsumption:
+          (purchasePrice / factor) * (profile.wasteMultiplier && profile.wasteMultiplier > 0 ? profile.wasteMultiplier : 1),
+        packageType: it.packageType,
+      };
+    }
+    if (resolved.wip) {
+      const w = resolved.wip;
+      const wUnitStr = String(w.unit || '').trim();
+      const isKg = wUnitStr === 'کیلو' || wUnitStr === 'کیلوگرم' || wUnitStr === 'کیلویی';
+      const unitLabel = isKg ? 'کیلو' : w.unit;
+      const factor = isKg ? 1000 : 1;
+      const purchasePrice =
+        wipCostMap && wipCostMap[w.id] !== undefined
+          ? Number(wipCostMap[w.id] || 0)
+          : Number(w.cogsPrice || w.purchaseCost || 0);
+      return {
+        key: matKey,
+        isWip: true,
+        wipProduct: w,
         label: w.name,
-        subLabel: `پایه مشترک / نیمه‌ساخته · ${w.unit}`,
-        searchText: `${w.name} ${w.code || ''} ${w.accountId || ''}`,
-      }));
-    return [...wipOpts, ...rawOpts];
-  }, [periodItems, periodProducts, targetProductId]);
+        code: w.code || '',
+        mainUnit: w.unit,
+        unitLabel,
+        consumptionUnit: isKg ? 'گرم' : 'عدد',
+        factor,
+        standardWastePercent: 0,
+        purchasePrice,
+        unitPricePerConsumption: factor > 0 ? purchasePrice / factor : 0,
+        packageType: w.packageType,
+      };
+    }
+    return undefined;
+  };
+
+  const renderSelectedMaterialBar = (meta: WorkshopMaterialMeta | undefined) => {
+    if (!meta) return null;
+    return (
+      <div className="bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 px-2.5 py-2 rounded-lg flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[10.5px] text-slate-600 dark:text-slate-300 tabular-nums">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          {meta.code && (
+            <>
+              <span>
+                کد: <strong className="text-slate-900 dark:text-slate-100">{toPersianDigits(meta.code)}</strong>
+              </span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+            </>
+          )}
+          <span>
+            واحد اصلی: <strong className="text-slate-900 dark:text-slate-100">{meta.mainUnit}</strong>
+          </span>
+          <span className="text-slate-300 dark:text-slate-600">|</span>
+          <span>
+            واحد مصرف: <strong className="text-sky-700 dark:text-cyan-300">{meta.consumptionUnit}</strong>
+          </span>
+          <span className="text-slate-300 dark:text-slate-600">|</span>
+          <span>
+            قیمت:{' '}
+            <strong className="text-emerald-700 dark:text-emerald-400">
+              {formatWithCommas(Math.round(meta.purchasePrice))} ریال / {meta.unitLabel}
+            </strong>
+          </span>
+          <span className="text-slate-300 dark:text-slate-600">|</span>
+          <span>
+            کالیبراسیون:{' '}
+            <strong className="text-amber-700 dark:text-amber-400">
+              ۱ {meta.unitLabel} = {toPersianDigits(meta.factor)} {meta.consumptionUnit}
+            </strong>
+          </span>
+          {!meta.isWip && meta.rawItem && (
+            <>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span>
+                بسته‌بندی:{' '}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {meta.packageType || '—'}
+                  {meta.rawItem.weightPerPackage ? ` (×${toPersianDigits(meta.rawItem.weightPerPackage)})` : ''}
+                </strong>
+              </span>
+            </>
+          )}
+          {meta.standardWastePercent > 0 && (
+            <>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span>
+                پرت استاندارد:{' '}
+                <strong className="text-amber-700 dark:text-amber-400">
+                  {toPersianDigits(meta.standardWastePercent)}٪
+                </strong>
+              </span>
+            </>
+          )}
+        </div>
+
+        {!meta.isWip && meta.rawItem && onQuickEditItem ? (
+          <button
+            type="button"
+            disabled={isPeriodLocked}
+            onClick={() => onQuickEditItem(meta.rawItem!)}
+            title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+            className="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-500/40 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-[10.5px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+          >
+            <Edit className="w-3 h-3" />
+            <span>ویرایش سریع کالا</span>
+          </button>
+        ) : meta.isWip ? (
+          <span className="px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold shrink-0">
+            پایه مشترک / نیمه‌ساخته
+          </span>
+        ) : null}
+      </div>
+    );
+  };
 
   const sectionOptions = useMemo(
     () =>
@@ -924,22 +1161,42 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                             <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
                               <tr>
                                 <th className="py-1.5 px-2 text-right font-bold">ماده اولیه / پایه مشترک</th>
+                                <th className="py-1.5 px-2 text-center font-bold w-32">قیمت واحد (ریال)</th>
                                 <th className="py-1.5 px-2 text-center font-bold w-28">مقدار</th>
                                 <th className="py-1.5 px-2 text-left font-bold w-28">هزینه (ریال)</th>
-                                <th className="py-1.5 px-2 w-10"></th>
+                                <th className="py-1.5 px-2 w-16 text-center font-bold">عملیات</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
                               {(stage.ingredients || []).map((ing, iIdx) => {
                                 const info = stageCalc?.itemsBreakdown[iIdx]?.eval;
+                                const matMeta = resolveWorkshopMaterialMeta(ing.rawMaterialId);
+                                const purchaseUnitLabel = matMeta?.unitLabel || 'کیلو';
+                                const consumptionUnitLabel = info?.consumptionUnit || matMeta?.consumptionUnit || 'گرم';
+                                const effectivePurchasePrice = matMeta?.purchasePrice || 0;
                                 return (
                                   <tr key={`${stage.id}-${iIdx}`}>
                                     <td className="py-1.5 px-2 font-medium text-slate-800 dark:text-slate-100">
-                                      {info?.label || ing.rawMaterialId}
-                                      {info?.isWip && (
-                                        <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                                          (پایه مشترک)
+                                      <div>
+                                        {info?.label || ing.rawMaterialId}
+                                        {info?.isWip && (
+                                          <span className="mr-1.5 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
+                                            (پایه مشترک)
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center">
+                                      <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                                        {formatWithCommas(Math.round(effectivePurchasePrice))}{' '}
+                                        <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                          / {purchaseUnitLabel}
                                         </span>
+                                      </div>
+                                      {consumptionUnitLabel !== purchaseUnitLabel && (info?.unitPrice || 0) > 0 && (
+                                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                          {formatUnitPriceDisplay(info?.unitPrice || 0)} ریال / {consumptionUnitLabel}
+                                        </div>
                                       )}
                                     </td>
                                     <td className="py-1.5 px-2 text-center">
@@ -960,7 +1217,7 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                           className="w-16 h-7 px-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center text-xs"
                                         />
                                         <span className="text-[10px] text-slate-500">
-                                          {info?.consumptionUnit || 'گرم'}
+                                          {consumptionUnitLabel}
                                         </span>
                                       </div>
                                     </td>
@@ -968,13 +1225,27 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                                       {formatWithCommas(Math.round(info?.totalCost || 0))}
                                     </td>
                                     <td className="py-1.5 px-1 text-center">
-                                      <button
-                                        type="button"
-                                        onClick={() => removeIngredientFromStage(stage.id, iIdx)}
-                                        className="text-slate-400 hover:text-red-500 cursor-pointer"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
+                                      <div className="inline-flex items-center justify-center gap-1">
+                                        {!matMeta?.isWip && matMeta?.rawItem && onQuickEditItem && (
+                                          <button
+                                            type="button"
+                                            disabled={isPeriodLocked}
+                                            onClick={() => onQuickEditItem(matMeta.rawItem!)}
+                                            title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+                                            className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                          >
+                                            <Edit className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => removeIngredientFromStage(stage.id, iIdx)}
+                                          title="حذف از مرحله"
+                                          className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
                                     </td>
                                   </tr>
                                 );
@@ -984,37 +1255,49 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                         </div>
                       )}
 
-                      {/* Quick add ingredient bar */}
-                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_110px_auto] gap-2 items-center">
-                        <SearchableSelect
-                          options={materialOptions}
-                          value={draftMatByStage[stage.id] || ''}
-                          onChange={(val) => setDraftMatByStage((p) => ({ ...p, [stage.id]: val }))}
-                          placeholder="افزودن ماده اولیه یا پایه مشترک..."
-                        />
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.1"
-                          placeholder="مقدار (گرم)"
-                          value={draftQtyByStage[stage.id] || ''}
-                          onChange={(e) => setDraftQtyByStage((p) => ({ ...p, [stage.id]: e.target.value }))}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              addIngredientToStage(stage.id);
-                            }
-                          }}
-                          className="h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-center tabular-nums"
-                        />
-                        <ErpButton
-                          variant="secondary"
-                          size="sm"
-                          icon={<Plus className="w-3.5 h-3.5" />}
-                          onClick={() => addIngredientToStage(stage.id)}
-                        >
-                          افزودن
-                        </ErpButton>
+                      {/* Quick add ingredient bar + Selected Material Info Strip */}
+                      <div className="space-y-2">
+                        {(() => {
+                          const draftMatKey = draftMatByStage[stage.id] || '';
+                          const draftMeta = resolveWorkshopMaterialMeta(draftMatKey);
+                          return (
+                            <>
+                              <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_auto] gap-2 items-center">
+                                <SearchableSelect
+                                  options={materialOptions}
+                                  value={draftMatKey}
+                                  onChange={(val) => setDraftMatByStage((p) => ({ ...p, [stage.id]: val }))}
+                                  placeholder="افزودن ماده اولیه یا پایه مشترک..."
+                                  searchPlaceholder="جستجو بر اساس نام، کد یا واحد..."
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.1"
+                                  placeholder={`مقدار (${draftMeta?.consumptionUnit || 'گرم'})`}
+                                  value={draftQtyByStage[stage.id] || ''}
+                                  onChange={(e) => setDraftQtyByStage((p) => ({ ...p, [stage.id]: e.target.value }))}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      addIngredientToStage(stage.id);
+                                    }
+                                  }}
+                                  className="h-10 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-center tabular-nums"
+                                />
+                                <ErpButton
+                                  variant="secondary"
+                                  size="sm"
+                                  icon={<Plus className="w-3.5 h-3.5" />}
+                                  onClick={() => addIngredientToStage(stage.id)}
+                                >
+                                  افزودن
+                                </ErpButton>
+                              </div>
+                              {renderSelectedMaterialBar(draftMeta)}
+                            </>
+                          );
+                        })()}
                       </div>
 
                       {/* Output weight / qty row (matches printed workshop form!) */}
@@ -1272,21 +1555,41 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                     <div className="space-y-1">
                       {packagingItems.map((pkg, idx) => {
                         const evalInfo = preview.packagingBreakdown[idx]?.eval;
+                        const pkgMeta = resolveWorkshopMaterialMeta(pkg.rawMaterialId);
                         return (
                           <div
                             key={idx}
-                            className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 tabular-nums"
+                            className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 tabular-nums"
                           >
-                            <span className="font-medium truncate">{evalInfo?.label || pkg.rawMaterialId}</span>
-                            <div className="flex items-center gap-3 shrink-0">
+                            <div className="min-w-0">
+                              <div className="font-medium truncate">{evalInfo?.label || pkg.rawMaterialId}</div>
+                              {pkgMeta && (
+                                <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                                  {formatWithCommas(Math.round(pkgMeta.purchasePrice))} ریال / {pkgMeta.unitLabel}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0">
                               <span className="text-slate-500">
-                                {toPersianDigits(pkg.quantity)} {evalInfo?.consumptionUnit || 'عدد'}
+                                {toPersianDigits(pkg.quantity)} {evalInfo?.consumptionUnit || pkgMeta?.consumptionUnit || 'عدد'}
                               </span>
                               <span className="font-bold">{formatWithCommas(Math.round(evalInfo?.totalCost || 0))} ریال</span>
+                              {!pkgMeta?.isWip && pkgMeta?.rawItem && onQuickEditItem && (
+                                <button
+                                  type="button"
+                                  disabled={isPeriodLocked}
+                                  onClick={() => onQuickEditItem(pkgMeta.rawItem!)}
+                                  title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+                                  className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setPackagingItems((prev) => prev.filter((_, i) => i !== idx))}
-                                className="text-slate-400 hover:text-red-500 cursor-pointer"
+                                title="حذف قلم بسته‌بندی"
+                                className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -1296,25 +1599,36 @@ export const WorkshopMultiStageFormulaModal: React.FC<WorkshopMultiStageFormulaM
                       })}
                     </div>
                   )}
-                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_100px_auto] gap-2 items-center">
-                    <SearchableSelect
-                      options={materialOptions}
-                      value={draftPkgMat}
-                      onChange={setDraftPkgMat}
-                      placeholder="جعبه، لیبل، سلفون..."
-                    />
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.1"
-                      placeholder="تعداد / مقدار"
-                      value={draftPkgQty}
-                      onChange={(e) => setDraftPkgQty(e.target.value)}
-                      className="h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
-                    />
-                    <ErpButton variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={addPackagingItem}>
-                      افزودن
-                    </ErpButton>
+                  <div className="space-y-2">
+                    {(() => {
+                      const draftPkgMeta = resolveWorkshopMaterialMeta(draftPkgMat);
+                      return (
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_auto] gap-2 items-center">
+                            <SearchableSelect
+                              options={materialOptions}
+                              value={draftPkgMat}
+                              onChange={setDraftPkgMat}
+                              placeholder="جعبه، لیبل، سلفون..."
+                              searchPlaceholder="جستجو بر اساس نام، کد یا واحد..."
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.1"
+                              placeholder={`مقدار (${draftPkgMeta?.consumptionUnit || 'عدد'})`}
+                              value={draftPkgQty}
+                              onChange={(e) => setDraftPkgQty(e.target.value)}
+                              className="h-10 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center tabular-nums"
+                            />
+                            <ErpButton variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={addPackagingItem}>
+                              افزودن
+                            </ErpButton>
+                          </div>
+                          {renderSelectedMaterialBar(draftPkgMeta)}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
