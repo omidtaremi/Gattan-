@@ -1423,6 +1423,12 @@ export function executeCopyFromPeriod(
       if (row.fixedShiftId) {
         cloned.fixedShiftId = findTargetRef('productionSections', row.fixedShiftId, (s, t) => norm(s.name) === norm(t.name));
       }
+      if (row.insuranceSortOrder !== undefined && row.insuranceSortOrder !== null && Number.isFinite(Number(row.insuranceSortOrder)) && Number(row.insuranceSortOrder) > 0) {
+        cloned.insuranceSortOrder = Math.floor(Number(row.insuranceSortOrder));
+      }
+      if (row.samanSortOrder !== undefined && row.samanSortOrder !== null && Number.isFinite(Number(row.samanSortOrder)) && Number(row.samanSortOrder) > 0) {
+        cloned.samanSortOrder = Math.floor(Number(row.samanSortOrder));
+      }
     } else if (section === 'personnelAllocations') {
       cloned.departmentCategoryId =
         ensureTargetRef('departments', row.departmentCategoryId, (s, t) => norm(s.name) === norm(t.name), 'دپارتمان‌های تولید') ||

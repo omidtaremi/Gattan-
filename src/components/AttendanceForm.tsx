@@ -24,6 +24,7 @@ import {
 } from '../utils/payrollSettlementSync';
 import {
   buildCandidateShiftsPool,
+  getCircularMinutesDiff,
   runSmartShiftDiagnosticEngine,
   SmartShiftDiagnosticCandidate,
   SmartShiftSourceCategory
@@ -1259,44 +1260,47 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       const targetCode = mismatch.employee.employeeCode || mismatch.employee.attendanceCode || '';
       const cleanDate = normalizeDateStr(mismatch.dateStr);
 
-      const existingAssign = updatedAssignments.find(a =>
+      const existingMatches = updatedAssignments.filter(a =>
         a.periodId === activePeriodId &&
         a.date && normalizeDateStr(a.date) === cleanDate &&
         isShiftAssignmentForEmployee(a, mismatch.employee)
       );
+      const firstExisting = existingMatches[0];
 
-      if (existingAssign) {
-        updatedAssignments = updatedAssignments.map(a =>
-          a.id === existingAssign.id ? {
-            ...a,
-            periodId: activePeriodId,
-            year: Number(selectedYear),
-            month: Number(selectedMonth),
-            deptId: suggestedShift.shiftId,
-            shiftId: suggestedShift.shiftId,
-            employeeId: mismatch.employee.id,
-            employeeCode: targetCode || a.employeeCode,
-            isOnLeave: false,
-            date: cleanDate
-          } : a
-        );
-      } else {
-        const newAssign = {
-          id: genSaId(),
-          periodId: activePeriodId,
-          year: Number(selectedYear),
-          month: Number(selectedMonth),
-          dayName: mismatch.weekday,
-          shiftId: suggestedShift.shiftId,
-          deptId: suggestedShift.shiftId,
-          employeeCode: targetCode,
-          employeeId: mismatch.employee.id,
-          isSubstitute: false,
-          isOnLeave: false,
-          date: cleanDate
-        };
-        updatedAssignments.push(newAssign);
-      }
+      // Remove ALL duplicate date-specific assignments for this employee & date in activePeriodId
+      updatedAssignments = updatedAssignments.filter(a => !(
+        a.periodId === activePeriodId &&
+        a.date && normalizeDateStr(a.date) === cleanDate &&
+        isShiftAssignmentForEmployee(a, mismatch.employee)
+      ));
+
+      const unifiedAssign: ShiftAssignment = firstExisting ? {
+        ...firstExisting,
+        periodId: activePeriodId,
+        year: Number(selectedYear),
+        month: Number(selectedMonth),
+        dayName: mismatch.weekday || firstExisting.dayName,
+        deptId: suggestedShift.shiftId,
+        shiftId: suggestedShift.shiftId,
+        employeeId: mismatch.employee.id,
+        employeeCode: targetCode || firstExisting.employeeCode,
+        isOnLeave: false,
+        date: cleanDate
+      } : {
+        id: genSaId(),
+        periodId: activePeriodId,
+        year: Number(selectedYear),
+        month: Number(selectedMonth),
+        dayName: mismatch.weekday,
+        shiftId: suggestedShift.shiftId,
+        deptId: suggestedShift.shiftId,
+        employeeCode: targetCode,
+        employeeId: mismatch.employee.id,
+        isSubstitute: false,
+        isOnLeave: false,
+        date: cleanDate
+      };
+      updatedAssignments.push(unifiedAssign);
 
       const resolvedName = resolveShiftDisplayName(suggestedShift.shiftId);
       updatedAttendanceRecords = updatedAttendanceRecords.map(r =>
@@ -4493,7 +4497,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   };
 
   // Handler to apply records fetched online directly from XFace 60 N (ZMM510) device
-  const handleApplyRecordsFromDevice = (newRecords: AttendanceRecord[]) => {
+  const handleApplyRecordsFromDevice = async (newRecords: AttendanceRecord[]) => {
     if (isMonthLocked) {
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان ثبت تردد از دستگاه وجود ندارد.');
       return;
@@ -4528,6 +4532,21 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       const curMonthLabel = monthsList.find(m => m.value === targetMonth)?.label || `ماه ${targetMonth}`;
       feedback.info(`ترددهای واکشی‌شده از دستگاه حاوی اطلاعاتی برای ماه انتخابی «${curMonthLabel} ${toPersianDigits(targetYear)}» نمی‌باشند.`);
       return;
+    }
+
+    const existingMonthRecords = (db.attendanceRecords || []).filter(
+      r => r.periodId === activePeriodId && Number(r.year) === targetYear && Number(r.month) === targetMonth
+    );
+    if (existingMonthRecords.length > 0) {
+      const curMonthLabel = monthsList.find(m => m.value === targetMonth)?.label || `ماه ${targetMonth}`;
+      const ok = await feedback.confirm({
+        title: 'جایگزینی ترددهای ماه انتخابی',
+        message: `برای «${curMonthLabel} ${toPersianDigits(targetYear)}» هم‌اکنون ${toPersianDigits(existingMonthRecords.length)} رکورد تردد ثبت شده است. با ادامه، ترددهای قبلی این ماه (شامل اصلاحات دستی) با ${toPersianDigits(monthMatchingRecords.length)} رکورد جدید دستگاه جایگزین می‌شود. آیا مطمئن هستید؟`,
+        confirmLabel: 'جایگزینی ترددهای این ماه',
+        cancelLabel: 'انصراف',
+        tone: 'danger',
+      });
+      if (!ok) return;
     }
 
     // Merge with records from other periods/months
@@ -4829,8 +4848,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           let bestSec = capSections[0];
           let bestDist = Number.MAX_SAFE_INTEGER;
           capSections.forEach(cs => {
-            const dStart = Math.abs(actualMin - timeToMinutes(toEnglishDigits(cs.startTime).trim()));
-            const dEnd = Math.abs(actualMin - timeToMinutes(toEnglishDigits(cs.endTime).trim()));
+            const dStart = getCircularMinutesDiff(actualMin, timeToMinutes(toEnglishDigits(cs.startTime).trim()));
+            const dEnd = getCircularMinutesDiff(actualMin, timeToMinutes(toEnglishDigits(cs.endTime).trim()));
             const d = Math.min(dStart, dEnd);
             if (d < bestDist) {
               bestDist = d;
@@ -4869,8 +4888,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
       const startMin = timeToMinutes(secStartTime);
       const endMin = timeToMinutes(secEndTime);
-      const diffStart = Math.abs(actualMin - startMin);
-      const diffEnd = Math.abs(actualMin - endMin);
+      const diffStart = getCircularMinutesDiff(actualMin, startMin);
+      const diffEnd = getCircularMinutesDiff(actualMin, endMin);
 
       let newTimes: string[] = [];
       let newStatuses: number[] = [];
@@ -4976,11 +4995,12 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const originalRec = records.find(r => r.id === recordId);
     if (!originalRec || originalRec.times.length !== 1) return;
 
-    const matchedEmployee = (db.personnel || []).find(p => p.id === originalRec.employeeId);
+    const matchedEmployee = allPeriodPersonnel.find(p => p.id === originalRec.employeeId)
+      || (originalRec.attendanceCode ? findPersonnel(originalRec.attendanceCode) : undefined);
     if (!matchedEmployee) return;
 
-    // Find selected section
-    const section = (db.productionSections || []).find(sec => sec.id === sectionId);
+    // Find selected section strictly within active period
+    const section = periodProductionSections.find(sec => sec.id === sectionId);
     let resolvedStart = '';
     let resolvedEnd = '';
     let displayShiftTitle = '';
@@ -4991,7 +5011,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       displayShiftTitle = section.name || 'بخش مستقل';
     } else {
       displayShiftTitle = sectionId === 'none' ? 'بدون بخش (مرخصی/تعطیل)' : '[شیفت نا مشخص]';
-      const fallbackSec = (db.productionSections || []).find(sec => sec.id === fallbackSectionId);
+      const fallbackSec = periodProductionSections.find(sec => sec.id === fallbackSectionId);
       if (fallbackSec) {
         resolvedStart = fallbackSec.startTime;
         resolvedEnd = fallbackSec.endTime;
@@ -5009,8 +5029,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const endMin = timeToMinutes(secEndTime);
     const actualMin = timeToMinutes(singleTime);
 
-    const diffStart = Math.abs(actualMin - startMin);
-    const diffEnd = Math.abs(actualMin - endMin);
+    const diffStart = getCircularMinutesDiff(actualMin, startMin);
+    const diffEnd = getCircularMinutesDiff(actualMin, endMin);
 
     let newTimes: string[] = [];
     let newStatuses: number[] = [];
@@ -5050,8 +5070,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       }
     }
 
-    const originalTimes = [...originalRec.times];
-    const originalStatuses = originalRec.statuses ? [...originalRec.statuses] : [0];
+    // Preserve existing raw original punches once and for all
+    const originalTimes = originalRec.originalTimes && originalRec.originalTimes.length > 0
+      ? [...originalRec.originalTimes]
+      : [...originalRec.times];
+    const originalStatuses = originalRec.originalStatuses && originalRec.originalStatuses.length > 0
+      ? [...originalRec.originalStatuses]
+      : (originalRec.statuses ? [...originalRec.statuses] : [0]);
 
     // Update pendingCorrectedRecords
     const updatedPending = pendingCorrectedRecords.map(rec => {
@@ -5102,20 +5127,97 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       return;
     }
     if (pendingCorrectedRecords) {
+      let updatedAssignments = [...(db.shiftAssignments || [])];
+      const genSaId = createSimpleIdGenerator(updatedAssignments, getPrefixForCollection('shiftAssignments'));
+      let assignmentsChanged = false;
+
+      const approvedReportsById = new Map<string, any>();
+      correctionReports.forEach((rep: any) => {
+        if (approvedReportIds.includes(rep.id)) {
+          approvedReportsById.set(rep.id, rep);
+        }
+      });
+
       const finalRecords = records.map(originalRec => {
         const isApproved = approvedReportIds.includes(originalRec.id);
         if (isApproved) {
-          const correctedRec = pendingCorrectedRecords.find(r => r.id === originalRec.id);
-          return correctedRec || originalRec;
+          const correctedRec = pendingCorrectedRecords.find(r => r.id === originalRec.id) || originalRec;
+          const report = approvedReportsById.get(originalRec.id);
+          const chosenSectionId = report?.selectedSectionId;
+
+          if (chosenSectionId && chosenSectionId !== 'none') {
+            const emp = report.employee
+              || allPeriodPersonnel.find(p => p.id === correctedRec.employeeId)
+              || (correctedRec.attendanceCode ? findPersonnel(correctedRec.attendanceCode) : undefined);
+            const cleanDate = normalizeDateStr(correctedRec.date);
+            const resolvedShiftName = resolveShiftDisplayName(chosenSectionId);
+
+            if (emp && cleanDate) {
+              const targetCode = emp.employeeCode || emp.attendanceCode || correctedRec.attendanceCode || '';
+              const existingMatches = updatedAssignments.filter(a =>
+                a.periodId === activePeriodId &&
+                a.date && normalizeDateStr(a.date) === cleanDate &&
+                isShiftAssignmentForEmployee(a, emp)
+              );
+              const firstExisting = existingMatches[0];
+
+              // Remove any duplicate date-specific assignments for this employee & date in activePeriodId
+              updatedAssignments = updatedAssignments.filter(a => !(
+                a.periodId === activePeriodId &&
+                a.date && normalizeDateStr(a.date) === cleanDate &&
+                isShiftAssignmentForEmployee(a, emp)
+              ));
+
+              const unifiedAssign: ShiftAssignment = firstExisting ? {
+                ...firstExisting,
+                periodId: activePeriodId,
+                year: Number(selectedYear),
+                month: Number(selectedMonth),
+                dayName: report.weekday || firstExisting.dayName || '',
+                shiftId: chosenSectionId,
+                deptId: chosenSectionId,
+                employeeId: emp.id,
+                employeeCode: targetCode || firstExisting.employeeCode,
+                isOnLeave: false,
+                date: cleanDate,
+              } : {
+                id: genSaId(),
+                periodId: activePeriodId,
+                year: Number(selectedYear),
+                month: Number(selectedMonth),
+                dayName: report.weekday || '',
+                shiftId: chosenSectionId,
+                deptId: chosenSectionId,
+                employeeId: emp.id,
+                employeeCode: targetCode,
+                isSubstitute: false,
+                isOnLeave: false,
+                date: cleanDate,
+              };
+              updatedAssignments.push(unifiedAssign);
+              assignmentsChanged = true;
+            }
+
+            return {
+              ...correctedRec,
+              shiftId: chosenSectionId,
+              shiftName: resolvedShiftName,
+            };
+          }
+
+          return correctedRec;
         }
         return originalRec;
       });
 
-      persistMonthRecordsToDb(finalRecords);
+      persistMonthRecordsToDb(
+        finalRecords,
+        assignmentsChanged ? { shiftAssignments: updatedAssignments } : undefined
+      );
       setPendingCorrectedRecords(null);
       setApprovedReportIds([]);
       setShowReportsModal(false);
-      feedback.success('اصلاحات هوشمند با موفقیت به جدول ترددها اعمال و در سیستم ثبت گردید.');
+      feedback.success('اصلاحات هوشمند و شیفت‌های متناظر با موفقیت در سیستم ثبت گردید.');
     }
   };
 
@@ -5199,6 +5301,10 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   };
 
   const handleReevaluateMonthErrors = () => {
+    if (isMonthLocked) {
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان بازارزیابی خطاهای تردد وجود ندارد.');
+      return;
+    }
     if (records.length === 0) return;
     let clearedCount = 0;
     const updated = records.map(r => {
@@ -5571,7 +5677,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   };
 
   // Persist current month's attendance edits immediately to AppDatabase
-  const persistMonthRecordsToDb = (nextMonthRecords: AttendanceRecord[]) => {
+  const persistMonthRecordsToDb = (nextMonthRecords: AttendanceRecord[], extraDbPatch?: Partial<AppDatabase>) => {
     const normalizedRecords = nextMonthRecords.map(r => ({
       ...r,
       periodId: activePeriodId,
@@ -5595,6 +5701,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     });
     onUpdateDb({
       ...db,
+      ...(extraDbPatch || {}),
       attendanceRecords: [...baseRecords, ...normalizedRecords]
     });
     setRecords(normalizedRecords);
