@@ -87,6 +87,7 @@ export interface PayrollNavigationShellProps {
   onUnlockDocument?: () => void;
   onOpenCopyFromPeriod?: () => void;
   onOpenYearlySummary?: () => void;
+  monthlyDocumentStatusSlot?: React.ReactNode;
   onNavigate: (target: {
     activeTab: PayrollActiveTab;
     payrollSubTab?: PayrollSubTab;
@@ -358,6 +359,7 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
   onUnlockDocument,
   onOpenCopyFromPeriod,
   onOpenYearlySummary,
+  monthlyDocumentStatusSlot,
   onNavigate,
 }) => {
   const [jumpQuery, setJumpQuery] = useState('');
@@ -739,19 +741,84 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
         </div>
       </div>
 
-      {/* CONTEXT STRIP: Personnel Count + Lock Status (Right) & Month Selector + Unlock Button (Left, Monthly only) */}
+      {/* CONTEXT STRIP: Month Selector (Right, Monthly) / Breadcrumb (Right, Non-monthly) & Personnel Count + Lock Status (Left) */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-1">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-          {activeGroup !== 'monthly' && (
+        {/* Right side (RTL start): Month Selector in Monthly Operations, or Breadcrumb in other groups */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {activeGroup === 'monthly' ? (
             <>
+              <label
+                htmlFor="payroll-active-month-select"
+                className="text-xs font-extrabold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+              >
+                ماه انتخابی:
+              </label>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={calcMonth <= 1}
+                  onClick={handlePrevMonth}
+                  title="ماه قبل"
+                  className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <select
+                  id="payroll-active-month-select"
+                  aria-label="انتخاب ماه"
+                  value={calcMonth}
+                  onChange={(e) => onMonthChange(Number(e.target.value))}
+                  className="min-h-[38px] min-w-[138px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-extrabold text-slate-900 dark:text-white leading-6 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 cursor-pointer shrink-0 shadow-xs"
+                >
+                  {PERSIAN_MONTHS.map((mName, idx) => (
+                    <option
+                      key={mName}
+                      value={idx + 1}
+                      className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold"
+                    >
+                      {mName}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={calcMonth >= 12}
+                  onClick={handleNextMonth}
+                  title="ماه بعد"
+                  className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+              </div>
+              <span className="text-xs font-bold text-slate-600 dark:text-slate-300 px-2.5 h-[38px] inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
+                {toPersianDigits(calcYear)}
+              </span>
+              {hasRegisteredPayroll && isMonthLocked && onUnlockDocument && !monthlyDocumentStatusSlot && (
+                <button
+                  type="button"
+                  disabled={isPeriodLocked}
+                  onClick={onUnlockDocument}
+                  title="بازگشایی قفل سند حقوق بدون بازمحاسبه یا تغییر مقادیر"
+                  className="inline-flex items-center gap-1.5 h-[38px] px-3.5 rounded-xl text-xs font-extrabold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer shadow-xs whitespace-nowrap shrink-0"
+                >
+                  <Unlock className="w-3.5 h-3.5 shrink-0" />
+                  <span>بازگشایی سند حقوق</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
               <span>حقوق و دستمزد</span>
               <span className="opacity-50">/</span>
               <span>{activeGroupLabel}</span>
               <span className="opacity-50">/</span>
               <span className="font-extrabold text-slate-800 dark:text-slate-100">{activeItemLabel}</span>
-              <span className="opacity-40 mx-0.5">•</span>
-            </>
+            </div>
           )}
+        </div>
+
+        {/* Left side (RTL end): Personnel Count + Lock Status */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
           <span>
             پرسنل دوره:{' '}
             <strong className="font-extrabold text-slate-700 dark:text-slate-200 tabular-nums">
@@ -776,70 +843,6 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
             </>
           )}
         </div>
-
-        {/* Dedicated spacious Month Selector + Unlock Button (only in Monthly Operations) */}
-        {activeGroup === 'monthly' && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <label
-              htmlFor="payroll-active-month-select"
-              className="text-xs font-extrabold text-slate-600 dark:text-slate-300 whitespace-nowrap"
-            >
-              ماه انتخابی:
-            </label>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={calcMonth <= 1}
-                onClick={handlePrevMonth}
-                title="ماه قبل"
-                className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-              <select
-                id="payroll-active-month-select"
-                aria-label="انتخاب ماه"
-                value={calcMonth}
-                onChange={(e) => onMonthChange(Number(e.target.value))}
-                className="min-h-[38px] min-w-[138px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-extrabold text-slate-900 dark:text-white leading-6 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 cursor-pointer shrink-0 shadow-xs"
-              >
-                {PERSIAN_MONTHS.map((mName, idx) => (
-                  <option
-                    key={mName}
-                    value={idx + 1}
-                    className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold"
-                  >
-                    {mName}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={calcMonth >= 12}
-                onClick={handleNextMonth}
-                title="ماه بعد"
-                className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-            </div>
-            <span className="text-xs font-bold text-slate-600 dark:text-slate-300 px-2.5 h-[38px] inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
-              {toPersianDigits(calcYear)}
-            </span>
-            {hasRegisteredPayroll && isMonthLocked && onUnlockDocument && (
-              <button
-                type="button"
-                disabled={isPeriodLocked}
-                onClick={onUnlockDocument}
-                title="بازگشایی قفل سند حقوق بدون بازمحاسبه یا تغییر مقادیر"
-                className="inline-flex items-center gap-1.5 h-[38px] px-3.5 rounded-xl text-xs font-extrabold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer shadow-xs whitespace-nowrap shrink-0"
-              >
-                <Unlock className="w-3.5 h-3.5 shrink-0" />
-                <span>بازگشایی سند حقوق</span>
-              </button>
-            )}
-          </div>
-        )}
       </div>
 
       {/* MONTHLY STEPPER CARD (Matching attached screenshot) */}
@@ -940,6 +943,13 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
               );
             })}
           </div>
+
+          {/* Shared Monthly Payroll Document Status Panel (below step buttons, shared across all monthly steps) */}
+          {monthlyDocumentStatusSlot && (
+            <div className="pt-1">
+              {monthlyDocumentStatusSlot}
+            </div>
+          )}
         </div>
       )}
 

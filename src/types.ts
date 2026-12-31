@@ -598,6 +598,8 @@ export interface Personnel {
   dailySalaryInsurance?: number;
   shiftScheduleType?: 'rotating' | 'fixed';
   fixedShiftId?: string;
+  insuranceSortOrder?: number; // ردیف نمایش اختصاصی در لیست بیمه تأمین اجتماعی
+  samanSortOrder?: number; // ردیف نمایش اختصاصی در لیست حسابداری سامان
   personnel?: any; // Nested personnel object to save all fields
 }
 

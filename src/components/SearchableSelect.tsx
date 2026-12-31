@@ -55,7 +55,14 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [portalStyle, setPortalStyle] = useState<React.CSSProperties>({});
+  const HIDDEN_PORTAL_STYLE: React.CSSProperties = {
+    position: 'fixed',
+    top: -9999,
+    left: -9999,
+    visibility: 'hidden',
+    zIndex: 9999,
+  };
+  const [portalStyle, setPortalStyle] = useState<React.CSSProperties>(HIDDEN_PORTAL_STYLE);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
@@ -85,15 +92,23 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
 
   useEffect(() => {
     if (!open || !listRef.current) return;
-    const activeEl = listRef.current.querySelector<HTMLElement>(
+    const listEl = listRef.current;
+    const activeEl = listEl.querySelector<HTMLElement>(
       `[data-option-index="${activeIndex}"]`
     );
-    activeEl?.scrollIntoView({ block: 'nearest' });
+    if (!activeEl) return;
+    const itemTop = activeEl.offsetTop;
+    const itemBottom = itemTop + activeEl.offsetHeight;
+    if (itemTop < listEl.scrollTop) {
+      listEl.scrollTop = itemTop;
+    } else if (itemBottom > listEl.scrollTop + listEl.clientHeight) {
+      listEl.scrollTop = itemBottom - listEl.clientHeight;
+    }
   }, [activeIndex, open, filteredOptions.length]);
 
   useEffect(() => {
     if (!open) return;
-    const t = setTimeout(() => inputRef.current?.focus(), 10);
+    const t = setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 10);
     const onOutside = (ev: MouseEvent) => {
       const target = ev.target as Node;
       if (
@@ -112,7 +127,18 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   }, [open]);
 
   useLayoutEffect(() => {
-    if (!open || !usePortal || !triggerRef.current) return;
+    if (!open || !usePortal || !triggerRef.current) {
+      if (!open && usePortal) {
+        setPortalStyle({
+          position: 'fixed',
+          top: -9999,
+          left: -9999,
+          visibility: 'hidden',
+          zIndex: 9999,
+        });
+      }
+      return;
+    }
     const updatePosition = () => {
       if (!triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
@@ -129,6 +155,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
         position: 'fixed',
         left: clampedLeft,
         width: desiredWidth,
+        visibility: 'visible',
         zIndex: 9999,
         ...(openUp
           ? { bottom: window.innerHeight - rect.top + 4 }

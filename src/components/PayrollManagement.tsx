@@ -80,9 +80,17 @@ import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { 
   Users, Search, Plus, Trash, Trash2, Printer, CheckCircle, FileSpreadsheet, Sparkles, Layers,
   DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
-  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Lock, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows
+  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Lock, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows, ListOrdered
 } from 'lucide-react';
 import { PayrollDetailedGlModal } from './payroll/PayrollDetailedGlModal';
+import { PayrollListOrderModal } from './payroll/PayrollListOrderModal';
+import {
+  CustomListOrderKind,
+  PayrollDisplaySortMode,
+  filterInsuredPayrollRows,
+  normalizeSortOrderValue,
+  sortPayrollRowsByMode,
+} from '../utils/payrollSortOrder';
 
 const AttendanceForm = lazy(() => import('./AttendanceForm'));
 const AttendanceSettingsForm = lazy(() => import('./AttendanceSettingsForm'));
@@ -1877,6 +1885,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   // --- States for Iranian Labor Standard Payslip Modal ---
   const [isPayslipModalOpen, setIsPayslipModalOpen] = useState<boolean>(false);
   const [isPayrollGlModalOpen, setIsPayrollGlModalOpen] = useState<boolean>(false);
+  const [payrollDisplaySortMode, setPayrollDisplaySortMode] = useState<PayrollDisplaySortMode>('erp');
+  const [payrollOnlyInsuredFilter, setPayrollOnlyInsuredFilter] = useState<boolean>(false);
+  const [isListOrderModalOpen, setIsListOrderModalOpen] = useState<boolean>(false);
+  const [listOrderModalInitialTab, setListOrderModalInitialTab] = useState<CustomListOrderKind>('insurance');
   const [selectedPayslipEmpCode, setSelectedPayslipEmpCode] = useState<string | undefined>(undefined);
   const [showYearlySummaryModal, setShowYearlySummaryModal] = useState<boolean>(false);
 
@@ -5362,6 +5374,59 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     activePeriodId
   ]);
 
+  // Display-only sorted & optionally insured-filtered payroll rows (NEVER alters payroll formulas)
+  const isInsuranceOnlyFilterEffective = payrollDisplaySortMode === 'insurance' && payrollOnlyInsuredFilter;
+
+  const displayedLockedPayrollItems = useMemo(() => {
+    const filtered = filterInsuredPayrollRows(
+      monthlyRegisteredPayrollItems,
+      isInsuranceOnlyFilterEffective,
+      (item) => Number(item.insuranceDaysCount ?? item.workDaysCount ?? 0)
+    );
+    return sortPayrollRowsByMode(filtered, payrollDisplaySortMode, (item) => {
+      const emp = personnelByCodeMap.get(item.employeeCode);
+      if (!emp) return undefined;
+      return payrollDisplaySortMode === 'insurance' ? emp.insuranceSortOrder : emp.samanSortOrder;
+    });
+  }, [monthlyRegisteredPayrollItems, isInsuranceOnlyFilterEffective, payrollDisplaySortMode, personnelByCodeMap]);
+
+  const displayedActivePayrollRows = useMemo(() => {
+    const filtered = filterInsuredPayrollRows(
+      attendancePayrollCalculations.rows,
+      isInsuranceOnlyFilterEffective,
+      (row) => Number(row.userInsuranceDaysCount ?? 0)
+    );
+    return sortPayrollRowsByMode(filtered, payrollDisplaySortMode, (row) => {
+      const emp = personnelByCodeMap.get(row.employee?.employeeCode) || row.employee;
+      if (!emp) return undefined;
+      return payrollDisplaySortMode === 'insurance' ? emp.insuranceSortOrder : emp.samanSortOrder;
+    });
+  }, [attendancePayrollCalculations.rows, isInsuranceOnlyFilterEffective, payrollDisplaySortMode, personnelByCodeMap]);
+
+  const handleSavePersonnelListOrders = (
+    updates: Record<string, { insuranceSortOrder?: number; samanSortOrder?: number }>
+  ) => {
+    if (isPeriodLocked) {
+      feedback.info('دوره مالی قفل شده است و امکان تغییر ترتیب لیست‌ها وجود ندارد.');
+      return;
+    }
+    const nextPersonnel = (db.personnel || []).map((p) => {
+      if (p.periodId !== activePeriodId) return p;
+      const patch = updates[p.id];
+      if (!patch) return p;
+      return {
+        ...p,
+        insuranceSortOrder: patch.insuranceSortOrder,
+        samanSortOrder: patch.samanSortOrder,
+      };
+    });
+    onUpdateDb({
+      ...db,
+      personnel: nextPersonnel,
+    });
+    feedback.success('ترتیب اختصاصی لیست بیمه و حسابداری سامان با موفقیت ذخیره شد.');
+  };
+
   const activeAttendancePerfRows = useMemo(() => {
     const sourceRows =
       isMonthLocked && activeRegisteredPayrollPeriod?.attendancePerformanceSnapshot?.length
@@ -5969,8 +6034,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
     const isShowingLocked = isMonthLocked && monthlyRegisteredPayrollItems && monthlyRegisteredPayrollItems.length > 0;
 
-    if (!isShowingLocked && attendancePayrollCalculations.rows && attendancePayrollCalculations.rows.length > 0) {
-      rowsToPrint = attendancePayrollCalculations.rows.map((r, idx) => {
+    if (!isShowingLocked && displayedActivePayrollRows && displayedActivePayrollRows.length > 0) {
+      rowsToPrint = displayedActivePayrollRows.map((r, idx) => {
         const otPay = r.overtimePay || 0;
         const friPay = r.fridayWorkPay || 0;
         const holPay = r.totalHolidayWorkPay || 0;
@@ -6013,8 +6078,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           netPayable: r.netPayableUser || 0
         };
       });
-    } else if (monthlyRegisteredPayrollItems && monthlyRegisteredPayrollItems.length > 0) {
-      rowsToPrint = monthlyRegisteredPayrollItems.map((item, idx) => {
+    } else if (displayedLockedPayrollItems && displayedLockedPayrollItems.length > 0) {
+      rowsToPrint = displayedLockedPayrollItems.map((item, idx) => {
         const emp = personnelByCodeMap.get(item.employeeCode);
         const depInfo = getPayrollDepartureBadgeInfo(emp);
         const friPay = item.fridayWorkPay || 0;
@@ -6711,7 +6776,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     ];
     const isShowingLocked = isMonthLocked && monthlyRegisteredPayrollItems && monthlyRegisteredPayrollItems.length > 0;
     const rowsList = isShowingLocked
-      ? monthlyRegisteredPayrollItems.map(item => {
+      ? displayedLockedPayrollItems.map(item => {
           const emp = personnel.find(p => p.employeeCode === item.employeeCode);
           const snapRow = lockedPerfSnapByEmpCodeMap.get(String(item.employeeCode || '').trim());
           const workDays = item.workDaysCount ?? 30;
@@ -6767,7 +6832,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             (item.payableAmount || 0).toString()
           ];
         })
-      : attendancePayrollCalculations.rows.map(r => [
+      : displayedActivePayrollRows.map(r => [
           r.employee.employeeCode || '',
           r.employee.insuranceCode || '',
           r.employee.firstName || '',
@@ -6813,7 +6878,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const isShowingLocked = isMonthLocked && monthlyRegisteredPayrollItems && monthlyRegisteredPayrollItems.length > 0;
     let rows: any[] = [];
     if (isShowingLocked) {
-      rows = monthlyRegisteredPayrollItems.map(item => {
+      rows = displayedLockedPayrollItems.map(item => {
         const emp = personnel.find(p => p.employeeCode === item.employeeCode);
         const snapRow = lockedPerfSnapByEmpCodeMap.get(String(item.employeeCode || '').trim());
         const workDays = item.workDaysCount ?? 30;
@@ -6866,7 +6931,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         };
       });
     } else {
-      rows = attendancePayrollCalculations.rows || [];
+      rows = displayedActivePayrollRows || [];
     }
 
     if (rows.length === 0) {
@@ -6946,18 +7011,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   const handleSaveShift = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPeriodLocked || isMonthLocked) {
+      feedback.info(
+        isPeriodLocked
+          ? 'دوره مالی قفل شده است و امکان ویرایش شیفت‌ها وجود ندارد.'
+          : 'سند حقوق این ماه قفل شده است و امکان ویرایش شیفت‌ها وجود ندارد.'
+      );
+      return;
+    }
     if (!shiftName.trim()) return;
 
     const otherPeriodSections = (db.productionSections || []).filter(s => s.periodId !== activePeriodId);
     let updatedPeriodSections;
-    let updatedAssigns = [...shiftAssignmentsList];
+    const updatedAssigns = [...shiftAssignmentsList];
     if (editingShiftId) {
       updatedPeriodSections = shiftsList.map(s =>
         s.id === editingShiftId
           ? { ...s, periodId: activePeriodId, name: shiftName.trim(), startTime: shiftStart, endTime: shiftEnd, minStaff: s.minStaff ?? 1 }
           : s
       );
-      updatedAssigns = shiftAssignmentsList.filter(a => a.shiftId !== editingShiftId && a.deptId !== editingShiftId);
     } else {
       const newSec = {
         id: nextSimpleId(db.productionSections || [], getPrefixForCollection('productionSections')),
@@ -9826,6 +9898,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [isSubjectToUnemploymentPremium, setIsSubjectToUnemploymentPremium] = useState(true);
   const [isSubjectToWorkerPremium, setIsSubjectToWorkerPremium] = useState(true);
   const [isInsuranceOnly, setIsInsuranceOnly] = useState(false);
+  const [insuranceSortOrderInput, setInsuranceSortOrderInput] = useState('');
+  const [samanSortOrderInput, setSamanSortOrderInput] = useState('');
 
   // ====== DOCUMENTS STATES ======
   const [hasNationalCardCopy, setHasNationalCardCopy] = useState(false);
@@ -12152,6 +12226,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setIsSubjectToUnemploymentPremium(true);
     setIsSubjectToWorkerPremium(true);
     setIsInsuranceOnly(false);
+    setInsuranceSortOrderInput('');
+    setSamanSortOrderInput('');
     setGender('مرد');
     setMaritalStatus('مجرد');
     setChildrenList([]);
@@ -12304,6 +12380,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       isSubjectToUnemploymentPremium: isSubjectToUnemploymentPremium,
       isSubjectToWorkerPremium: isSubjectToWorkerPremium,
       isInsuranceOnly: isInsuranceOnly,
+      insuranceSortOrder: normalizeSortOrderValue(insuranceSortOrderInput),
+      samanSortOrder: normalizeSortOrderValue(samanSortOrderInput),
       gender: gender,
       maritalStatus: maritalStatus,
       childrenList: childrenList,
@@ -12548,6 +12626,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setIsSubjectToUnemploymentPremium(emp.isSubjectToUnemploymentPremium !== undefined ? emp.isSubjectToUnemploymentPremium : true);
     setIsSubjectToWorkerPremium(emp.isSubjectToWorkerPremium !== undefined ? emp.isSubjectToWorkerPremium : true);
     setIsInsuranceOnly(Boolean(emp.isInsuranceOnly));
+    setInsuranceSortOrderInput(emp.insuranceSortOrder ? String(emp.insuranceSortOrder) : '');
+    setSamanSortOrderInput(emp.samanSortOrder ? String(emp.samanSortOrder) : '');
     setGender(emp.gender || 'مرد');
     setMaritalStatus(emp.maritalStatus || (emp.isMarried ? 'متاهل' : 'مجرد'));
     setChildrenList(emp.childrenList || []);
@@ -12623,6 +12703,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       isSubjectToUnemploymentPremium: isSubjectToUnemploymentPremium,
       isSubjectToWorkerPremium: isSubjectToWorkerPremium,
       isInsuranceOnly: isInsuranceOnly,
+      insuranceSortOrder: normalizeSortOrderValue(insuranceSortOrderInput),
+      samanSortOrder: normalizeSortOrderValue(samanSortOrderInput),
       gender: gender,
       maritalStatus: maritalStatus,
       childrenList: childrenList,
@@ -14387,8 +14469,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     let sumEmployerPension = 0, sumEmployerUnemp = 0, sumWorkerIns = 0, sumTotalIns23 = 0;
     let sumTaxableBase = 0, sumPayrollTax = 0, sumSupplementary = 0, sumDeductions = 0, sumNet = 0;
 
-    for (let idx = 0; idx < monthlyRegisteredPayrollItems.length; idx++) {
-      const i = monthlyRegisteredPayrollItems[idx];
+    for (let idx = 0; idx < displayedLockedPayrollItems.length; idx++) {
+      const i = displayedLockedPayrollItems[idx];
       const snapRow = lockedPerfSnapByEmpCodeMap.get(String(i.employeeCode || '').trim());
       const workDays = i.workDaysCount ?? 30;
       const attDays = i.attendanceDaysWorked ?? snapRow?.daysWorkedCount ?? snapRow?.attendanceDaysWorked ?? workDays;
@@ -14459,7 +14541,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const sumGrossBase = sumBase + sumFood + sumHousing + sumChild + sumMarriage + sumSeniority + sumEidi + sumYears;
 
     return {
-      count: monthlyRegisteredPayrollItems.length,
+      count: displayedLockedPayrollItems.length,
       sumWorkedMin, sumOtMin, sumFridayMin, sumHolidayMin,
       sumOtRoundedHours, sumFridayRoundedHours, sumHolidayRoundedHours,
       sumAttendanceDays, sumWorkDays, sumInsuranceDays, sumDailyBase, sumDailyIns,
@@ -14470,7 +14552,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       sumEmployerPension, sumEmployerUnemp, sumWorkerIns, sumTotalIns23,
       sumTaxableBase, sumPayrollTax, sumSupplementary, sumDeductions, sumNet,
     };
-  }, [activeTab, payrollSubTab, calcSubSection, isMonthLocked, monthlyRegisteredPayrollItems, lockedPerfSnapByEmpCodeMap]);
+  }, [activeTab, payrollSubTab, calcSubSection, isMonthLocked, monthlyRegisteredPayrollItems.length, displayedLockedPayrollItems, lockedPerfSnapByEmpCodeMap]);
 
   const activePayrollTotals = useMemo(() => {
     if (
@@ -14478,11 +14560,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       payrollSubTab !== 'calc_attendance' ||
       calcSubSection !== 'payroll_calc' ||
       (isMonthLocked && monthlyRegisteredPayrollItems.length > 0) ||
-      attendancePayrollCalculations.rows.length === 0
+      displayedActivePayrollRows.length === 0
     ) {
       return null;
     }
-    const rows = attendancePayrollCalculations.rows;
+    const rows = displayedActivePayrollRows;
     let sumWorkedMinutes = 0, sumOtMinutes = 0, sumFridayMinutes = 0, sumHolidayMinutes = 0;
     let sumOtRoundedHours = 0, sumFridayRoundedHours = 0, sumHolidayRoundedHours = 0;
     let sumDaysWorked = 0, sumUserWorkDays = 0, sumUserInsuranceDays = 0;
@@ -14548,7 +14630,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       sumEmployerIns20, sumUnempIns3, sumWorkerIns7, sumTotalIns30,
       sumTaxBase, sumTaxWorker, sumSupplementary, sumDeductions, sumNetPayable,
     };
-  }, [activeTab, payrollSubTab, calcSubSection, isMonthLocked, monthlyRegisteredPayrollItems.length, attendancePayrollCalculations.rows]);
+  }, [activeTab, payrollSubTab, calcSubSection, isMonthLocked, monthlyRegisteredPayrollItems.length, displayedActivePayrollRows]);
 
   // ==========================================
   // MONTHLY PAYROLL STATUS & ACTIONS PANEL (Step 5)
@@ -15107,6 +15189,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           totalPeriodPersonnelCount={personnel.length}
           onUnlockDocument={handleUnlockDocumentOnly}
           onOpenYearlySummary={() => setShowYearlySummaryModal(true)}
+          monthlyDocumentStatusSlot={renderMonthlyPayrollStatusPanel()}
           onNavigate={(target) => {
             setActiveTab(target.activeTab);
             if (target.payrollSubTab) setPayrollSubTab(target.payrollSubTab);
@@ -16502,6 +16585,43 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               پوشش بیمه تأمین اجتماعی برای این پرسنل غیرفعال است.
                             </div>
                           )}
+
+                          {/* ترتیب اختصاصی نمایش در لیست بیمه و حسابداری سامان */}
+                          <div className="pt-3 border-t border-slate-800/80 space-y-2">
+                            <span className="text-[11px] font-black text-slate-200 block">
+                              ترتیب نمایش اختصاصی در لیست بیمه و حسابداری سامان (اختیاری)
+                            </span>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label htmlFor="emp-insurance-sort-order" className="block text-[11px] font-bold text-slate-300 mb-1">
+                                  ردیف در لیست بیمه تأمین اجتماعی
+                                </label>
+                                <input
+                                  id="emp-insurance-sort-order"
+                                  type="number"
+                                  min={1}
+                                  placeholder="مثلاً ۱"
+                                  value={insuranceSortOrderInput}
+                                  onChange={(e) => setInsuranceSortOrderInput(e.target.value)}
+                                  className="w-full px-3 py-2 border border-slate-700 rounded-xl text-xs bg-slate-900 text-slate-100 font-mono focus:outline-none focus:border-sky-500"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="emp-saman-sort-order" className="block text-[11px] font-bold text-slate-300 mb-1">
+                                  ردیف در لیست حسابداری سامان
+                                </label>
+                                <input
+                                  id="emp-saman-sort-order"
+                                  type="number"
+                                  min={1}
+                                  placeholder="مثلاً ۱"
+                                  value={samanSortOrderInput}
+                                  onChange={(e) => setSamanSortOrderInput(e.target.value)}
+                                  className="w-full px-3 py-2 border border-slate-700 rounded-xl text-xs bg-slate-900 text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+                                />
+                              </div>
+                            </div>
+                          </div>
 
                           {/* بخش بیمه تکمیلی درمان */}
                           <div className="pt-3 border-t border-slate-800/80 space-y-3">
@@ -18506,8 +18626,6 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
           {payrollSubTab === 'calc_attendance' && (
             <div className="space-y-5" dir="rtl">
-              {calcSubSection === 'payroll_calc' && renderMonthlyPayrollStatusPanel()}
-
               {isMonthLocked && calcSubSection === 'attendance_perf' && (
                 <div className="bg-amber-950/30 border border-amber-500/40 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-amber-200 text-xs text-right" dir="rtl">
                   <div className="flex items-center gap-2.5">
@@ -18952,6 +19070,78 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     </div>
                   </div>
 
+                  {/* Compact Display Sort Bar (ERP / Insurance List / Saman Accounting) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 rounded-xl bg-slate-950/75 border border-slate-800 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-bold text-slate-400 inline-flex items-center gap-1">
+                        <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
+                        ترتیب نمایش جدول:
+                      </span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-900 border border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => setPayrollDisplaySortMode('erp')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold transition-colors cursor-pointer ${
+                            payrollDisplaySortMode === 'erp'
+                              ? 'bg-rose-600 text-white shadow-xs'
+                              : 'text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          ترتیب ERP (پیش‌فرض)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPayrollDisplaySortMode('insurance')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold transition-colors cursor-pointer ${
+                            payrollDisplaySortMode === 'insurance'
+                              ? 'bg-sky-600 text-white shadow-xs'
+                              : 'text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          ترتیب لیست بیمه
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPayrollDisplaySortMode('saman')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold transition-colors cursor-pointer ${
+                            payrollDisplaySortMode === 'saman'
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          ترتیب حسابداری سامان
+                        </button>
+                      </div>
+
+                      {payrollDisplaySortMode === 'insurance' && (
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-950/50 border border-sky-500/35 text-[11px] font-bold text-sky-200 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={payrollOnlyInsuredFilter}
+                            onChange={(e) => setPayrollOnlyInsuredFilter(e.target.checked)}
+                            className="rounded accent-sky-500 h-3.5 w-3.5 cursor-pointer"
+                          />
+                          <span>فقط بیمه‌شدگان (روز بیمه &gt; ۰)</span>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setListOrderModalInitialTab(payrollDisplaySortMode === 'saman' ? 'saman' : 'insurance');
+                          setIsListOrderModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-extrabold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors cursor-pointer"
+                        title="تنظیم ترتیب اختصاصی لیست بیمه و حسابداری سامان (کپی/پیست از اکسل یا چیدمان دستی)"
+                      >
+                        <ListOrdered className="w-3.5 h-3.5 text-sky-400" />
+                        <span>تنظیم ترتیب</span>
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="overflow-x-auto rounded-2xl border border-slate-800 shadow-xs">
                     <table className="min-w-full text-right text-xs divide-y divide-slate-800 border-collapse" dir="rtl">
                       <thead className="bg-slate-100 text-slate-800 font-extrabold whitespace-nowrap text-[10px]">
@@ -19045,13 +19235,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       </thead>
                       <tbody className="divide-y divide-slate-300 text-slate-800 font-medium whitespace-nowrap text-[11px]">
                         {(isMonthLocked && monthlyRegisteredPayrollItems.length > 0) ? (
-                            monthlyRegisteredPayrollItems.map((item, idx) => {
+                            displayedLockedPayrollItems.length === 0 ? (
+                              <tr>
+                                <td colSpan={41} className="text-center p-10 text-slate-400 font-extrabold text-xs">
+                                  هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.
+                                </td>
+                              </tr>
+                            ) : displayedLockedPayrollItems.map((item, idx) => {
                               const emp = personnelByCodeMap.get(item.employeeCode) || {
                                 firstName: 'پرسنل',
                                 lastName: item.employeeCode,
                                 employeeCode: item.employeeCode,
                                 insuranceCode: '-'
                               } as any;
+                              const customSortNum = payrollDisplaySortMode === 'insurance'
+                                ? normalizeSortOrderValue(emp.insuranceSortOrder)
+                                : payrollDisplaySortMode === 'saman'
+                                  ? normalizeSortOrderValue(emp.samanSortOrder)
+                                  : undefined;
                               const depInfo = getPayrollDepartureBadgeInfo(emp);
                               const snapRow = lockedPerfSnapByEmpCodeMap.get(String(item.employeeCode || '').trim());
                               const rowWorkDays = item.workDaysCount ?? 30;
@@ -19078,7 +19279,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                       : 'hover:bg-slate-50 bg-emerald-50/10'
                                   }`}
                                 >
-                                  <td className="px-2 py-3 text-center text-slate-400 font-mono font-bold border-l">{toPersianDigits(idx + 1)}</td>
+                                  <td className="px-2 py-3 text-center text-slate-400 font-mono font-bold border-l">
+                                    <div>{toPersianDigits(idx + 1)}</div>
+                                    {payrollDisplaySortMode !== 'erp' && customSortNum === undefined && (
+                                      <span className="mt-0.5 inline-block px-1 py-0.5 rounded bg-slate-100 border border-slate-200 text-[9px] font-sans font-bold text-slate-500">
+                                        بدون ردیف
+                                      </span>
+                                    )}
+                                  </td>
                                   <td className="px-2 py-2.5 text-center text-slate-700 font-mono border-l font-bold">
                                     <div>{toPersianDigits(item.employeeCode)}</div>
                                     {isEmployeeWithoutContractInCalcMonth(item.employeeCode) && (
@@ -19271,12 +19479,23 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 </tr>
                               );
                             })
-                        ) : attendancePayrollCalculations.rows.length === 0 ? (
+                        ) : displayedActivePayrollRows.length === 0 ? (
                             <tr>
-                              <td colSpan={41} className="text-center p-12 text-slate-400 font-extrabold text-sm">هیچ داده محاسبه حقوقی برای این دوره یافت نشد.</td>
+                              <td colSpan={41} className="text-center p-12 text-slate-400 font-extrabold text-sm">
+                                {isInsuranceOnlyFilterEffective && attendancePayrollCalculations.rows.length > 0
+                                  ? 'هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.'
+                                  : 'هیچ داده محاسبه حقوقی برای این دوره یافت نشد.'}
+                              </td>
                             </tr>
                         ) : (
-                          attendancePayrollCalculations.rows.map((row, idx) => (
+                          displayedActivePayrollRows.map((row, idx) => {
+                            const liveEmp = personnelByCodeMap.get(row.employee?.employeeCode) || row.employee;
+                            const customSortNum = payrollDisplaySortMode === 'insurance'
+                              ? normalizeSortOrderValue(liveEmp?.insuranceSortOrder)
+                              : payrollDisplaySortMode === 'saman'
+                                ? normalizeSortOrderValue(liveEmp?.samanSortOrder)
+                                : undefined;
+                            return (
                             <tr 
                               key={row.employee.id} 
                               onClick={() => setSelectedPayrollRowEmpCode(row.employee.employeeCode)}
@@ -19286,7 +19505,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   : 'hover:bg-slate-50 bg-white'
                               }`}
                             >
-                              <td className="px-2 py-3 text-center text-slate-400 font-mono font-bold border-l">{toPersianDigits(idx + 1)}</td>
+                              <td className="px-2 py-3 text-center text-slate-400 font-mono font-bold border-l">
+                                <div>{toPersianDigits(idx + 1)}</div>
+                                {payrollDisplaySortMode !== 'erp' && customSortNum === undefined && (
+                                  <span className="mt-0.5 inline-block px-1 py-0.5 rounded bg-slate-100 border border-slate-200 text-[9px] font-sans font-bold text-slate-500">
+                                    بدون ردیف
+                                  </span>
+                                )}
+                              </td>
                               <td className="px-2 py-2.5 text-center text-slate-700 font-mono border-l">
                                 <div>{toPersianDigits(row.employee.employeeCode || '')}</div>
                                 {isEmployeeWithoutContractInCalcMonth(row.employee.employeeCode) && (
@@ -19598,7 +19824,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 })()}
                               </td>
                             </tr>
-                          ))
+                            );
+                          })
                         )}
                       </tbody>
                       {/* TABLE FOOTER SHOWING SUM OF ALL COLUMNS FOR LOCKED MONTH */}
@@ -26219,6 +26446,15 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         onSelectAllInDept={handleSelectAllDeptCapabilities}
         onCopyFromColleague={handleCopyCapabilitiesFromColleague}
         onClose={() => setCapabilityModalEmp(null)}
+      />
+
+      <PayrollListOrderModal
+        open={isListOrderModalOpen}
+        initialTab={listOrderModalInitialTab}
+        onClose={() => setIsListOrderModalOpen(false)}
+        periodPersonnel={personnel}
+        isPeriodLocked={isPeriodLocked}
+        onSaveOrders={handleSavePersonnelListOrders}
       />
 
     </div>

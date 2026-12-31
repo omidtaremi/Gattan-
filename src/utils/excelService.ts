@@ -386,6 +386,8 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     isSubjectToUnemploymentPremium: p.isSubjectToUnemploymentPremium || false,
     isSubjectToWorkerPremium: p.isSubjectToWorkerPremium || false,
     isInsuranceOnly: p.isInsuranceOnly || false,
+    insuranceSortOrder: p.insuranceSortOrder ?? '',
+    samanSortOrder: p.samanSortOrder ?? '',
     gender: p.gender || '',
     maritalStatus: p.maritalStatus || '',
     childrenList: JSON.stringify(p.childrenList || []),
@@ -2142,6 +2144,18 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       isSubjectToUnemploymentPremium: r.isSubjectToUnemploymentPremium !== undefined ? parseBoolean(r.isSubjectToUnemploymentPremium) : undefined,
       isSubjectToWorkerPremium: r.isSubjectToWorkerPremium !== undefined ? parseBoolean(r.isSubjectToWorkerPremium) : undefined,
       isInsuranceOnly: r.isInsuranceOnly !== undefined ? parseBoolean(r.isInsuranceOnly) : (r['صرفاً بیمه'] !== undefined ? parseBoolean(r['صرفاً بیمه']) : undefined),
+      insuranceSortOrder: (() => {
+        const raw = r.insuranceSortOrder !== undefined ? r.insuranceSortOrder : r['ترتیب لیست بیمه'];
+        if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+        const n = Math.floor(parseNumber(raw));
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      })(),
+      samanSortOrder: (() => {
+        const raw = r.samanSortOrder !== undefined ? r.samanSortOrder : r['ترتیب حسابداری سامان'];
+        if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+        const n = Math.floor(parseNumber(raw));
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      })(),
       gender: r.gender ? String(r.gender) as any : undefined,
       maritalStatus: r.maritalStatus ? String(r.maritalStatus) as any : undefined,
       childrenList: parseJSON(r.childrenList, []),
