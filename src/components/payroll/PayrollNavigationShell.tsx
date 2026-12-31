@@ -2,22 +2,24 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Simplified 4-Group Navigation & 5-Step Monthly Workflow Shell for Payroll Management.
- * Purely navigational presentation layer — delegates 100% to existing PayrollManagement state
- * without modifying any payroll calculation, persistence, or data structures.
+ * Simplified 2-Bar Navigation Shell for Payroll Management.
+ * Bar 1: 4 primary tabs + compact top Year/Month selector + lock badge + Copy icon + Quick Search icon.
+ * Bar 2 (Monthly only): slim linear 5-step bar without nested boxes or redundant stepper/breadcrumb chrome.
  */
 
 import React, { useMemo, useRef, useState, useEffect } from 'react';
 import {
-  AlertTriangle,
   BarChart3,
   Briefcase,
-  Calendar,
   Calculator,
+  Calendar,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   DollarSign,
+  Download,
   FileCheck,
   FileSpreadsheet,
   Lock,
@@ -26,7 +28,7 @@ import {
   Settings,
   SlidersHorizontal,
   Tag,
-  UserCheck,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
@@ -43,6 +45,7 @@ export type PayrollActiveTab =
   | 'settlement';
 
 export type PayrollSubTab =
+  | 'import_attendance'
   | 'shifts'
   | 'attendance_records'
   | 'calc_attendance'
@@ -55,6 +58,11 @@ export type PayrollConstantsSubTab = 'baseRates' | 'insured' | 'leaveBuyout' | '
 
 export type PayrollNavGroup = 'monthly' | 'hr' | 'reports' | 'settings';
 
+const PERSIAN_MONTHS = [
+  'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
+  'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند',
+];
+
 export interface PayrollNavigationShellProps {
   activeTab: PayrollActiveTab;
   payrollSubTab: PayrollSubTab;
@@ -63,11 +71,22 @@ export interface PayrollNavigationShellProps {
   constantsSubTab: PayrollConstantsSubTab;
   curMonthName: string;
   calcYear: number;
+  calcMonth: number;
+  onYearChange?: (year: number) => void;
+  onMonthChange: (month: number) => void;
   isMonthLocked: boolean;
+  isPeriodLocked?: boolean;
+  monthRecordsCount?: number;
+  shiftMismatchCount?: number;
   perfIncompleteCount: number;
+  hasRegisteredPayroll?: boolean;
   departmentsCount: number;
   personnelCategoriesCount: number;
   personnelCount: number;
+  totalPeriodPersonnelCount?: number;
+  onUnlockDocument?: () => void;
+  onOpenCopyFromPeriod?: () => void;
+  onOpenYearlySummary?: () => void;
   onNavigate: (target: {
     activeTab: PayrollActiveTab;
     payrollSubTab?: PayrollSubTab;
@@ -88,57 +107,66 @@ interface QuickJumpItem {
 const MONTHLY_STEPS: ReadonlyArray<{
   stepNo: number;
   id: string;
-  shortLabel: string;
-  fullLabel: string;
-  hint: string;
+  label: string;
+  shortTitle: string;
+  description: string;
   payrollSubTab: PayrollSubTab;
   calcSubSection?: PayrollCalcSubSection;
   icon: React.ReactNode;
 }> = [
   {
     stepNo: 1,
+    id: 'step_import',
+    label: '۱. دریافت تردد',
+    shortTitle: 'دریافت تردد',
+    description: 'دریافت فایل DAT / اکسل یا همگام‌سازی دستگاه حضور و غیاب',
+    payrollSubTab: 'import_attendance',
+    icon: <Download className="w-4 h-4 shrink-0" />,
+  },
+  {
+    stepNo: 2,
     id: 'step_shifts',
-    shortLabel: 'شیفت‌بندی',
-    fullLabel: 'شیفت‌بندی پرسنل و بخش‌های تولید',
-    hint: 'تخصیص شیفت و خط تولید هر پرسنل در ماه فعال',
+    label: '۲. شیفت‌بندی',
+    shortTitle: 'شیفت‌بندی',
+    description: 'تنظیم برنامه شیفت هفتگی، بخش‌ها و توانمندی پرسنل',
     payrollSubTab: 'shifts',
     icon: <Calendar className="w-4 h-4 shrink-0" />,
   },
   {
-    stepNo: 2,
+    stepNo: 3,
     id: 'step_attendance',
-    shortLabel: 'ثبت تردد',
-    fullLabel: 'ورود و ویرایش ترددها',
-    hint: 'ثبت یا ورود اکسل/دستگاه حضور و غیاب',
+    label: '۳. ثبت و اصلاح تردد',
+    shortTitle: 'اصلاح تردد',
+    description: 'کنترل روزهای کارکرد، عدم تطابق شیفت و ترددهای ناقص',
     payrollSubTab: 'attendance_records',
     icon: <Clock className="w-4 h-4 shrink-0" />,
   },
   {
-    stepNo: 3,
+    stepNo: 4,
     id: 'step_perf',
-    shortLabel: 'بررسی کارکرد',
-    fullLabel: 'عملکرد حضور و غیاب',
-    hint: 'کنترل روزهای کارکرد، اضافه‌کاری و ترددهای ناقص',
+    label: '۴. بررسی کارکرد',
+    shortTitle: 'بررسی کارکرد',
+    description: 'کنترل کارنامه عملکرد حضور و غیاب، اضافه‌کاری، تعطیل‌کاری و مرخصی',
     payrollSubTab: 'calc_attendance',
     calcSubSection: 'attendance_perf',
-    icon: <UserCheck className="w-4 h-4 shrink-0" />,
+    icon: <FileCheck className="w-4 h-4 shrink-0" />,
   },
   {
-    stepNo: 4,
+    stepNo: 5,
     id: 'step_calc',
-    shortLabel: 'محاسبه و قفل حقوق',
-    fullLabel: 'محاسبه حقوق و دستمزد ماهانه',
-    hint: 'محاسبه حقوق، کسورات، بیمه، مالیات و قفل سند ماه',
+    label: '۵. محاسبه حقوق',
+    shortTitle: 'محاسبه حقوق',
+    description: 'محاسبه حقوق و دستمزد، مدیریت وضعیت سند، فیش و قفل ماه',
     payrollSubTab: 'calc_attendance',
     calcSubSection: 'payroll_calc',
     icon: <Calculator className="w-4 h-4 shrink-0" />,
   },
   {
-    stepNo: 5,
+    stepNo: 6,
     id: 'step_allocation',
-    shortLabel: 'تسهیم کارگاه',
-    fullLabel: 'تسهیم هزینه حقوق (COGS)',
-    hint: 'تسهیم هزینه دستمزد روی دپارتمان‌ها و مراکز هزینه',
+    label: '۶. تسهیم COGS',
+    shortTitle: 'تسهیم کارگاه',
+    description: 'تسهیم هزینه حقوق پرسنل بین مراکز هزینه و بهای تمام‌شده',
     payrollSubTab: 'excel',
     icon: <FileSpreadsheet className="w-4 h-4 shrink-0" />,
   },
@@ -146,36 +174,43 @@ const MONTHLY_STEPS: ReadonlyArray<{
 
 const QUICK_JUMP_ITEMS: ReadonlyArray<QuickJumpItem> = [
   {
-    id: 'qj-shifts',
-    label: '۱. شیفت‌بندی پرسنل و خطوط تولید',
+    id: 'qj-import',
+    label: '۱. دریافت تردد (دستگاه XFace / DAT / اکسل)',
     groupLabel: 'عملیات ماهانه حقوق',
-    keywords: 'شیفت بندی بخش تولید برنامه هفتگی shift',
+    keywords: 'دریافت تردد دانلود ایمپورت دستگاه xface dat اکسل import',
+    target: { activeTab: 'payroll', payrollSubTab: 'import_attendance' },
+  },
+  {
+    id: 'qj-shifts',
+    label: '۲. شیفت‌بندی پرسنل و توانمندی‌ها',
+    groupLabel: 'عملیات ماهانه حقوق',
+    keywords: 'شیفت بندی بخش تولید برنامه هفتگی توانمندی shift capability',
     target: { activeTab: 'payroll', payrollSubTab: 'shifts' },
   },
   {
     id: 'qj-attendance',
-    label: '۲. ثبت و ویرایش ترددها (حضور و غیاب)',
+    label: '۳. ثبت و اصلاح ترددها و پایش عدم تطابق شیفت',
     groupLabel: 'عملیات ماهانه حقوق',
-    keywords: 'تردد حضور غیاب دستگاه ورود خروج ساعت زنی attendance',
+    keywords: 'تردد حضور غیاب عدم تطابق ورود خروج اصلاح ساعت زنی attendance',
     target: { activeTab: 'payroll', payrollSubTab: 'attendance_records' },
   },
   {
     id: 'qj-perf',
-    label: '۳. بررسی کارکرد و عملکرد حضور و غیاب',
+    label: '۴. بررسی کارکرد (حضور و غیاب)',
     groupLabel: 'عملیات ماهانه حقوق',
-    keywords: 'کارکرد عملکرد اضافه کاری تاخیر غیبت ناقص performance',
+    keywords: 'کارکرد عملکرد بررسی اضافه کاری تاخیر غیبت ناقص performance',
     target: { activeTab: 'payroll', payrollSubTab: 'calc_attendance', calcSubSection: 'attendance_perf' },
   },
   {
     id: 'qj-calc',
-    label: '۴. محاسبه حقوق، فیش و قفل ماه',
+    label: '۵. محاسبه حقوق، فیش و قفل ماه',
     groupLabel: 'عملیات ماهانه حقوق',
-    keywords: 'محاسبه حقوق دستمزد فیش بیمه مالیات عیدی قفل سند payroll',
+    keywords: 'محاسبه حقوق دستمزد فیش بیمه مالیات عیدی قفل سند وضعیت payroll',
     target: { activeTab: 'payroll', payrollSubTab: 'calc_attendance', calcSubSection: 'payroll_calc' },
   },
   {
     id: 'qj-cogs',
-    label: '۵. تسهیم هزینه حقوق کارگاه (COGS)',
+    label: '۶. تسهیم هزینه حقوق کارگاه (COGS)',
     groupLabel: 'عملیات ماهانه حقوق',
     keywords: 'تسهیم کارگاه مراکز هزینه بهای تمام شده cogs اکسل',
     target: { activeTab: 'payroll', payrollSubTab: 'excel' },
@@ -306,20 +341,29 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
   activeTab,
   payrollSubTab,
   calcSubSection,
-  employeesSubTab,
-  constantsSubTab,
-  curMonthName,
   calcYear,
+  calcMonth,
+  onMonthChange,
   isMonthLocked,
+  isPeriodLocked = false,
+  monthRecordsCount = 0,
+  shiftMismatchCount = 0,
   perfIncompleteCount,
+  hasRegisteredPayroll = false,
   departmentsCount,
   personnelCategoriesCount,
   personnelCount,
+  totalPeriodPersonnelCount,
+  employeesSubTab,
+  onUnlockDocument,
+  onOpenCopyFromPeriod,
+  onOpenYearlySummary,
   onNavigate,
 }) => {
   const [jumpQuery, setJumpQuery] = useState('');
   const [jumpOpen, setJumpOpen] = useState(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -331,59 +375,23 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
+  useEffect(() => {
+    if (jumpOpen) {
+      window.setTimeout(() => searchInputRef.current?.focus(), 40);
+    }
+  }, [jumpOpen]);
+
   const activeGroup = deriveActivePayrollGroup(activeTab, payrollSubTab, employeesSubTab);
 
   const activeMonthlyStepIndex = useMemo(() => {
     if (activeGroup !== 'monthly') return -1;
-    if (payrollSubTab === 'shifts') return 0;
-    if (payrollSubTab === 'attendance_records') return 1;
-    if (payrollSubTab === 'calc_attendance') {
-      return calcSubSection === 'payroll_calc' ? 3 : 2;
-    }
-    if (payrollSubTab === 'excel') return 4;
+    if (payrollSubTab === 'import_attendance') return 0;
+    if (payrollSubTab === 'shifts') return 1;
+    if (payrollSubTab === 'attendance_records') return 2;
+    if (payrollSubTab === 'calc_attendance') return calcSubSection === 'payroll_calc' ? 4 : 3;
+    if (payrollSubTab === 'excel') return 5;
     return 0;
   }, [activeGroup, payrollSubTab, calcSubSection]);
-
-  const breadcrumbParts = useMemo<string[]>(() => {
-    if (activeGroup === 'monthly') {
-      const step = MONTHLY_STEPS[Math.max(0, activeMonthlyStepIndex)];
-      return ['حقوق و دستمزد', 'عملیات ماهانه حقوق', `${toPersianDigits(step.stepNo)}. ${step.fullLabel}`];
-    }
-    if (activeGroup === 'hr') {
-      const leaf =
-        activeTab === 'contracts'
-          ? 'قراردادهای پرسنلی'
-          : activeTab === 'settlement'
-            ? 'تسویه حساب پرسنل'
-            : activeTab === 'org_chart'
-              ? 'چارت سازمانی و سمت‌ها'
-              : activeTab === 'allocation_board'
-                ? 'تخصیص گرافیکی پرسنل'
-                : 'پرونده و لیست پرسنل';
-      return ['حقوق و دستمزد', 'پرسنل و امور اداری', leaf];
-    }
-    if (activeGroup === 'reports') {
-      return ['حقوق و دستمزد', 'گزارش‌ها', 'گزارش سالانه حقوق و دستمزد پرسنل'];
-    }
-    const settingsLeaf =
-      activeTab === 'payrollConstants'
-        ? (() => {
-            const subMap: Record<PayrollConstantsSubTab, string> = {
-              baseRates: 'ثوابت پایه دستمزد',
-              insured: 'اقلام مشمول بیمه',
-              leaveBuyout: 'اقلام بازخرید مرخصی',
-              taxable: 'اقلام مشمول مالیات',
-              seniority: 'نرخ پایه سنوات',
-            };
-            return `قوانین و ثوابت دستمزد / ${subMap[constantsSubTab]}`;
-          })()
-        : activeTab === 'attendanceSettings'
-          ? 'تنظیمات تردد و محاسبه حقوق'
-          : employeesSubTab === 'departments'
-            ? 'دپارتمان‌های تولید'
-            : 'دسته‌بندی‌های پرسنل';
-    return ['حقوق و دستمزد', 'تنظیمات و قوانین پایه', settingsLeaf];
-  }, [activeGroup, activeMonthlyStepIndex, activeTab, constantsSubTab, employeesSubTab]);
 
   const filteredJumpItems = useMemo(() => {
     const q = jumpQuery.trim();
@@ -400,7 +408,7 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
     if (group === 'monthly') {
       onNavigate({
         activeTab: 'payroll',
-        payrollSubTab: payrollSubTab === 'annual_personnel_report' ? 'shifts' : payrollSubTab,
+        payrollSubTab: payrollSubTab === 'annual_personnel_report' ? 'import_attendance' : payrollSubTab,
       });
     } else if (group === 'hr') {
       onNavigate({ activeTab: 'employees', employeesSubTab: 'roster' });
@@ -411,24 +419,176 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
     }
   };
 
-  const handleStepSelect = (stepIdx: number) => {
-    const step = MONTHLY_STEPS[stepIdx];
-    if (!step) return;
-    onNavigate({
-      activeTab: 'payroll',
-      payrollSubTab: step.payrollSubTab,
-      calcSubSection: step.calcSubSection,
-    });
+  const handlePrevMonth = () => {
+    if (calcMonth > 1) {
+      onMonthChange(calcMonth - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (calcMonth < 12) {
+      onMonthChange(calcMonth + 1);
+    }
+  };
+
+  const activeStep = activeMonthlyStepIndex >= 0 ? MONTHLY_STEPS[activeMonthlyStepIndex] : null;
+
+  const activeGroupLabel = useMemo(() => {
+    if (activeGroup === 'monthly') return 'عملیات ماهانه حقوق';
+    if (activeGroup === 'hr') return 'پرسنل و امور اداری';
+    if (activeGroup === 'reports') return 'گزارش‌ها';
+    return 'تنظیمات و قوانین پایه';
+  }, [activeGroup]);
+
+  const activeItemLabel = useMemo(() => {
+    if (activeGroup === 'monthly' && activeStep) return activeStep.label;
+    if (activeGroup === 'hr') {
+      if (activeTab === 'org_chart') return 'چارت سازمانی و سمت‌ها';
+      if (activeTab === 'allocation_board') return 'تخصیص گرافیکی پرسنل';
+      if (activeTab === 'contracts') return 'قراردادهای پرسنلی';
+      if (activeTab === 'settlement') return 'تسویه حساب پرسنل';
+      return 'پرونده و لیست پرسنل';
+    }
+    if (activeGroup === 'reports') return 'گزارش سالانه حقوق و دستمزد پرسنل';
+    if (activeTab === 'attendanceSettings') return 'تنظیمات تردد و محاسبه حقوق';
+    if (activeTab === 'employees' && employeesSubTab === 'departments') return 'دپارتمان‌های تولید';
+    if (activeTab === 'employees' && employeesSubTab === 'personnel_categories') return 'دسته‌بندی‌های پرسنل';
+    return 'قوانین و ثوابت دستمزد';
+  }, [activeGroup, activeStep, activeTab, employeesSubTab]);
+
+  const handlePrevStep = () => {
+    if (activeMonthlyStepIndex > 0) {
+      const prev = MONTHLY_STEPS[activeMonthlyStepIndex - 1];
+      onNavigate({
+        activeTab: 'payroll',
+        payrollSubTab: prev.payrollSubTab,
+        calcSubSection: prev.calcSubSection,
+      });
+    }
+  };
+
+  const handleNextStep = () => {
+    if (activeMonthlyStepIndex >= 0 && activeMonthlyStepIndex < MONTHLY_STEPS.length - 1) {
+      const next = MONTHLY_STEPS[activeMonthlyStepIndex + 1];
+      onNavigate({
+        activeTab: 'payroll',
+        payrollSubTab: next.payrollSubTab,
+        calcSubSection: next.calcSubSection,
+      });
+    }
+  };
+
+  const renderStepIndicator = (stepId: string, isCurrent: boolean, defaultIcon: React.ReactNode) => {
+    if (stepId === 'step_import' && monthRecordsCount > 0) {
+      return (
+        <span
+          className={`inline-flex items-center justify-center w-5 h-5 rounded-full shrink-0 ${
+            isCurrent
+              ? 'bg-white/20 text-white'
+              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+          }`}
+        >
+          <Check className="w-3 h-3 stroke-[3]" />
+        </span>
+      );
+    }
+    if (stepId === 'step_attendance') {
+      const totalIssues = shiftMismatchCount + perfIncompleteCount;
+      if (totalIssues > 0) {
+        return (
+          <span
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums shrink-0 ${
+              isCurrent
+                ? 'bg-white/25 text-white'
+                : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {toPersianDigits(totalIssues)}
+          </span>
+        );
+      }
+      if (monthRecordsCount > 0) {
+        return (
+          <span
+            className={`inline-flex items-center justify-center w-5 h-5 rounded-full shrink-0 ${
+              isCurrent
+                ? 'bg-white/20 text-white'
+                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            <Check className="w-3 h-3 stroke-[3]" />
+          </span>
+        );
+      }
+    }
+    if (stepId === 'step_perf') {
+      if (perfIncompleteCount > 0) {
+        return (
+          <span
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums shrink-0 ${
+              isCurrent
+                ? 'bg-white/25 text-white'
+                : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {toPersianDigits(perfIncompleteCount)}
+          </span>
+        );
+      }
+      if (hasRegisteredPayroll || monthRecordsCount > 0) {
+        return (
+          <span
+            className={`inline-flex items-center justify-center w-5 h-5 rounded-full shrink-0 ${
+              isCurrent
+                ? 'bg-white/20 text-white'
+                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            <Check className="w-3 h-3 stroke-[3]" />
+          </span>
+        );
+      }
+    }
+    if (stepId === 'step_calc') {
+      if (isMonthLocked) {
+        return (
+          <Lock
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isCurrent ? 'text-white' : 'text-amber-600 dark:text-amber-400'
+            }`}
+          />
+        );
+      }
+      if (hasRegisteredPayroll) {
+        return (
+          <span
+            className={`inline-flex items-center justify-center w-5 h-5 rounded-full shrink-0 ${
+              isCurrent
+                ? 'bg-white/20 text-white'
+                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            <Check className="w-3 h-3 stroke-[3]" />
+          </span>
+        );
+      }
+    }
+    return (
+      <span className={isCurrent ? 'text-white/90' : 'text-slate-400 dark:text-slate-500'}>
+        {defaultIcon}
+      </span>
+    );
   };
 
   return (
-    <div className="space-y-4">
-      {/* Row 1: Primary 4-Group Navigation + Quick Section Search */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1">
+    <div className="space-y-3">
+      {/* BAR 1: Rounded Segmented Primary Tabs (Right) + Kept Yearly Summary / Copy / Quick Search Icons (Left) */}
+      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+        {/* Right: 4 Primary Tabs inside sleek rounded segmented pill container */}
         <div
           role="tablist"
           aria-label="بخش‌های اصلی حقوق و دستمزد"
-          className="flex flex-nowrap sm:flex-wrap overflow-x-auto no-scrollbar items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+          className="inline-flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-1 p-1.5 rounded-2xl bg-slate-100/95 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 shadow-xs max-w-full"
         >
           {[
             {
@@ -460,154 +620,264 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => handleGroupClick(g.id)}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-extrabold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-[13px] transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
                   isActive
-                    ? 'bg-rose-600 text-white shadow-sm'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-rose-600 text-white font-extrabold shadow-sm shadow-rose-600/25'
+                    : 'text-slate-700 dark:text-slate-300 font-bold hover:bg-white/80 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {g.icon}
+                <span className={isActive ? 'text-white' : 'text-slate-500 dark:text-slate-400'}>
+                  {g.icon}
+                </span>
                 <span>{g.label}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Quick Section Jump Search */}
-        <div ref={searchBoxRef} className="relative w-full lg:w-72 shrink-0">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={jumpQuery}
-              onFocus={() => setJumpOpen(true)}
-              onChange={(e) => {
-                setJumpQuery(e.target.value);
-                setJumpOpen(true);
-              }}
-              placeholder="رفتن سریع به بخش (مثلاً: بیمه، تسویه، تردد)..."
-              className="w-full h-10 pr-9 pl-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-rose-500 transition-colors"
-            />
-            {jumpQuery && (
+        {/* Left: Kept compact icon buttons (Yearly Summary + Optional Copy + Quick Search) */}
+        <div className="flex items-center gap-2 shrink-0">
+          {isPeriodLocked && (
+            <span
+              title="دوره مالی قفل است"
+              className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-bold whitespace-nowrap"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>دوره قفل</span>
+            </span>
+          )}
+
+          {onOpenYearlySummary && (
+            <button
+              type="button"
+              onClick={onOpenYearlySummary}
+              title="کارنامه ۱۲ ماهه سال"
+              aria-label="کارنامه ۱۲ ماهه سال"
+              className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shadow-xs"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+            </button>
+          )}
+
+          {onOpenCopyFromPeriod && (
+            <button
+              type="button"
+              onClick={onOpenCopyFromPeriod}
+              title="کپی اطلاعات از دوره قبل"
+              aria-label="کپی اطلاعات از دوره قبل"
+              className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shadow-xs"
+            >
+              <Copy className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* Quick Search Icon + Popover */}
+          <div ref={searchBoxRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setJumpOpen((prev) => !prev)}
+              title="جست‌وجوی سریع بخش‌ها"
+              aria-label="جست‌وجوی سریع بخش‌ها"
+              className={`inline-flex items-center justify-center w-10 h-10 rounded-xl border transition-colors cursor-pointer shadow-xs ${
+                jumpOpen
+                  ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+            </button>
+
+            {jumpOpen && (
+              <div className="absolute left-0 mt-2 z-50 w-72 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+                <div className="relative border-b border-slate-200 dark:border-slate-800">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={jumpQuery}
+                    onChange={(e) => setJumpQuery(e.target.value)}
+                    placeholder="رفتن سریع به بخش (بیمه، تردد، تسویه)..."
+                    className="w-full h-10 pr-8 pl-7 bg-transparent text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                  />
+                  {jumpQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setJumpQuery('')}
+                      aria-label="پاک کردن جستجو"
+                      className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredJumpItems.length === 0 ? (
+                    <div className="px-3 py-3 text-xs text-slate-500">بخشی مطابق جستجو یافت نشد.</div>
+                  ) : (
+                    filteredJumpItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          onNavigate(item.target);
+                          setJumpOpen(false);
+                          setJumpQuery('');
+                        }}
+                        className="w-full text-right px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                          {item.label}
+                        </span>
+                        <span className="text-[10px] text-slate-500 shrink-0">{item.groupLabel}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* CONTEXT STRIP: Personnel Count + Lock Status (Right) & Month Selector + Unlock Button (Left, Monthly only) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+          {activeGroup !== 'monthly' && (
+            <>
+              <span>حقوق و دستمزد</span>
+              <span className="opacity-50">/</span>
+              <span>{activeGroupLabel}</span>
+              <span className="opacity-50">/</span>
+              <span className="font-extrabold text-slate-800 dark:text-slate-100">{activeItemLabel}</span>
+              <span className="opacity-40 mx-0.5">•</span>
+            </>
+          )}
+          <span>
+            پرسنل دوره:{' '}
+            <strong className="font-extrabold text-slate-700 dark:text-slate-200 tabular-nums">
+              {toPersianDigits(personnelCount)} نفر
+            </strong>
+            {typeof totalPeriodPersonnelCount === 'number' && totalPeriodPersonnelCount > personnelCount && (
+              <span className="mr-1 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                (کل پرونده‌ها: {toPersianDigits(totalPeriodPersonnelCount)})
+              </span>
+            )}
+          </span>
+          {activeGroup === 'monthly' && isMonthLocked && (
+            <>
+              <span className="opacity-40 mx-0.5">•</span>
+              <span
+                title="سند حقوق این ماه قفل است"
+                className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-bold"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>سند ماه قفل است</span>
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Dedicated spacious Month Selector + Unlock Button (only in Monthly Operations) */}
+        {activeGroup === 'monthly' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label
+              htmlFor="payroll-active-month-select"
+              className="text-xs font-extrabold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+            >
+              ماه انتخابی:
+            </label>
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setJumpQuery('')}
-                aria-label="پاک کردن جستجو"
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                disabled={calcMonth <= 1}
+                onClick={handlePrevMonth}
+                title="ماه قبل"
+                className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
               >
-                <X className="w-3.5 h-3.5" />
+                <ChevronRight className="w-4 h-4" />
+              </button>
+              <select
+                id="payroll-active-month-select"
+                aria-label="انتخاب ماه"
+                value={calcMonth}
+                onChange={(e) => onMonthChange(Number(e.target.value))}
+                className="min-h-[38px] min-w-[138px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-extrabold text-slate-900 dark:text-white leading-6 focus:outline-none focus:ring-2 focus:ring-rose-500/40 focus:border-rose-500 cursor-pointer shrink-0 shadow-xs"
+              >
+                {PERSIAN_MONTHS.map((mName, idx) => (
+                  <option
+                    key={mName}
+                    value={idx + 1}
+                    className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-bold"
+                  >
+                    {mName}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={calcMonth >= 12}
+                onClick={handleNextMonth}
+                title="ماه بعد"
+                className="inline-flex items-center justify-center w-9 h-[38px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 shadow-xs"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            </div>
+            <span className="text-xs font-bold text-slate-600 dark:text-slate-300 px-2.5 h-[38px] inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
+              {toPersianDigits(calcYear)}
+            </span>
+            {hasRegisteredPayroll && isMonthLocked && onUnlockDocument && (
+              <button
+                type="button"
+                disabled={isPeriodLocked}
+                onClick={onUnlockDocument}
+                title="بازگشایی قفل سند حقوق بدون بازمحاسبه یا تغییر مقادیر"
+                className="inline-flex items-center gap-1.5 h-[38px] px-3.5 rounded-xl text-xs font-extrabold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer shadow-xs whitespace-nowrap shrink-0"
+              >
+                <Unlock className="w-3.5 h-3.5 shrink-0" />
+                <span>بازگشایی سند حقوق</span>
               </button>
             )}
           </div>
+        )}
+      </div>
 
-          {jumpOpen && (
-            <div className="absolute left-0 right-0 mt-1.5 z-50 max-h-80 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredJumpItems.length === 0 ? (
-                <div className="px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
-                  بخشی مطابق جستجو یافت نشد.
-                </div>
-              ) : (
-                filteredJumpItems.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      onNavigate(item.target);
-                      setJumpOpen(false);
-                      setJumpQuery('');
-                    }}
-                    className="w-full text-right px-3.5 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                      {item.label}
-                    </span>
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-                      {item.groupLabel}
-                    </span>
-                  </button>
-                ))
+      {/* MONTHLY STEPPER CARD (Matching attached screenshot) */}
+      {activeGroup === 'monthly' && (
+        <div
+          role="navigation"
+          aria-label="مسیر گام‌به‌گام عملیات حقوق ماهانه"
+          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4 shadow-sm space-y-3"
+        >
+          {/* Stepper Header + Prev/Next Step Buttons */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              <strong className="font-extrabold text-slate-900 dark:text-slate-100">
+                مسیر گام‌به‌گام عملیات حقوق ماهانه
+              </strong>
+              {activeStep && (
+                <>
+                  <span className="mx-1.5 text-slate-400">—</span>
+                  <span>{activeStep.description}</span>
+                </>
               )}
             </div>
-          )}
-        </div>
-      </div>
 
-      {/* Row 2: Contextual Breadcrumb + Active Context Summary (Clean Unboxed Typography) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 border-t border-slate-200/80 dark:border-slate-800 pt-3">
-        <nav aria-label="مسیر فعلی" className="flex items-center flex-wrap gap-1.5 min-w-0">
-          {breadcrumbParts.map((part, idx) => (
-            <React.Fragment key={`${part}-${idx}`}>
-              {idx > 0 && <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">/</span>}
-              <span
-                className={
-                  idx === breadcrumbParts.length - 1
-                    ? 'font-bold text-slate-900 dark:text-slate-100'
-                    : 'text-slate-500 dark:text-slate-400'
-                }
-              >
-                {part}
-              </span>
-            </React.Fragment>
-          ))}
-        </nav>
-
-        <div className="flex items-center flex-wrap gap-3 text-[11px] tabular-nums">
-          <span>
-            ماه انتخابی:{' '}
-            <strong className="text-slate-800 dark:text-slate-200">
-              {curMonthName} {toPersianDigits(calcYear)}
-            </strong>
-          </span>
-          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
-          <span>
-            پرسنل دوره: <strong className="text-slate-800 dark:text-slate-200">{toPersianDigits(personnelCount)} نفر</strong>
-          </span>
-          {isMonthLocked && (
-            <>
-              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
-              <span className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300">
-                <Lock className="w-3 h-3" />
-                سند ماه قفل است
-              </span>
-            </>
-          )}
-          {perfIncompleteCount > 0 && activeGroup === 'monthly' && (
-            <>
-              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
-              <span className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300">
-                <AlertTriangle className="w-3 h-3" />
-                {toPersianDigits(perfIncompleteCount)} پرسنل با تردد ناقص
-              </span>
-            </>
-          )}
-        </div>
-      </div>
-
-      {/* Row 3: Contextual Sub-Navigation (1 Level Only — Stepper or Flat Hub) */}
-      {activeGroup === 'monthly' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/70 p-3 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
-              مسیر گام‌به‌گام عملیات حقوق ماهانه —{' '}
-              <span className="font-normal text-slate-500 dark:text-slate-400">
-                {MONTHLY_STEPS[Math.max(0, activeMonthlyStepIndex)]?.hint}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 disabled={activeMonthlyStepIndex <= 0}
-                onClick={() => handleStepSelect(activeMonthlyStepIndex - 1)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors whitespace-nowrap"
+                onClick={handlePrevStep}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
                 <span>گام قبل</span>
               </button>
               <button
                 type="button"
-                disabled={activeMonthlyStepIndex >= MONTHLY_STEPS.length - 1}
-                onClick={() => handleStepSelect(activeMonthlyStepIndex + 1)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 dark:bg-rose-600 text-white hover:bg-slate-800 dark:hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors whitespace-nowrap"
+                disabled={activeMonthlyStepIndex < 0 || activeMonthlyStepIndex >= MONTHLY_STEPS.length - 1}
+                onClick={handleNextStep}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
                 <span>گام بعد</span>
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -615,51 +885,67 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
             </div>
           </div>
 
-          <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+          {/* 6 Step Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
             {MONTHLY_STEPS.map((step, idx) => {
               const isCurrent = idx === activeMonthlyStepIndex;
-              const isCompleted = idx < activeMonthlyStepIndex;
+              const isCompleted =
+                !isCurrent &&
+                (idx < activeMonthlyStepIndex ||
+                  (step.id === 'step_import' && monthRecordsCount > 0) ||
+                  (step.id === 'step_perf' && hasRegisteredPayroll) ||
+                  (step.id === 'step_calc' && hasRegisteredPayroll));
+
               return (
-                <li key={step.id}>
-                  <button
-                    type="button"
-                    onClick={() => handleStepSelect(idx)}
-                    aria-current={isCurrent ? 'step' : undefined}
-                    className={`w-full text-right px-3 py-2.5 rounded-xl border transition-colors cursor-pointer flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
-                      isCurrent
-                        ? 'bg-rose-600 border-rose-600 text-white shadow-sm'
-                        : isCompleted
-                          ? 'bg-white dark:bg-slate-900 border-emerald-200 dark:border-emerald-800/70 text-slate-800 dark:text-slate-100 hover:border-emerald-400'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
-                    }`}
-                  >
+                <button
+                  key={step.id}
+                  type="button"
+                  title={step.label}
+                  aria-current={isCurrent ? 'step' : undefined}
+                  onClick={() =>
+                    onNavigate({
+                      activeTab: 'payroll',
+                      payrollSubTab: step.payrollSubTab,
+                      calcSubSection: step.calcSubSection,
+                    })
+                  }
+                  className={`flex items-center justify-between gap-2 px-2.5 py-2.5 rounded-xl border text-right transition-all cursor-pointer min-w-0 overflow-hidden ${
+                    isCurrent
+                      ? 'bg-rose-600 border-rose-600 text-white shadow-md shadow-rose-600/20'
+                      : isCompleted
+                      ? 'bg-emerald-50/45 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/70 text-slate-800 dark:text-slate-100 hover:border-emerald-400 dark:hover:border-emerald-600'
+                      : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:border-rose-300 dark:hover:border-rose-700 hover:bg-slate-50/70 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
                     <span
-                      className={`w-6 h-6 rounded-lg text-xs font-black tabular-nums flex items-center justify-center shrink-0 ${
+                      className={`inline-flex items-center justify-center w-6 h-6 rounded-lg text-[11px] font-black shrink-0 tabular-nums ${
                         isCurrent
                           ? 'bg-white/20 text-white'
                           : isCompleted
-                            ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                       }`}
                     >
                       {toPersianDigits(step.stepNo)}
                     </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-extrabold truncate">{step.shortLabel}</div>
-                    </div>
-                    <span className={isCurrent ? 'text-white/90' : 'text-slate-400 dark:text-slate-500'}>
-                      {step.icon}
+                    <span className="text-[11.5px] font-extrabold leading-tight truncate min-w-0">
+                      {step.shortTitle}
                     </span>
-                  </button>
-                </li>
+                  </div>
+                  <div className="shrink-0 flex items-center justify-center">
+                    {renderStepIndicator(step.id, isCurrent, step.icon)}
+                  </div>
+                </button>
               );
             })}
-          </ol>
+          </div>
         </div>
       )}
 
+      {/* HR Sub-menu Card */}
       {activeGroup === 'hr' && (
-        <div className="flex flex-nowrap sm:flex-wrap overflow-x-auto no-scrollbar items-center gap-2 pt-0.5">
+        <div className="flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-1.5 p-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
           {[
             {
               id: 'roster',
@@ -668,20 +954,6 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
               active: activeTab === 'employees' && employeesSubTab === 'roster',
               icon: <Users className="w-4 h-4 shrink-0" />,
               onClick: () => onNavigate({ activeTab: 'employees', employeesSubTab: 'roster' }),
-            },
-            {
-              id: 'org_chart',
-              label: 'چارت سازمانی و سمت‌ها',
-              active: activeTab === 'org_chart',
-              icon: <Briefcase className="w-4 h-4 shrink-0" />,
-              onClick: () => onNavigate({ activeTab: 'org_chart' }),
-            },
-            {
-              id: 'allocation_board',
-              label: 'تخصیص گرافیکی پرسنل',
-              active: activeTab === 'allocation_board',
-              icon: <SlidersHorizontal className="w-4 h-4 shrink-0" />,
-              onClick: () => onNavigate({ activeTab: 'allocation_board' }),
             },
             {
               id: 'contracts',
@@ -697,29 +969,46 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
               icon: <Receipt className="w-4 h-4 shrink-0" />,
               onClick: () => onNavigate({ activeTab: 'settlement' }),
             },
+            {
+              id: 'org_chart',
+              label: 'چارت سازمانی و سمت‌ها',
+              active: activeTab === 'org_chart',
+              icon: <Briefcase className="w-4 h-4 shrink-0" />,
+              onClick: () => onNavigate({ activeTab: 'org_chart' }),
+            },
+            {
+              id: 'allocation_board',
+              label: 'تخصیص گرافیکی پرسنل',
+              active: activeTab === 'allocation_board',
+              icon: <SlidersHorizontal className="w-4 h-4 shrink-0" />,
+              onClick: () => onNavigate({ activeTab: 'allocation_board' }),
+            },
           ].map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={item.onClick}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 item.active
-                  ? 'bg-slate-900 dark:bg-rose-600 border-slate-900 dark:border-rose-600 text-white'
-                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'bg-rose-600 border-rose-600 text-white shadow-sm shadow-rose-600/20'
+                  : 'border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               {item.icon}
               <span>{item.label}</span>
               {typeof item.count === 'number' && (
-                <span className="text-[11px] opacity-75 tabular-nums">({toPersianDigits(item.count)})</span>
+                <span className={`text-[10.5px] tabular-nums ${item.active ? 'text-white/85' : 'opacity-70'}`}>
+                  ({toPersianDigits(item.count)})
+                </span>
               )}
             </button>
           ))}
         </div>
       )}
 
+      {/* Settings Sub-menu Card */}
       {activeGroup === 'settings' && (
-        <div className="flex flex-nowrap sm:flex-wrap overflow-x-auto no-scrollbar items-center gap-2 pt-0.5">
+        <div className="flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-1.5 p-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
           {[
             {
               id: 'payrollConstants',
@@ -756,16 +1045,18 @@ export const PayrollNavigationShell: React.FC<PayrollNavigationShellProps> = ({
               key={item.id}
               type="button"
               onClick={item.onClick}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 item.active
-                  ? 'bg-slate-900 dark:bg-rose-600 border-slate-900 dark:border-rose-600 text-white'
-                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                  ? 'bg-rose-600 border-rose-600 text-white shadow-sm shadow-rose-600/20'
+                  : 'border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               {item.icon}
               <span>{item.label}</span>
               {typeof item.count === 'number' && (
-                <span className="text-[11px] opacity-75 tabular-nums">({toPersianDigits(item.count)})</span>
+                <span className={`text-[10.5px] tabular-nums ${item.active ? 'text-white/85' : 'opacity-70'}`}>
+                  ({toPersianDigits(item.count)})
+                </span>
               )}
             </button>
           ))}

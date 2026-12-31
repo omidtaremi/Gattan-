@@ -205,6 +205,8 @@ interface AnnualMonthRow {
   taxAndSupplementary: number;
   totalDeductions: number;
   netPayable: number;
+  isInsuranceOnly?: boolean;
+  insuranceReceivableFromEmployee: number;
 }
 
 export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollReportTabProps> = ({
@@ -457,6 +459,8 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           taxAndSupplementary: 0,
           totalDeductions: 0,
           netPayable: 0,
+          isInsuranceOnly: false,
+          insuranceReceivableFromEmployee: 0,
         });
         continue;
       }
@@ -544,10 +548,22 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           ? Math.round(Number(item.deductionsAmount))
           : workerInsurance7 + taxAndSupplementary;
 
-      const netPayable =
-        item.payableAmount !== undefined && item.payableAmount !== null
-          ? Math.round(Number(item.payableAmount))
-          : Math.max(0, grossSalary - totalDeductions);
+      const isInsuranceOnly = Boolean(item.isInsuranceOnly);
+      const insuranceReceivableFromEmployee = isInsuranceOnly
+        ? Math.round(
+            Number(
+              item.insuranceReceivableFromEmployee !== undefined && item.insuranceReceivableFromEmployee !== null
+                ? item.insuranceReceivableFromEmployee
+                : workerInsurance7 + employerInsurance23
+            )
+          )
+        : 0;
+
+      const netPayable = isInsuranceOnly
+        ? 0
+        : item.payableAmount !== undefined && item.payableAmount !== null
+        ? Math.round(Number(item.payableAmount))
+        : Math.max(0, grossSalary - totalDeductions);
 
       rows.push({
         month,
@@ -592,6 +608,8 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
         taxAndSupplementary,
         totalDeductions,
         netPayable,
+        isInsuranceOnly,
+        insuranceReceivableFromEmployee,
       });
     }
     return rows;
@@ -633,6 +651,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       taxAndSupplementary: 0,
       totalDeductions: 0,
       netPayable: 0,
+      insuranceReceivableFromEmployee: 0,
     };
     for (const r of lockedRows) {
       acc.regularWorkedMinutes += r.regularWorkedMinutes;
@@ -664,6 +683,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       acc.taxAndSupplementary += r.taxAndSupplementary;
       acc.totalDeductions += r.totalDeductions;
       acc.netPayable += r.netPayable;
+      acc.insuranceReceivableFromEmployee += r.insuranceReceivableFromEmployee;
     }
     return acc;
   }, [lockedRows]);
@@ -714,6 +734,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       'بیمه ۷٪ کارگر (ریال)': r.workerInsurance7,
       'مالیات و تکمیلی (ریال)': r.taxAndSupplementary,
       'خالص پرداختی ماه (ریال)': r.netPayable,
+      'بدهی بیمه ۳۰٪ بازیافتی از شخص (ریال)': r.insuranceReceivableFromEmployee,
     }));
 
     sheetRows.push({
@@ -746,6 +767,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       'بیمه ۷٪ کارگر (ریال)': totals.workerInsurance7,
       'مالیات و تکمیلی (ریال)': totals.taxAndSupplementary,
       'خالص پرداختی ماه (ریال)': totals.netPayable,
+      'بدهی بیمه ۳۰٪ بازیافتی از شخص (ریال)': totals.insuranceReceivableFromEmployee,
     });
 
     const ws = XLSX.utils.json_to_sheet(sheetRows);
@@ -1086,6 +1108,14 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           </div>
         </div>
       )}
+      {selectedEmployee && totals.insuranceReceivableFromEmployee > 0 && (
+        <div className="bg-cyan-950/35 border border-cyan-500/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-cyan-200">
+          <span>جمع بدهی بیمه ۳۰٪ بازیافتی از شخص (ماه‌های صرفاً بیمه بدون کارکرد):</span>
+          <span dir="ltr" className="font-mono font-black text-cyan-300 tabular-nums">
+            {formatWithCommas(totals.insuranceReceivableFromEmployee)} ریال
+          </span>
+        </div>
+      )}
 
       {/* Main Monthly Detailed Payroll Report Table */}
       <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden shadow-md">
@@ -1267,7 +1297,12 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
                       {formatWithCommas(row.taxAndSupplementary)}
                     </td>
                     <td className="p-2 text-left font-mono tabular-nums font-black text-emerald-400 whitespace-nowrap">
-                      {formatWithCommas(row.netPayable)}
+                      <div>{formatWithCommas(row.netPayable)}</div>
+                      {row.isInsuranceOnly && row.insuranceReceivableFromEmployee > 0 && (
+                        <div className="text-[9.5px] font-bold text-cyan-300 mt-0.5">
+                          صرفاً بیمه | طلب: {formatWithCommas(row.insuranceReceivableFromEmployee)}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}

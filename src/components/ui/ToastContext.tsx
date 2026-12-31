@@ -4,11 +4,23 @@ import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 
 export type ToastVariant = 'success' | 'error' | 'warning' | 'info';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastOptions {
+  title?: string;
+  durationMs?: number;
+  action?: ToastAction;
+}
+
 export interface ToastItem {
   id: string;
   variant: ToastVariant;
   title?: string;
   message: string;
+  action?: ToastAction;
 }
 
 export interface ConfirmOptions {
@@ -20,7 +32,7 @@ export interface ConfirmOptions {
 }
 
 interface ErpFeedbackContextValue {
-  toast: (message: string, variant?: ToastVariant, title?: string) => void;
+  toast: (message: string, variant?: ToastVariant, titleOrOptions?: string | ToastOptions) => void;
   success: (message: string, title?: string) => void;
   error: (message: string, title?: string) => void;
   warning: (message: string, title?: string) => void;
@@ -42,12 +54,22 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setToasts(prev => prev.filter(t => t.id !== id));
   }, []);
 
-  const toast = useCallback((message: string, variant: ToastVariant = 'info', title?: string) => {
+  const toast = useCallback((message: string, variant: ToastVariant = 'info', titleOrOptions?: string | ToastOptions) => {
     const id = `toast-${seqRef.current++}`;
-    setToasts(prev => [...prev.slice(-3), { id, variant, title, message }]);
+    const opts: ToastOptions =
+      typeof titleOrOptions === 'string'
+        ? { title: titleOrOptions }
+        : (titleOrOptions || {});
+    const duration =
+      typeof opts.durationMs === 'number' && opts.durationMs > 0
+        ? opts.durationMs
+        : variant === 'error'
+          ? 5500
+          : 3800;
+    setToasts(prev => [...prev.slice(-3), { id, variant, title: opts.title, message, action: opts.action }]);
     window.setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
-    }, variant === 'error' ? 5500 : 3800);
+    }, duration);
   }, []);
 
   const success = useCallback((message: string, title?: string) => toast(message, 'success', title), [toast]);
@@ -117,6 +139,18 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 <div className="text-xs leading-5 text-slate-600 dark:text-zinc-300 break-words">
                   {item.message}
                 </div>
+                {item.action && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      item.action!.onClick();
+                      dismissToast(item.id);
+                    }}
+                    className="mt-1.5 inline-flex items-center px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    {item.action.label}
+                  </button>
+                )}
               </div>
               <button
                 type="button"

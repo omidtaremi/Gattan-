@@ -385,6 +385,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     isSubjectToEmployerPremium: p.isSubjectToEmployerPremium || false,
     isSubjectToUnemploymentPremium: p.isSubjectToUnemploymentPremium || false,
     isSubjectToWorkerPremium: p.isSubjectToWorkerPremium || false,
+    isInsuranceOnly: p.isInsuranceOnly || false,
     gender: p.gender || '',
     maritalStatus: p.maritalStatus || '',
     childrenList: JSON.stringify(p.childrenList || []),
@@ -493,7 +494,9 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     managementOtDeductionHM: r.managementOtDeductionHM || '',
     deductionsAmount: r.deductionsAmount,
     payableAmount: r.payableAmount,
-    totalPayrollCost: r.totalPayrollCost
+    totalPayrollCost: r.totalPayrollCost,
+    isInsuranceOnly: r.isInsuranceOnly || false,
+    insuranceReceivableFromEmployee: r.insuranceReceivableFromEmployee ?? 0
   }));
   addSheet(payrollItemsExport, "Payroll_Items");
 
@@ -555,7 +558,11 @@ export function exportDatabaseToExcel(db: AppDatabase) {
       'کسر مدیریتی ساعت عادی': r.normalManagementDeductionHM || '',
       'جمع کسورات': r.deductionsAmount ?? 0,
       'خالص پرداختی نهایی': r.payableAmount ?? 0,
-      'بهای تمام شده حقوق کارفرما': r.totalPayrollCost ?? (r.payableAmount + (r.employerInsurance23 || 0))
+      'بهای تمام شده حقوق کارفرما': r.isInsuranceOnly
+        ? 0
+        : (r.totalPayrollCost ?? ((r.payableAmount || 0) + (r.workerInsurance7 || 0) + (r.payrollTax || 0) + (r.employerInsurance23 || 0))),
+      'صرفاً بیمه (بدون کارکرد)': r.isInsuranceOnly ? 'بله' : 'خیر',
+      'طلب بیمه بازیافتی از شخص': r.insuranceReceivableFromEmployee ?? 0
     };
   });
   if (payrollCalculationsExport.length > 0) {
@@ -886,7 +893,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   // 39. Shift Schemes
   const shiftSchemesExport = (db.shiftSchemes || []).map(s => ({
     id: s.id,
-    periodId: s.periodId || '',
+    periodId: s.periodId || db.selectedPeriodId || '',
     name: s.name,
     isActive: s.isActive,
     productionSections: JSON.stringify(s.productionSections || []),
@@ -2134,6 +2141,7 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       isSubjectToEmployerPremium: r.isSubjectToEmployerPremium !== undefined ? parseBoolean(r.isSubjectToEmployerPremium) : undefined,
       isSubjectToUnemploymentPremium: r.isSubjectToUnemploymentPremium !== undefined ? parseBoolean(r.isSubjectToUnemploymentPremium) : undefined,
       isSubjectToWorkerPremium: r.isSubjectToWorkerPremium !== undefined ? parseBoolean(r.isSubjectToWorkerPremium) : undefined,
+      isInsuranceOnly: r.isInsuranceOnly !== undefined ? parseBoolean(r.isInsuranceOnly) : (r['صرفاً بیمه'] !== undefined ? parseBoolean(r['صرفاً بیمه']) : undefined),
       gender: r.gender ? String(r.gender) as any : undefined,
       maritalStatus: r.maritalStatus ? String(r.maritalStatus) as any : undefined,
       childrenList: parseJSON(r.childrenList, []),
@@ -2247,6 +2255,8 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       managementOtDeductionMinutes: r.managementOtDeductionMinutes !== undefined && r.managementOtDeductionMinutes !== '' ? parseNumber(r.managementOtDeductionMinutes) : undefined,
       managementOtDeductionHM: r.managementOtDeductionHM ? String(r.managementOtDeductionHM) : undefined,
       totalPayrollCost: r.totalPayrollCost !== undefined && r.totalPayrollCost !== '' ? parseNumber(r.totalPayrollCost) : (r['بهای تمام شده حقوق کارفرما'] !== undefined ? parseNumber(r['بهای تمام شده حقوق کارفرما']) : undefined),
+      isInsuranceOnly: r.isInsuranceOnly !== undefined ? parseBoolean(r.isInsuranceOnly) : (r['صرفاً بیمه (بدون کارکرد)'] !== undefined ? parseBoolean(r['صرفاً بیمه (بدون کارکرد)']) : undefined),
+      insuranceReceivableFromEmployee: r.insuranceReceivableFromEmployee !== undefined && r.insuranceReceivableFromEmployee !== '' ? parseNumber(r.insuranceReceivableFromEmployee) : (r['طلب بیمه بازیافتی از شخص'] !== undefined && r['طلب بیمه بازیافتی از شخص'] !== '' ? parseNumber(r['طلب بیمه بازیافتی از شخص']) : undefined),
     })).filter(x => x.employeeCode);
   }
 
@@ -3008,8 +3018,10 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   // 39. Shift Schemes
   const shiftSchemesRows = getSheetData("Shift_Schemes");
   if (shiftSchemesRows) {
+    const fallbackSchemePeriodId = String(result.selectedPeriodId || currentDb.selectedPeriodId || (currentDb.periods || [])[0]?.id || '');
     result.shiftSchemes = shiftSchemesRows.map(r => ({
       id: String(r.id || ''),
+      periodId: String(r.periodId || r['دوره مالی'] || fallbackSchemePeriodId || ''),
       name: String(r.name || ''),
       isActive: r.isActive !== undefined ? parseBoolean(r.isActive) : false,
       productionSections: parseJSON(r.productionSections, []),
@@ -3017,7 +3029,11 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       personnelCapabilities: parseJSON(r.personnelCapabilities, {})
     })).filter(x => x.id);
   } else {
-    result.shiftSchemes = currentDb.shiftSchemes || [];
+    const fallbackSchemePeriodId = String(result.selectedPeriodId || currentDb.selectedPeriodId || (currentDb.periods || [])[0]?.id || '');
+    result.shiftSchemes = (currentDb.shiftSchemes || []).map(s => ({
+      ...s,
+      periodId: s.periodId || fallbackSchemePeriodId || undefined,
+    }));
   }
 
   // 40. Dibal Scales Configuration

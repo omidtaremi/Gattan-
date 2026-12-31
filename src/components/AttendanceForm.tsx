@@ -42,6 +42,10 @@ interface AttendanceFormProps {
   initialInspectEmployeeId?: string;
   onClearInitialNavigation?: () => void;
   isMonthLocked?: boolean;
+  isPeriodLocked?: boolean;
+  mode?: 'import' | 'edit';
+  onNavigateStep?: (step: 'import_attendance' | 'shifts' | 'attendance_records' | 'calc_attendance') => void;
+  onMismatchCountChange?: (count: number) => void;
 }
 
 function gregorianToJalali(gy: number, gm: number, gd: number): { jy: number; jm: number; jd: number } {
@@ -539,7 +543,8 @@ const isDummyUnknownPersonnel = (p: Personnel): boolean => {
 
 export default function AttendanceForm(props: AttendanceFormProps) {
   const feedback = useErpFeedback();
-  const { db, onUpdateDb, activePeriodId, isMonthLocked } = props;
+  const { db, onUpdateDb, activePeriodId, isPeriodLocked } = props;
+  const isMonthLocked = Boolean(props.isMonthLocked || isPeriodLocked);
 
   // Parse active period to default year and month
   const fallbackShiftYearMonth = useMemo(
@@ -583,7 +588,14 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       setLocalMonth(defaultMonth);
     }
   }, [defaultMonth, props.selectedMonth]);
-  const [activeTab, setActiveTab] = useState<'records' | 'mismatches' | 'performance'>('records');
+  const mode = props.mode;
+  const isImportMode = mode === 'import';
+  const [activeTab, setActiveTab] = useState<'records' | 'mismatches' | 'performance'>(
+    props.initialActiveTab || (mode === 'edit' ? 'mismatches' : 'records')
+  );
+  const rowHistoryRef = useRef<Map<string, Array<{ times: string[]; statuses?: number[]; isSystemCorrected?: boolean; correctionReport?: any }>>>(new Map());
+  const [rowUndoTick, setRowUndoTick] = useState<number>(0);
+  const recordsRef = useRef<AttendanceRecord[]>([]);
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState<boolean>(false);
   const [mismatchEmployeeFilter, setMismatchEmployeeFilter] = useState<string>('all');
   const [mismatchViewMode, setMismatchViewMode] = useState<'active' | 'anomalies' | 'approved'>('active');
@@ -837,25 +849,42 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const [draftEntry, setDraftEntry] = useState<string>('');
   const [draftExit, setDraftExit] = useState<string>('');
   const [approvedMismatches, setApprovedMismatches] = useState<string[]>(() => {
-    if (db.approvedMismatches && Array.isArray(db.approvedMismatches) && db.approvedMismatches.length > 0) {
+    const byPeriod = db.approvedMismatchesByPeriod?.[activePeriodId];
+    if (Array.isArray(byPeriod)) {
+      return byPeriod;
+    }
+    if (!db.approvedMismatchesByPeriod && db.approvedMismatches && Array.isArray(db.approvedMismatches) && db.approvedMismatches.length > 0) {
       return db.approvedMismatches;
     }
     try {
-      const stored = localStorage.getItem('approved_mismatches');
-      return stored ? JSON.parse(stored) : [];
+      const stored = localStorage.getItem(`approved_mismatches_${activePeriodId}`);
+      if (stored) return JSON.parse(stored);
+      const legacy = localStorage.getItem('approved_mismatches');
+      return !db.approvedMismatchesByPeriod && legacy ? JSON.parse(legacy) : [];
     } catch {
       return [];
     }
   });
 
   React.useEffect(() => {
-    if (db.approvedMismatches && Array.isArray(db.approvedMismatches) && db.approvedMismatches.length > 0) {
-      setApprovedMismatches(prev => {
-        const merged = Array.from(new Set([...prev, ...db.approvedMismatches!]));
-        return merged;
-      });
+    const byPeriod = db.approvedMismatchesByPeriod?.[activePeriodId];
+    if (Array.isArray(byPeriod)) {
+      setApprovedMismatches(byPeriod);
+      return;
     }
-  }, [db.approvedMismatches]);
+    try {
+      const stored = localStorage.getItem(`approved_mismatches_${activePeriodId}`);
+      if (stored) {
+        setApprovedMismatches(JSON.parse(stored));
+        return;
+      }
+    } catch {}
+    if (!db.approvedMismatchesByPeriod && db.approvedMismatches && Array.isArray(db.approvedMismatches)) {
+      setApprovedMismatches(db.approvedMismatches);
+    } else {
+      setApprovedMismatches([]);
+    }
+  }, [activePeriodId, db.approvedMismatchesByPeriod, db.approvedMismatches]);
 
   const periodProductionSections = useMemo(
     () => (db.productionSections || []).filter(s => s.periodId === activePeriodId),
@@ -882,12 +911,6 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     [db, activePeriodId]
   );
 
-  React.useEffect(() => {
-    if (periodProductionSections.length > 0 && !fallbackSectionId) {
-      setFallbackSectionId(periodProductionSections[0].id);
-    }
-  }, [periodProductionSections, fallbackSectionId]);
-
   const [inspectEmployeeId, setInspectEmployeeId] = useState<string>('');
   const [editingDayNum, setEditingDayNum] = useState<number | null>(null);
   const [editingEntry, setEditingEntry] = useState<string>('');
@@ -901,26 +924,81 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const getAuthorizedCapabilitiesForEmployee = (emp: Personnel | undefined | null): string[] => {
     if (!emp) return [];
     const realEmp = (db.personnel || []).find(p => p.periodId === activePeriodId && (p.id === emp.id || (p.employeeCode && emp.employeeCode && p.employeeCode === emp.employeeCode))) || emp;
-    const isDeparted = (realEmp as any).isDeparted === true || !!realEmp.departureDate || realEmp.isActive === false;
     const capsSet = new Set<string>();
-    if (realEmp.capabilities && Array.isArray(realEmp.capabilities)) {
-      realEmp.capabilities.forEach(c => capsSet.add(c));
-    }
-    if (isDeparted && capsSet.size === 0 && realEmp.employeeCode) {
+    // Prioritize period-isolated personnelCapabilitiesByPeriod[activePeriodId]
+    if (realEmp.employeeCode) {
       const dbCaps = periodCapabilities?.[realEmp.employeeCode];
       if (dbCaps && Array.isArray(dbCaps)) {
         dbCaps.forEach(c => capsSet.add(c));
       }
-      if (db.shiftSchemes) {
-        db.shiftSchemes.filter(scheme => scheme.periodId === activePeriodId).forEach(scheme => {
-          const schemeCaps = scheme.personnelCapabilities?.[realEmp.employeeCode];
-          if (schemeCaps && Array.isArray(schemeCaps)) {
-            schemeCaps.forEach(c => capsSet.add(c));
-          }
-        });
-      }
+    }
+    if (realEmp.capabilities && Array.isArray(realEmp.capabilities)) {
+      realEmp.capabilities.forEach(c => capsSet.add(c));
+    }
+    if (capsSet.size === 0 && realEmp.employeeCode && db.shiftSchemes) {
+      db.shiftSchemes.filter(scheme => scheme.periodId === activePeriodId).forEach(scheme => {
+        const schemeCaps = scheme.personnelCapabilities?.[realEmp.employeeCode];
+        if (schemeCaps && Array.isArray(schemeCaps)) {
+          schemeCaps.forEach(c => capsSet.add(c));
+        }
+      });
     }
     return Array.from(capsSet);
+  };
+
+  const buildGroupedShiftOptions = (
+    emp: Personnel | undefined | null,
+    opts?: { includeNone?: boolean; includeFallback?: boolean }
+  ) => {
+    const empCapabilities = getAuthorizedCapabilitiesForEmployee(emp);
+    const capSet = new Set(empCapabilities);
+    const authSections = periodProductionSections.filter(sec => capSet.has(sec.id));
+    const authExtraShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && capSet.has(sh.id));
+    const otherSections = periodProductionSections.filter(sec => !capSet.has(sec.id));
+    const otherExtraShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && !capSet.has(sh.id));
+
+    const options: Array<{ value: string; label: string; subLabel?: string; searchText?: string; group?: string }> = [];
+    if (opts?.includeFallback) {
+      options.push({ value: 'fallback', label: 'بخش پیش‌فرض / محاسباتی' });
+    }
+    if (opts?.includeNone !== false) {
+      options.push({ value: 'none', label: opts?.includeFallback ? 'بدون بخش (مرخصی/تعطیل)' : 'بدون شیفت' });
+    }
+    authSections.forEach(sec => {
+      options.push({
+        value: sec.id,
+        label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
+        searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+        group: '★ شیفت مجاز',
+      });
+    });
+    authExtraShifts.forEach(sh => {
+      options.push({
+        value: sh.id,
+        label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
+        searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
+        group: '★ شیفت مجاز',
+      });
+    });
+    otherSections.forEach(sec => {
+      options.push({
+        value: sec.id,
+        label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
+        subLabel: 'خارج از ماتریس توانمندی',
+        searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
+        group: 'سایر شیفت‌ها — خارج از ماتریس توانمندی',
+      });
+    });
+    otherExtraShifts.forEach(sh => {
+      options.push({
+        value: sh.id,
+        label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
+        subLabel: 'خارج از ماتریس توانمندی',
+        searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
+        group: 'سایر شیفت‌ها — خارج از ماتریس توانمندی',
+      });
+    });
+    return options;
   };
 
   const getDeduplicatedAuthorizedSectionsAndShifts = (empCapabilities: string[]) => {
@@ -960,17 +1038,21 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     }
     const cleanDate = normalizeDateStr(mismatch.dateStr);
     const updatedAssignments = (db.shiftAssignments || []).filter(a => 
-      !(a.date && normalizeDateStr(a.date) === cleanDate && isShiftAssignmentForEmployee(a, mismatch.employee))
+      !(a.periodId === activePeriodId && a.date && normalizeDateStr(a.date) === cleanDate && isShiftAssignmentForEmployee(a, mismatch.employee))
     );
     const recordKey = `${mismatch.employee.id}-${mismatch.dateStr}`;
     const nextApproved = approvedMismatches.filter(k => k !== recordKey && k !== `anomaly-${recordKey}`);
     setApprovedMismatches(nextApproved);
     try {
-      localStorage.setItem('approved_mismatches', JSON.stringify(nextApproved));
+      localStorage.setItem(`approved_mismatches_${activePeriodId}`, JSON.stringify(nextApproved));
     } catch {}
 
     onUpdateDb({
       ...db,
+      approvedMismatchesByPeriod: {
+        ...(db.approvedMismatchesByPeriod || {}),
+        [activePeriodId]: nextApproved,
+      },
       approvedMismatches: nextApproved,
       shiftAssignments: updatedAssignments
     });
@@ -986,6 +1068,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     }
     const ymPrefix = `${selectedYear}/${String(selectedMonth).padStart(2, '0')}`;
     const updatedAssignments = (db.shiftAssignments || []).filter(a => {
+      if (a.periodId !== activePeriodId) return true;
       if (!a.date) return true;
       const cleanDate = normalizeDateStr(a.date);
       return !cleanDate.startsWith(ymPrefix);
@@ -1217,7 +1300,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
       const resolvedName = resolveShiftDisplayName(suggestedShift.shiftId);
       updatedAttendanceRecords = updatedAttendanceRecords.map(r =>
-        normalizeDateStr(r.date) === cleanDate && isRecordForEmployee(r, mismatch.employee)
+        r.periodId === activePeriodId && normalizeDateStr(r.date) === cleanDate && isRecordForEmployee(r, mismatch.employee)
           ? { ...r, shiftId: suggestedShift.shiftId, shiftName: resolvedName }
           : r
       );
@@ -1232,11 +1315,15 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const uniqueApproved = Array.from(new Set(newApproved));
     setApprovedMismatches(uniqueApproved);
     try {
-      localStorage.setItem('approved_mismatches', JSON.stringify(uniqueApproved));
+      localStorage.setItem(`approved_mismatches_${activePeriodId}`, JSON.stringify(uniqueApproved));
     } catch {}
 
     onUpdateDb({
       ...db,
+      approvedMismatchesByPeriod: {
+        ...(db.approvedMismatchesByPeriod || {}),
+        [activePeriodId]: uniqueApproved,
+      },
       approvedMismatches: uniqueApproved,
       shiftAssignments: updatedAssignments,
       attendanceRecords: updatedAttendanceRecords
@@ -1270,6 +1357,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     if (dateStr) {
       const cleanDate = normalizeDateStr(dateStr);
       const existingAssign = updatedAssignments.find(a => 
+        a.periodId === activePeriodId &&
         a.date && normalizeDateStr(a.date) === cleanDate &&
         isShiftAssignmentForEmployee(a, empObj)
       );
@@ -1384,7 +1472,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     let updatedPersonnel = db.personnel || [];
     if (!dateStr && empObj?.shiftScheduleType === 'fixed') {
       updatedPersonnel = updatedPersonnel.map(p => 
-        p.id === empObj.id ? { ...p, fixedShiftId: selectedSectionId } : p
+        p.periodId === activePeriodId && p.id === empObj.id ? { ...p, fixedShiftId: selectedSectionId } : p
       );
     }
 
@@ -1393,15 +1481,20 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       const cleanDate = normalizeDateStr(dateStr);
       const resolvedName = resolveShiftDisplayName(selectedSectionId);
       updatedAttendanceRecords = updatedAttendanceRecords.map(r =>
-        normalizeDateStr(r.date) === cleanDate && isRecordForEmployee(r, empObj)
+        r.periodId === activePeriodId && normalizeDateStr(r.date) === cleanDate && isRecordForEmployee(r, empObj)
           ? { ...r, shiftId: selectedSectionId, shiftName: resolvedName }
           : r
       );
     }
 
+    const nextApprovedList = customApprovedMismatches || approvedMismatches;
     onUpdateDb({
       ...db,
-      approvedMismatches: customApprovedMismatches || (db.approvedMismatches && db.approvedMismatches.length > 0 ? db.approvedMismatches : approvedMismatches),
+      approvedMismatchesByPeriod: {
+        ...(db.approvedMismatchesByPeriod || {}),
+        [activePeriodId]: nextApprovedList,
+      },
+      approvedMismatches: nextApprovedList,
       personnel: updatedPersonnel,
       shiftAssignments: updatedAssignments,
       attendanceRecords: updatedAttendanceRecords
@@ -1434,6 +1527,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const isRecordForEmployeeHelper = (rec: any, empObj: any) => isRecordForEmployee(rec, empObj);
 
     const existingRecord = (db.attendanceRecords || []).find(r => 
+      r.periodId === activePeriodId &&
       isRecordForEmployeeHelper(r, mismatch.employee) && 
       normalizeDateStr(r.date) === normalizeDateStr(mismatch.dateStr)
     );
@@ -1475,7 +1569,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       attendanceRecords: updatedRecords
     });
 
-    setRecords(updatedRecords);
+    setRecords(updatedRecords.filter(r => r.periodId === activePeriodId && Number(r.year) === Number(selectedYear) && Number(r.month) === Number(selectedMonth)));
     setEditingAttendanceId(null);
   };
 
@@ -1489,7 +1583,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const nextApproved = Array.from(new Set([...approvedMismatches, approvalKey]));
     setApprovedMismatches(nextApproved);
     try {
-      localStorage.setItem('approved_mismatches', JSON.stringify(nextApproved));
+      localStorage.setItem(`approved_mismatches_${activePeriodId}`, JSON.stringify(nextApproved));
     } catch {}
 
     // Commit the selected shift assignment if draft was selected or if mismatch has a target shift
@@ -1499,6 +1593,10 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     } else {
       onUpdateDb({
         ...db,
+        approvedMismatchesByPeriod: {
+          ...(db.approvedMismatchesByPeriod || {}),
+          [activePeriodId]: nextApproved,
+        },
         approvedMismatches: nextApproved
       });
     }
@@ -1519,11 +1617,15 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const nextApproved = approvedMismatches.filter(k => !keysToRemove.has(k));
     setApprovedMismatches(nextApproved);
     try {
-      localStorage.setItem('approved_mismatches', JSON.stringify(nextApproved));
+      localStorage.setItem(`approved_mismatches_${activePeriodId}`, JSON.stringify(nextApproved));
     } catch {}
 
     onUpdateDb({
       ...db,
+      approvedMismatchesByPeriod: {
+        ...(db.approvedMismatchesByPeriod || {}),
+        [activePeriodId]: nextApproved,
+      },
       approvedMismatches: nextApproved
     });
   };
@@ -1531,7 +1633,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const inspectionDetails = useMemo(() => {
     if (activeTab !== 'performance' || !inspectEmployeeId) return null;
     
-    const emp = (db.personnel || []).find(p => p.id === inspectEmployeeId);
+    const emp = allPeriodPersonnel.find(p => p.id === inspectEmployeeId) || (db.personnel || []).find(p => p.periodId === activePeriodId && p.id === inspectEmployeeId);
     if (!emp) return null;
 
     const isRecordForEmployeeHelper = (rec: any, empObj: any) => isRecordForEmployee(rec, empObj);
@@ -1545,6 +1647,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const getShiftForDay = (empObj: any, dateStr: string, targetY: number = Number(selectedYear), targetM: number = Number(selectedMonth)) => {
       const weekdayName = getPersianWeekdayOfDate(dateStr);
       let assignment = (db.shiftAssignments || []).find(a => 
+        a.periodId === activePeriodId &&
         a.date && normalizeDateStr(a.date) === normalizeDateStr(dateStr) &&
         isShiftAssignmentForEmployee(a, empObj)
       );
@@ -1555,9 +1658,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         // If employee has a fixed shift schedule defined in profile
         if (empObj?.shiftScheduleType === 'fixed') {
           if (!empObj.fixedShiftId || empObj.fixedShiftId === 'none') return null;
-          const matchedShift = (db.productionSections || []).find(sh => sh.id === empObj.fixedShiftId);
+          const matchedShift = periodProductionSections.find(sh => sh.id === empObj.fixedShiftId);
 
-          let section = (db.productionSections || []).find(sec => sec.id === empObj.fixedShiftId || sec.departmentCategoryId === empObj.fixedShiftId);
+          let section = periodProductionSections.find(sec => sec.id === empObj.fixedShiftId || sec.departmentCategoryId === empObj.fixedShiftId);
           const resolvedStart = section?.startTime || matchedShift?.startTime;
           const resolvedEnd = section?.endTime || matchedShift?.endTime;
           if (!resolvedStart || !resolvedEnd) return null;
@@ -1577,10 +1680,10 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       }
       if (!assignment || assignment.deptId === 'none' || assignment.shiftId === 'none' || (assignment.isOnLeave && !assignment.substitutedEmployeeCode)) return null;
 
-      const matchedShift = (db.productionSections || []).find(sh => sh.id === assignment.shiftId || sh.id === assignment.deptId);
+      const matchedShift = periodProductionSections.find(sh => sh.id === assignment.shiftId || sh.id === assignment.deptId);
 
-      const directSection = (db.productionSections || []).find(sec => sec.id === assignment.deptId || sec.id === assignment.shiftId);
-      let section = directSection || (db.productionSections || []).find(sec => sec.departmentCategoryId === assignment.deptId);
+      const directSection = periodProductionSections.find(sec => sec.id === assignment.deptId || sec.id === assignment.shiftId);
+      let section = directSection || periodProductionSections.find(sec => sec.departmentCategoryId === assignment.deptId);
       if (!section && !matchedShift) {
         const empAlloc = (db.personnelAllocations || []).find(pa => 
           (pa.employeeCode === empObj.employeeCode || 
@@ -1588,7 +1691,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           pa.periodId === activePeriodId
         );
         if (empAlloc?.departmentCategoryId) {
-          section = (db.productionSections || []).find(sec => 
+          section = periodProductionSections.find(sec => 
             sec.id === empAlloc.departmentCategoryId || 
             sec.departmentCategoryId === empAlloc.departmentCategoryId
           );
@@ -2133,7 +2236,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const approvedMismatchesSet = useMemo(() => new Set(approvedMismatches), [approvedMismatches]);
 
   const { allMismatches, allAnomalies, approvedMismatchItems } = useMemo(() => {
-    if (activeTab !== 'mismatches') {
+    if (records.length === 0) {
       return { allMismatches: [] as any[], allAnomalies: [] as any[], approvedMismatchItems: [] as any[] };
     }
     const activePersonnel = activePeriodPersonnel;
@@ -2562,6 +2665,10 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const activeMismatchesUnfiltered = useMemo(() => {
     return allMismatches.filter(m => !approvedMismatchesSet.has(`${m.employee.id}-${m.dateStr}`));
   }, [allMismatches, approvedMismatchesSet]);
+
+  useEffect(() => {
+    props.onMismatchCountChange?.(activeMismatchesUnfiltered.length);
+  }, [activeMismatchesUnfiltered.length, props.onMismatchCountChange]);
 
   const filteredMismatches = useMemo(() => {
     if (mismatchEmployeeFilter === 'all') return activeMismatchesUnfiltered;
@@ -3919,6 +4026,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             date: bucket.dateStr,
             times: finalTimes,
             statuses: finalStatuses,
+            originalTimes: [...finalTimes],
+            originalStatuses: [...finalStatuses],
             errors: evaluateErrors(finalTimes, finalStatuses),
             isSystemCorrected: false
           });
@@ -4269,6 +4378,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             date: val.date,
             times,
             statuses,
+            originalTimes: [...times],
+            originalStatuses: [...statuses],
             errors: evaluateErrors(times, statuses)
           });
         });
@@ -4408,7 +4519,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       ...r,
       periodId: activePeriodId,
       year: targetYear,
-      month: targetMonth
+      month: targetMonth,
+      originalTimes: r.originalTimes && r.originalTimes.length > 0 ? [...r.originalTimes] : [...(r.times || [])],
+      originalStatuses: r.originalStatuses && r.originalStatuses.length > 0 ? [...r.originalStatuses] : (r.statuses ? [...r.statuses] : undefined),
     }));
 
     if (monthMatchingRecords.length === 0) {
@@ -4431,7 +4544,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     });
 
     setRecords(monthMatchingRecords);
-    setActiveTab('records');
+    if (!isImportMode) {
+      setActiveTab('records');
+    }
   };
 
   // Auto register unknown device codes as "نامشخص" personnel
@@ -4644,7 +4759,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   };
 
   // Auto-correct records of personnel with only 1 clock entry/exit transaction based on shifts
-  const handleAutoCorrectSingleTimes = () => {
+  const handleAutoCorrectSingleTimes = async () => {
     if (isMonthLocked) {
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان اصلاح خودکار ترددها وجود ندارد.');
       return;
@@ -4654,67 +4769,106 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       return;
     }
 
+    if (activeMismatchesUnfiltered.length > 0) {
+      const proceed = await feedback.confirm({
+        title: 'مغایرت‌های شیفت بررسی‌نشده وجود دارد',
+        message: `تعداد ${toPersianDigits(activeMismatchesUnfiltered.length)} مغایرت شیفت و تردد بررسی‌نشده در این ماه وجود دارد.\n\nتوصیه می‌شود ابتدا در برگه «عدم تطابق شیفت و تردد»، پایش و اصلاح هوشمند شیفت‌ها را انجام دهید.\n\nآیا با وجود این مایلید اصلاح خودکار ترددهای تک‌ساعته را ادامه دهید؟`,
+        confirmLabel: 'ادامه به اصلاح خودکار',
+        cancelLabel: 'انصراف و بررسی مغایرت‌ها',
+        variant: 'primary',
+      });
+      if (!proceed) {
+        setActiveTab('mismatches');
+        return;
+      }
+    }
+
     let successCount = 0;
     let skippedNoShift = 0;
     let skippedNoEmp = 0;
     const reportsList: any[] = [];
+    const defaultApprovedIds: string[] = [];
 
     const updatedRecords = records.map(rec => {
-      // Only process records with exactly 1 clock transaction (entry or exit, no extra times)
       if (rec.times.length !== 1) {
         return rec;
       }
 
-      // Must have a matched employee
-      const matchedEmployee = (db.personnel || []).find(p => p.id === rec.employeeId);
+      const matchedEmployee = allPeriodPersonnel.find(p => p.id === rec.employeeId) || (db.personnel || []).find(p => p.periodId === activePeriodId && p.id === rec.employeeId);
       if (!matchedEmployee) {
         skippedNoEmp++;
         return rec;
       }
 
-      // Determine day of the week
       const weekdayName = getPersianWeekdayOfDate(rec.date);
-
-      // Find shift assignment (passing rec.date to get specific date assignment if available!)
       const assignment = getEmployeeShiftAssignmentForWeekday(matchedEmployee, weekdayName, rec.date);
 
-      // Robustly find the production section based on assignment's deptId or category mapping
-      // Must exactly match the shift scheduling section - no fallback to personnel allocations!
-      let section = null;
+      let section: any = null;
       if (assignment && assignment.deptId && assignment.deptId !== 'none') {
-        section = (db.productionSections || []).find(sec => sec.id === assignment.deptId || sec.departmentCategoryId === assignment.deptId);
+        section = periodProductionSections.find(sec => sec.id === assignment.deptId || sec.departmentCategoryId === assignment.deptId);
       }
 
+      const singleTime = rec.times[0];
+      const actualMin = timeToMinutes(singleTime);
       let resolvedStart = '';
       let resolvedEnd = '';
       let displayShiftTitle = '';
+      let selectedSectionId = '';
+      let requiresManualReview = false;
 
       if (section) {
         resolvedStart = section.startTime;
         resolvedEnd = section.endTime;
         displayShiftTitle = section.name || 'بخش مستقل';
+        selectedSectionId = section.id;
       } else {
-        // No production section assigned -> shift is "بدون بخش (مرخصی/تعطیل)"
-        displayShiftTitle = 'بدون بخش (مرخصی/تعطیل)';
-        // Use user-selected fallback production section working hours
-        const fallbackSec = (db.productionSections || []).find(sec => sec.id === fallbackSectionId);
-        if (fallbackSec) {
-          resolvedStart = fallbackSec.startTime;
-          resolvedEnd = fallbackSec.endTime;
+        // Never silently fill 08:00-17:00! Suggest closest authorized shift (unchecked) or fallback if explicitly chosen, else skip for manual review.
+        const empCaps = getAuthorizedCapabilitiesForEmployee(matchedEmployee);
+        const capSections = periodProductionSections.filter(sec => empCaps.includes(sec.id) && sec.startTime && sec.endTime);
+        if (capSections.length > 0) {
+          let bestSec = capSections[0];
+          let bestDist = Number.MAX_SAFE_INTEGER;
+          capSections.forEach(cs => {
+            const dStart = Math.abs(actualMin - timeToMinutes(toEnglishDigits(cs.startTime).trim()));
+            const dEnd = Math.abs(actualMin - timeToMinutes(toEnglishDigits(cs.endTime).trim()));
+            const d = Math.min(dStart, dEnd);
+            if (d < bestDist) {
+              bestDist = d;
+              bestSec = cs;
+            }
+          });
+          resolvedStart = bestSec.startTime;
+          resolvedEnd = bestSec.endTime;
+          displayShiftTitle = `پیشنهاد از توانمندی: ${bestSec.name} (نیازمند بررسی دستی)`;
+          selectedSectionId = bestSec.id;
+          requiresManualReview = true;
+        } else if (fallbackSectionId) {
+          const fallbackSec = periodProductionSections.find(sec => sec.id === fallbackSectionId);
+          if (fallbackSec) {
+            resolvedStart = fallbackSec.startTime;
+            resolvedEnd = fallbackSec.endTime;
+            displayShiftTitle = `بخش محاسباتی انتخابی: ${fallbackSec.name} (نیازمند بررسی دستی)`;
+            selectedSectionId = fallbackSec.id;
+            requiresManualReview = true;
+          } else {
+            skippedNoShift++;
+            return rec;
+          }
         } else {
-          resolvedStart = '08:00';
-          resolvedEnd = '17:00';
+          skippedNoShift++;
+          return rec;
         }
       }
 
-      const secStartTime = toEnglishDigits(resolvedStart).trim() || '08:00';
-      const secEndTime = toEnglishDigits(resolvedEnd).trim() || '17:00';
+      const secStartTime = toEnglishDigits(resolvedStart).trim();
+      const secEndTime = toEnglishDigits(resolvedEnd).trim();
+      if (!secStartTime || !secEndTime) {
+        skippedNoShift++;
+        return rec;
+      }
 
-      const singleTime = rec.times[0];
       const startMin = timeToMinutes(secStartTime);
       const endMin = timeToMinutes(secEndTime);
-      const actualMin = timeToMinutes(singleTime);
-
       const diffStart = Math.abs(actualMin - startMin);
       const diffEnd = Math.abs(actualMin - endMin);
 
@@ -4725,44 +4879,43 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       let discrepancyText = '';
 
       if (diffStart <= diffEnd) {
-        // Closer to start -> Treat as ENTRY, add secEndTime as EXIT
         newTimes = [singleTime, secEndTime];
         newStatuses = [0, 1];
         isEntry = true;
         addedTime = secEndTime;
-        
         const diffVal = actualMin - startMin;
-        if (diffVal > 0) {
-          discrepancyText = `ورود با تاخیر: ${toPersianDigits(diffVal)} دقیقه`;
-        } else if (diffVal < 0) {
-          discrepancyText = `ورود زودتر: ${toPersianDigits(Math.abs(diffVal))} دقیقه`;
-        } else {
-          discrepancyText = 'ورود سر وقت (بدون مغایرت)';
-        }
-        successCount++;
+        discrepancyText = diffVal > 0
+          ? `ورود با تاخیر: ${toPersianDigits(diffVal)} دقیقه`
+          : diffVal < 0
+            ? `ورود زودتر: ${toPersianDigits(Math.abs(diffVal))} دقیقه`
+            : 'ورود سر وقت (بدون مغایرت)';
       } else {
-        // Closer to end -> Treat as EXIT, add secStartTime as ENTRY
         newTimes = [secStartTime, singleTime];
         newStatuses = [0, 1];
         isEntry = false;
         addedTime = secStartTime;
-
         const diffVal = endMin - actualMin;
-        if (diffVal > 0) {
-          discrepancyText = `خروج تعجیل: ${toPersianDigits(diffVal)} دقیقه`;
-        } else if (diffVal < 0) {
-          discrepancyText = `خروج با اضافه‌کاری: ${toPersianDigits(Math.abs(diffVal))} دقیقه`;
-        } else {
-          discrepancyText = 'خروج سر وقت (بدون مغایرت)';
-        }
-        successCount++;
+        discrepancyText = diffVal > 0
+          ? `خروج تعجیل: ${toPersianDigits(diffVal)} دقیقه`
+          : diffVal < 0
+            ? `خروج با اضافه‌کاری: ${toPersianDigits(Math.abs(diffVal))} دقیقه`
+            : 'خروج سر وقت (بدون مغایرت)';
       }
+      successCount++;
 
-      const originalTimes = [...rec.times];
-      const originalStatuses = rec.statuses ? [...rec.statuses] : [0];
+      // Preserve existing raw original punches once and for all
+      const originalTimes = rec.originalTimes && rec.originalTimes.length > 0 ? [...rec.originalTimes] : [...rec.times];
+      const originalStatuses = rec.originalStatuses && rec.originalStatuses.length > 0
+        ? [...rec.originalStatuses]
+        : (rec.statuses ? [...rec.statuses] : [0]);
+
+      if (!requiresManualReview) {
+        defaultApprovedIds.push(rec.id);
+      }
 
       reportsList.push({
         id: rec.id,
+        employee: matchedEmployee,
         employeeName: `${matchedEmployee.firstName} ${matchedEmployee.lastName || ''}`,
         employeeCode: matchedEmployee.employeeCode,
         date: rec.date,
@@ -4772,7 +4925,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         addedTime: addedTime,
         addedType: isEntry ? 'خروج سیستمی' : 'ورود سیستمی',
         shiftTimes: `${toPersianDigits(secStartTime)} الی ${toPersianDigits(secEndTime)} (${displayShiftTitle})`,
-        selectedSectionId: section ? section.id : 'none',
+        selectedSectionId,
+        requiresManualReview,
         discrepancy: discrepancyText,
         isLateOrEarly: discrepancyText.includes('تاخیر') || discrepancyText.includes('تعجیل')
       });
@@ -4782,8 +4936,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         times: newTimes,
         statuses: newStatuses,
         isSystemCorrected: true,
-        originalTimes: originalTimes,
-        originalStatuses: originalStatuses,
+        originalTimes,
+        originalStatuses,
         errors: evaluateErrors(newTimes, newStatuses),
         correctionReport: {
           originalTime: singleTime,
@@ -4799,11 +4953,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     if (successCount > 0) {
       setPendingCorrectedRecords(updatedRecords);
       setCorrectionReports(reportsList);
-      setApprovedReportIds(reportsList.map(r => r.id)); // Default to all approved
+      setApprovedReportIds(defaultApprovedIds);
       setShowReportsModal(true);
+      if (skippedNoShift > 0) {
+        feedback.warning(`${toPersianDigits(skippedNoShift)} تردد تک‌ساعته بدون شیفت و توانمندی مجاز، جهت بررسی دستی از اصلاح خودکار کنار گذاشته شد.`);
+      }
     } else {
-      feedback.error(`هیچ تردد تک‌ساعته قابل اصلاحی بر اساس برنامه شیفت پرسنل یافت نشد.
-${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد تک‌ساعته یافت شد، اما شیفتی برای این پرسنل در روزهای مربوطه تعریف نشده است.` : ''}`);
+      feedback.warning(`هیچ تردد تک‌ساعته قابل اصلاحی بر اساس برنامه شیفت یا توانمندی مجاز پرسنل یافت نشد.${skippedNoShift > 0 ? `\n- تعداد ${toPersianDigits(skippedNoShift)} تردد تک‌ساعته نیازمند بررسی دستی است.` : ''}`);
     }
   };
 
@@ -4963,12 +5119,110 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
     }
   };
 
-  // Revert a system corrected record
+  // Keep recordsRef synchronized for safe toast Undo callbacks
+  recordsRef.current = records;
+
+  const pushRowUndo = (rec: AttendanceRecord) => {
+    const stack = rowHistoryRef.current.get(rec.id) || [];
+    const nextStack = [
+      ...stack,
+      {
+        times: [...rec.times],
+        statuses: rec.statuses ? [...rec.statuses] : undefined,
+        isSystemCorrected: rec.isSystemCorrected,
+        correctionReport: rec.correctionReport,
+      },
+    ].slice(-5);
+    rowHistoryRef.current.set(rec.id, nextStack);
+    setRowUndoTick(t => t + 1);
+  };
+
+  const withOriginalSnapshot = (rec: AttendanceRecord) => {
+    const hasOriginal = Array.isArray(rec.originalTimes) && rec.originalTimes.length > 0;
+    return hasOriginal
+      ? { originalTimes: rec.originalTimes, originalStatuses: rec.originalStatuses }
+      : { originalTimes: [...rec.times], originalStatuses: rec.statuses ? [...rec.statuses] : undefined };
+  };
+
+  const handleUndoRow = (recordId: string) => {
+    if (isMonthLocked) {
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان بازگردانی وجود ندارد.');
+      return;
+    }
+    const stack = rowHistoryRef.current.get(recordId);
+    if (!stack || stack.length === 0) return;
+    const prev = stack[stack.length - 1];
+    const rest = stack.slice(0, -1);
+    if (rest.length > 0) rowHistoryRef.current.set(recordId, rest);
+    else rowHistoryRef.current.delete(recordId);
+    setRowUndoTick(t => t + 1);
+
+    const updated = recordsRef.current.map(r => {
+      if (r.id === recordId) {
+        return {
+          ...r,
+          times: [...prev.times],
+          statuses: prev.statuses ? [...prev.statuses] : undefined,
+          isSystemCorrected: prev.isSystemCorrected,
+          correctionReport: prev.correctionReport,
+          errors: evaluateErrors(prev.times, prev.statuses),
+        };
+      }
+      return r;
+    });
+    persistMonthRecordsToDb(updated);
+  };
+
+  const handleRestoreOriginalRaw = (recordId: string) => {
+    if (isMonthLocked) {
+      feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
+      return;
+    }
+    const target = recordsRef.current.find(r => r.id === recordId);
+    if (!target || !target.originalTimes || target.originalTimes.length === 0) return;
+    pushRowUndo(target);
+    const updated = recordsRef.current.map(r => {
+      if (r.id === recordId && r.originalTimes && r.originalTimes.length > 0) {
+        return {
+          ...r,
+          times: [...r.originalTimes],
+          statuses: r.originalStatuses ? [...r.originalStatuses] : undefined,
+          isSystemCorrected: false,
+          correctionReport: undefined,
+          errors: evaluateErrors(r.originalTimes, r.originalStatuses),
+        };
+      }
+      return r;
+    });
+    persistMonthRecordsToDb(updated);
+    feedback.success('تردد خام اولیه دستگاه برای این ردیف بازگردانی شد.');
+  };
+
+  const handleReevaluateMonthErrors = () => {
+    if (records.length === 0) return;
+    let clearedCount = 0;
+    const updated = records.map(r => {
+      const oldLen = r.errors?.length || 0;
+      const nextErrors = evaluateErrors(r.times, r.statuses);
+      if (oldLen > 0 && nextErrors.length === 0) clearedCount++;
+      return { ...r, errors: nextErrors };
+    });
+    persistMonthRecordsToDb(updated);
+    feedback.success(
+      clearedCount > 0
+        ? `بازارزیابی انجام شد؛ برچسب خطای کاذب ${toPersianDigits(clearedCount)} ردیف بدون تغییر ساعت‌ها پاک شد.`
+        : 'بازارزیابی انجام شد؛ خطای قدیمی یا کاذبی در این ماه یافت نشد.'
+    );
+  };
+
+  // Revert a system corrected record (preserves originalTimes & originalStatuses forever)
   const handleRevertSystemCorrection = (recordId: string) => {
     if (isMonthLocked) {
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = recordsRef.current.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId && r.isSystemCorrected && r.originalTimes) {
         return {
@@ -4976,8 +5230,6 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           times: [...r.originalTimes],
           statuses: r.originalStatuses ? [...r.originalStatuses] : undefined,
           isSystemCorrected: false,
-          originalTimes: undefined,
-          originalStatuses: undefined,
           correctionReport: undefined,
           errors: evaluateErrors(r.originalTimes, r.originalStatuses)
         };
@@ -4993,8 +5245,11 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = records.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId) {
+        const origSnap = withOriginalSnapshot(r);
         const newTimes = [...r.times];
         newTimes[timeIdx] = toEnglishDigits(newVal).trim();
         
@@ -5012,6 +5267,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
         return {
           ...r,
+          ...origSnap,
           times: sortedTimes,
           statuses: sortedStatuses,
           errors: evaluateErrors(sortedTimes, sortedStatuses)
@@ -5090,10 +5346,13 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
     }
     if (!timeVal.trim()) return;
     const cleanTime = toEnglishDigits(timeVal).trim();
+    const target = records.find(r => r.id === recordId);
+    if (target && !target.times.includes(cleanTime)) pushRowUndo(target);
 
     const updated = records.map(r => {
       if (r.id === recordId) {
         if (r.times.includes(cleanTime)) return r;
+        const origSnap = withOriginalSnapshot(r);
 
         const rStatuses = r.statuses || r.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1));
         const entriesCount = rStatuses.filter(s => s === 0).length;
@@ -5113,6 +5372,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
         return {
           ...r,
+          ...origSnap,
           times: sortedTimes,
           statuses: sortedStatuses,
           errors: evaluateErrors(sortedTimes, sortedStatuses)
@@ -5129,13 +5389,17 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = records.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId) {
+        const origSnap = withOriginalSnapshot(r);
         const rStatuses = [...(r.statuses || r.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1)))];
         rStatuses[timeIdx] = rStatuses[timeIdx] === 0 ? 1 : 0;
 
         return {
           ...r,
+          ...origSnap,
           statuses: rStatuses,
           errors: evaluateErrors(r.times, rStatuses)
         };
@@ -5151,8 +5415,11 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = records.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId) {
+        const origSnap = withOriginalSnapshot(r);
         const rStatuses = r.statuses || r.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1));
         const pairs = r.times.map((t, idx) => ({
           time: t,
@@ -5164,6 +5431,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
         return {
           ...r,
+          ...origSnap,
           times: sortedTimes,
           statuses: sortedStatuses,
           errors: evaluateErrors(sortedTimes, sortedStatuses)
@@ -5172,6 +5440,13 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       return r;
     });
     persistMonthRecordsToDb(updated);
+    feedback.toast(`ساعت ${toPersianDigits(timeVal)} از این ردیف حذف شد.`, 'warning', {
+      durationMs: 5000,
+      action: {
+        label: 'برگرداندن',
+        onClick: () => handleUndoRow(recordId),
+      },
+    });
   };
 
   // Convert/promote an extra entry/exit to main Entry or Exit
@@ -5180,8 +5455,11 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = records.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId) {
+        const origSnap = withOriginalSnapshot(r);
         const rStatuses = r.statuses || r.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1));
         
         // Find current entry / exit indices
@@ -5231,6 +5509,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
         return {
           ...r,
+          ...origSnap,
           times: sortedTimes,
           statuses: sortedStatuses,
           errors: evaluateErrors(sortedTimes, sortedStatuses)
@@ -5247,8 +5526,11 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       feedback.info('سند حقوق و دستمزد این ماه قفل شده است و امکان تغییر تردد وجود ندارد.');
       return;
     }
+    const target = records.find(r => r.id === recordId);
+    if (target) pushRowUndo(target);
     const updated = records.map(r => {
       if (r.id === recordId) {
+        const origSnap = withOriginalSnapshot(r);
         const rStatuses = r.statuses || r.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1));
         const entryIdx = rStatuses.indexOf(0);
         const exitIdx = rStatuses.indexOf(1);
@@ -5259,6 +5541,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           newStatuses[exitIdx] = 0;
           return {
             ...r,
+            ...origSnap,
             statuses: newStatuses,
             errors: evaluateErrors(r.times, newStatuses)
           };
@@ -5267,6 +5550,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           newStatuses[entryIdx] = 1;
           return {
             ...r,
+            ...origSnap,
             statuses: newStatuses,
             errors: evaluateErrors(r.times, newStatuses)
           };
@@ -5275,6 +5559,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
           newStatuses[exitIdx] = 0;
           return {
             ...r,
+            ...origSnap,
             statuses: newStatuses,
             errors: evaluateErrors(r.times, newStatuses)
           };
@@ -5884,24 +6169,25 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
   };
 
   return (
-    <div className="space-y-6" id="attendance-section">
-      {/* Title Panel */}
-      <div className="bg-slate-900 border border-slate-800 p-6 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <div className="p-2 bg-rose-500/10 text-rose-500 rounded-xl">
-              <Clock className="h-5 w-5" />
+    <div className="space-y-4" id="attendance-section">
+      {/* Import Mode Header + Summary + Sample Downloads */}
+      {isImportMode && (
+        <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <div className="p-2 bg-rose-500/10 text-rose-500 rounded-xl">
+                <Upload className="h-5 w-5" />
+              </div>
+              <h3 className="text-base font-black text-white">دریافت تردد پرسنل</h3>
             </div>
-            <h3 className="text-base font-black text-white">سامانه هوشمند حضور و غیاب پرسنل کارگاه</h3>
+            <p className="text-xs text-slate-400">
+              دریافت مستقیم از دستگاه XFace 60 N یا بارگذاری فایل DAT/اکسل و تطبیق کدهای حضور و غیاب ماه {monthsList.find(m => m.value === selectedMonth)?.label || ''} {toPersianDigits(selectedYear)}
+            </p>
           </div>
-          <p className="text-xs text-slate-400">
-            بارگذاری کارکرد خام دستگاه حضور غیاب، تطبیق بر پایه کد پرسنلی حضور و غیاب، اعتبارسنجی خودکار ترتیب ترددها (ورود/خروج) و تصحیح آنلاین خطاها
-          </p>
-        </div>
 
-        <div className="flex flex-col gap-2 w-full md:w-auto shrink-0">
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 w-full md:w-auto shrink-0">
             <button
+              type="button"
               onClick={downloadSampleDat}
               className="flex items-center justify-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
             >
@@ -5909,89 +6195,123 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
               <span>دانلود فایل نمونه DAT</span>
             </button>
             <button
+              type="button"
               onClick={handleDownloadGroupAttendanceTemplate}
               className="flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 hover:text-white border border-emerald-900/50 rounded-xl text-xs font-bold transition-all cursor-pointer"
             >
               <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
-              <span>دانلود فایل نمونه اکسل تردد گروهی</span>
+              <span>دانلود فایل نمونه اکسل</span>
             </button>
+            {props.onNavigateStep && (
+              <button
+                type="button"
+                onClick={() => props.onNavigateStep?.('shifts')}
+                className="flex items-center justify-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold transition-all cursor-pointer shadow-md shadow-rose-600/20"
+              >
+                <span>ادامه به شیفت‌بندی</span>
+                <ArrowRight className="h-4 w-4 rotate-180" />
+              </button>
+            )}
           </div>
         </div>
-      </div>
+      )}
 
-      {isMonthLocked && (
+      {isPeriodLocked ? (
+        <div className="bg-amber-950/35 border border-amber-500/50 rounded-2xl px-4 py-3 flex items-center gap-3 text-amber-200 text-xs font-bold shadow-md" dir="rtl">
+          <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+          <span>این دوره مالی قفل شده و فقط-خواندنی است. امکان ویرایش ترددها، بارگذاری فایل جدید یا تغییر شیفت‌ها در این دوره وجود ندارد.</span>
+        </div>
+      ) : isMonthLocked ? (
         <div className="bg-amber-950/30 border border-amber-500/40 rounded-2xl px-4 py-3 flex items-center gap-3 text-amber-200 text-xs font-bold shadow-md" dir="rtl">
           <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
           <span>سند حقوق و دستمزد این ماه ثبت قطعی و قفل شده است. تا زمان بازگشایی قفل ماه، امکان ویرایش ترددها، بارگذاری فایل جدید یا تغییر شیفت‌های این ماه غیرفعال می‌باشد.</span>
         </div>
+      ) : null}
+
+      {/* Edit Mode: Exact 3-Tab Order */}
+      {!isImportMode && (
+        <div className="flex flex-wrap border-b border-slate-800 gap-1.5 p-1 bg-slate-900/60 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setActiveTab('mismatches')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-black transition-all cursor-pointer rounded-lg border ${
+              activeTab === 'mismatches'
+                ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
+                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+            }`}
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-400" />
+            <span>عدم تطابق شیفت و تردد</span>
+            {activeMismatchesUnfiltered.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-black tabular-nums">
+                {toPersianDigits(activeMismatchesUnfiltered.length)}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('records')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-black transition-all cursor-pointer rounded-lg border ${
+              activeTab === 'records'
+                ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
+                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+            }`}
+          >
+            <FileSpreadsheet className="h-4 w-4" />
+            <span>ثبت و اصلاح ترددها (ورود و خروج)</span>
+            {errorCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-rose-500/25 text-rose-100 text-[10px] font-black tabular-nums">
+                {toPersianDigits(errorCount)}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('performance')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-black transition-all cursor-pointer rounded-lg border ${
+              activeTab === 'performance'
+                ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
+                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+            }`}
+          >
+            <Sparkles className="h-4 w-4 text-amber-400" />
+            <span>سامانه هوشمند ارزیابی عملکرد ماهانه پرسنل</span>
+          </button>
+        </div>
       )}
 
-      {/* Tab Navigation */}
-      <div className="flex flex-wrap border-b border-slate-800 gap-1.5 p-1 bg-slate-900/60 rounded-xl">
-        <button
-          type="button"
-          onClick={() => setActiveTab('records')}
-          className={`flex items-center gap-2 px-5 py-3 text-xs font-black transition-all cursor-pointer rounded-lg border ${
-            activeTab === 'records'
-              ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
-              : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-          }`}
-        >
-          <FileSpreadsheet className="h-4 w-4" />
-          ثبت و اصلاح ترددها (ورود و خروج)
-        </button>
-
-        {isDataLoaded && (
-          <>
+      {!isImportMode && !isDataLoaded && (
+        <div className="bg-slate-950 border border-dashed border-slate-800 rounded-2xl p-10 text-center space-y-3">
+          <Upload className="h-8 w-8 text-slate-500 mx-auto" />
+          <div className="text-sm font-black text-slate-200">هنوز ترددی برای این ماه دریافت نشده است</div>
+          <p className="text-xs text-slate-400">
+            برای بررسی عدم تطابق شیفت و اصلاح ترددها، ابتدا در گام «۱. دریافت تردد» فایل دستگاه یا اکسل را بارگذاری کنید.
+          </p>
+          {props.onNavigateStep && (
             <button
               type="button"
-              onClick={() => setActiveTab('mismatches')}
-              className={`flex items-center gap-2 px-5 py-3 text-xs font-black transition-all cursor-pointer rounded-lg border ${
-                activeTab === 'mismatches'
-                  ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
-                  : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-              }`}
+              onClick={() => props.onNavigateStep?.('import_attendance')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold cursor-pointer"
             >
-              <AlertTriangle className="h-4 w-4 text-amber-400" />
-              عدم تطابق شیفت و تردد پرسنل
+              <Upload className="h-4 w-4" />
+              <span>رفتن به گام ۱: دریافت تردد</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('performance')}
-              className={`flex items-center gap-2 px-5 py-3 text-xs font-black transition-all cursor-pointer rounded-lg border ${
-                activeTab === 'performance'
-                  ? 'bg-rose-600 text-white border-rose-500 shadow-md shadow-rose-600/10 font-extrabold'
-                  : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-              }`}
-            >
-              <Sparkles className="h-4 w-4 text-amber-400" />
-              سامانه هوشمند ارزیابی عملکرد ماهانه پرسنل
-            </button>
-          </>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
-      {/* Control center & configuration */}
-      {(!isDataLoaded || activeTab === 'records') && (
+      {/* Control center & configuration (ONLY in Import Mode) */}
+      {isImportMode && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-fadeIn">
         
         {/* Step 1: Configuration */}
         <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-4 shadow-lg lg:col-span-1">
           <h4 className="text-xs font-black text-rose-400 flex items-center gap-2 border-b border-slate-800 pb-3">
             <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse"></span>
-            تنظیم زمان و دریافت فایل ترددها
+            دریافت فایل ترددها و اتصال دستگاه
           </h4>
-
-          {/* Month & Year Display (linked to top-of-page settings) */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 text-right space-y-1.5">
-            <span className="text-[11px] text-slate-400 font-extrabold block">دوره محاسباتی فعال (تنظیم شده در بالای صفحه):</span>
-            <div className="flex items-center gap-2 text-rose-400 font-black text-xs">
-              <Calendar className="h-4 w-4 text-rose-500" />
-              <span>
-                {monthsList.find(m => m.value === selectedMonth)?.label || ''} {toPersianDigits(selectedYear)}
-              </span>
-            </div>
-          </div>
 
           {/* Direct WiFi / Network Connection Card for XFace 60 N */}
           <div className="pt-1">
@@ -6075,19 +6395,25 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
           {/* Load indicators or summary */}
           {isDataLoaded && (
-            <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-4 space-y-2.5">
               <div className="flex justify-between text-xs">
-                <span className="text-slate-400">کل روز-کارکرد استخراج شده:</span>
+                <span className="text-slate-400">کل رکوردهای ماه:</span>
                 <span className="font-bold text-white font-mono">{toPersianDigits(records.length)}</span>
               </div>
               <div className="flex justify-between text-xs">
-                <span className="text-slate-400">تعداد ردیف‌های خطا:</span>
-                <span className={`font-bold font-mono ${errorCount > 0 ? 'text-rose-400 animate-pulse' : 'text-emerald-400'}`}>
+                <span className="text-slate-400">پرسنل تطبیق‌یافته:</span>
+                <span className="font-bold text-emerald-400 font-mono">
+                  {toPersianDigits(new Set(records.filter(r => Boolean(r.employeeId)).map(r => r.employeeId)).size)} نفر
+                </span>
+              </div>
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">تعداد ردیف‌های دارای خطا:</span>
+                <span className={`font-bold font-mono ${errorCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
                   {toPersianDigits(errorCount)}
                 </span>
               </div>
               <div className="flex justify-between text-xs">
-                <span className="text-slate-400">کد پرسنلی حضور و غیاب ناشناس:</span>
+                <span className="text-slate-400">کدهای تردد ناشناس:</span>
                 <span className={`font-bold font-mono ${unregisteredCodes.length > 0 ? 'text-amber-400' : 'text-slate-500'}`}>
                   {toPersianDigits(unregisteredCodes.length)}
                 </span>
@@ -6227,7 +6553,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       )}
 
       {/* Tab: Shift & Attendance Mismatch Report */}
-      {activeTab === 'mismatches' && isDataLoaded && (
+      {!isImportMode && activeTab === 'mismatches' && isDataLoaded && (
         <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-6 shadow-xl animate-fadeIn" id="shift-attendance-mismatches">
           <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4 border-b border-slate-800 pb-4">
             <div className="space-y-1 text-right w-full xl:w-auto">
@@ -6241,7 +6567,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </div>
 
             {/* Filter Selector & Smart Actions */}
-            <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 w-full xl:w-auto" dir="rtl">
+            <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full xl:w-auto" dir="rtl">
               <button
                 type="button"
                 disabled={isMonthLocked}
@@ -6255,6 +6581,14 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
               >
                 <Sparkles className="h-4 w-4" />
                 <span>✨ پایش و اصلاح هوشمند خودکار شیفت‌ها</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('records')}
+                className="px-3.5 py-1.5 font-extrabold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all bg-rose-600 hover:bg-rose-500 text-white cursor-pointer"
+              >
+                <span>ادامه به اصلاح ترددها</span>
+                <ArrowRight className="h-3.5 w-3.5 rotate-180" />
               </button>
 
 
@@ -6725,37 +7059,18 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                                       ) : (
                                         /* Main Actions Block */
                                         <>
-                                          {/* Shift Dropdown strictly filtered by Capability Matrix */}
+                                          {/* Shift Dropdown grouped: authorized first */}
                                           <div className="flex items-center gap-1.5">
-                                            {(() => {
-                                              const empCapabilities = getAuthorizedCapabilitiesForEmployee(mismatch.employee);
-                                              const authorizedSections = periodProductionSections.filter(sec => empCapabilities.includes(sec.id));
-                                              const authorizedShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && empCapabilities.includes(sh.id));
-                                              return (
-                                                <SearchableSelect
-                                                  variant="dark"
-                                                  value={draftShifts[recordKey] !== undefined ? draftShifts[recordKey] : mismatch.currentSectionId}
-                                                  disabled={isMonthLocked}
-                                                  onChange={(val) => setDraftShifts({ ...draftShifts, [recordKey]: val || 'none' })}
-                                                  placeholder="انتخاب شیفت..."
-                                                  searchPlaceholder="جستجوی شیفت..."
-                                                  className="flex-1 min-w-[160px]"
-                                                  options={[
-                                                    { value: 'none', label: 'بدون شیفت' },
-                                                    ...authorizedSections.map(sec => ({
-                                                      value: sec.id,
-                                                      label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
-                                                      searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
-                                                    })),
-                                                    ...authorizedShifts.map(sh => ({
-                                                      value: sh.id,
-                                                      label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
-                                                      searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
-                                                    })),
-                                                  ]}
-                                                />
-                                              );
-                                            })()}
+                                            <SearchableSelect
+                                              variant="dark"
+                                              value={draftShifts[recordKey] !== undefined ? draftShifts[recordKey] : mismatch.currentSectionId}
+                                              disabled={isMonthLocked}
+                                              onChange={(val) => setDraftShifts({ ...draftShifts, [recordKey]: val || 'none' })}
+                                              placeholder="انتخاب شیفت..."
+                                              searchPlaceholder="جستجوی شیفت..."
+                                              className="flex-1 min-w-[160px]"
+                                              options={buildGroupedShiftOptions(mismatch.employee, { includeNone: true })}
+                                            />
                                           </div>
 
                                           {/* Action Buttons Row */}
@@ -6872,7 +7187,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       )}
 
       {/* Step 3: Personnel Monthly Performance Inspector */}
-      {activeTab === 'performance' && isDataLoaded && inspectionDetails && (
+      {!isImportMode && activeTab === 'performance' && isDataLoaded && inspectionDetails && (
         <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-6 shadow-xl animate-fadeIn" id="monthly-performance-inspector">
           <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-800 pb-5">
             <div className="space-y-1 text-right">
@@ -7326,35 +7641,16 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                           {day.weekday}
                         </td>
                         <td className="px-4 py-3 text-center">
-                          {(() => {
-                            const empCapabilities = getAuthorizedCapabilitiesForEmployee(inspectionDetails.employee);
-                            const authorizedSections = periodProductionSections.filter(sec => empCapabilities.includes(sec.id));
-                            const authorizedShifts = (shiftsList || []).filter(sh => !periodProductionSections.some(s => s.id === sh.id) && empCapabilities.includes(sh.id));
-                            return (
-                              <SearchableSelect
-                                variant="dark"
-                                value={currentSectionId}
-                                disabled={isMonthLocked}
-                                onChange={(val) => handleUpdateShiftForDay(inspectionDetails.employee, day.weekday, val || 'none', day.dateStr)}
-                                placeholder="انتخاب شیفت..."
-                                searchPlaceholder="جستجوی شیفت..."
-                                className="min-w-[160px]"
-                                options={[
-                                  { value: 'none', label: 'بدون شیفت' },
-                                  ...authorizedSections.map(sec => ({
-                                    value: sec.id,
-                                    label: `${sec.name} (${toPersianDigits(sec.startTime)} الی ${toPersianDigits(sec.endTime)})`,
-                                    searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
-                                  })),
-                                  ...authorizedShifts.map(sh => ({
-                                    value: sh.id,
-                                    label: `${sh.name} (${toPersianDigits(sh.startTime)} الی ${toPersianDigits(sh.endTime)})`,
-                                    searchText: `${sh.name} ${sh.startTime} ${sh.endTime}`,
-                                  })),
-                                ]}
-                              />
-                            );
-                          })()}
+                          <SearchableSelect
+                            variant="dark"
+                            value={currentSectionId}
+                            disabled={isMonthLocked}
+                            onChange={(val) => handleUpdateShiftForDay(inspectionDetails.employee, day.weekday, val || 'none', day.dateStr)}
+                            placeholder="انتخاب شیفت..."
+                            searchPlaceholder="جستجوی شیفت..."
+                            className="min-w-[160px]"
+                            options={buildGroupedShiftOptions(inspectionDetails.employee, { includeNone: true })}
+                          />
                         </td>
                         <td className="px-4 py-3 text-center font-mono text-xs">
                           {editingDayNum === day.dayNum ? (
@@ -7624,7 +7920,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       )}
 
       {/* Tab filter and manual insertion bar */}
-      {isDataLoaded && activeTab === 'records' && (
+      {!isImportMode && isDataLoaded && activeTab === 'records' && (
         <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex flex-col gap-4 shadow-md">
           {/* First Row: Filters & Search placed side-by-side */}
           <div className="flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
@@ -7754,6 +8050,20 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   }))}
                 />
               </div>
+              <button
+                type="button"
+                disabled={isMonthLocked}
+                onClick={handleReevaluateMonthErrors}
+                className={`flex items-center gap-1.5 px-3 py-1.5 border rounded-lg text-xs font-bold transition-all ${
+                  isMonthLocked
+                    ? 'bg-slate-800 text-slate-500 border-slate-800 cursor-not-allowed'
+                    : 'bg-sky-950/50 hover:bg-sky-900/70 text-sky-300 border-sky-700/50 cursor-pointer'
+                }`}
+                title="اجرای مجدد بررسی خطا بدون تغییر هیچ‌یک از ساعت‌ها جهت پاکسازی برچسب خطای کاذب ترددهای چندنوبته متوازن"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                بازارزیابی خطای ترددهای ماه
+              </button>
               <button
                 type="button"
                 disabled={isMonthLocked}
@@ -7888,7 +8198,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
       )}
 
       {/* Main Records Interactive Table */}
-      {isDataLoaded && activeTab === 'records' ? (
+      {!isImportMode && isDataLoaded && activeTab === 'records' ? (
         <div className="bg-slate-950/40 rounded-2xl border border-slate-800/80 overflow-hidden shadow-2xl backdrop-blur-sm">
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-800 text-right text-xs">
@@ -7943,6 +8253,9 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                         onPromoteTime={handlePromoteToMain}
                         onSwapEntryExit={handleSwapEntryExit}
                         onRevertSystemCorrection={handleRevertSystemCorrection}
+                        canUndo={Boolean(rowUndoTick >= 0 && (rowHistoryRef.current.get(rec.id)?.length || 0) > 0)}
+                        onUndoRow={handleUndoRow}
+                        onRestoreOriginalRaw={handleRestoreOriginalRaw}
                       />
                     );
                   })
@@ -8056,23 +8369,20 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                           </td>
                           <td className="px-4 py-3 text-center">
                             <div className="flex flex-col items-center gap-1.5 max-w-[190px] mx-auto">
-                              <SearchableSelect
-                                variant="dark"
-                                value={item.selectedSectionId || 'fallback'}
-                                disabled={isMonthLocked}
-                                onChange={(val) => handleReportSectionChange(item.id, val || 'fallback')}
-                                placeholder="بخش پیش‌فرض / محاسباتی"
-                                searchPlaceholder="جستجوی بخش..."
-                                options={[
-                                  { value: 'fallback', label: 'بخش پیش‌فرض / محاسباتی' },
-                                  { value: 'none', label: 'بدون بخش (مرخصی/تعطیل)' },
-                                  ...(db.productionSections || []).map(sec => ({
-                                    value: sec.id,
-                                    label: `${sec.name} (${toPersianDigits(sec.startTime)} - ${toPersianDigits(sec.endTime)})`,
-                                    searchText: `${sec.name} ${sec.startTime} ${sec.endTime}`,
-                                  })),
-                                ]}
-                              />
+                                <SearchableSelect
+                                  variant="dark"
+                                  value={item.selectedSectionId || 'fallback'}
+                                  disabled={isMonthLocked}
+                                  onChange={(val) => handleReportSectionChange(item.id, val || 'fallback')}
+                                  placeholder="بخش پیش‌فرض / محاسباتی"
+                                  searchPlaceholder="جستجوی بخش..."
+                                  options={buildGroupedShiftOptions(item.employee, { includeNone: true, includeFallback: true })}
+                                />
+                                {item.requiresManualReview && (
+                                  <span className="text-[9.5px] font-bold text-amber-400">
+                                    نیازمند بررسی دستی
+                                  </span>
+                                )}
                               <span className="text-[9px] text-slate-400 block font-sans font-medium text-center">
                                 {toPersianDigits(item.shiftTimes)}
                               </span>
@@ -8865,9 +9175,12 @@ interface RecordRowProps {
   onPromoteTime: (recordId: string, additionalTimeIdx: number, targetSlot: 'entry' | 'exit') => void;
   onSwapEntryExit: (recordId: string) => void;
   onRevertSystemCorrection: (recordId: string) => void;
+  canUndo?: boolean;
+  onUndoRow?: (recordId: string) => void;
+  onRestoreOriginalRaw?: (recordId: string) => void;
 }
 
-function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked, onTimeChange, onAddTime, onDeleteTime, onToggleStatus, onPromoteTime, onSwapEntryExit, onRevertSystemCorrection }: RecordRowProps) {
+function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked, onTimeChange, onAddTime, onDeleteTime, onToggleStatus, onPromoteTime, onSwapEntryExit, onRevertSystemCorrection, canUndo, onUndoRow, onRestoreOriginalRaw }: RecordRowProps) {
   // Identify status index for first entry (0) and first exit (1)
   const rStatuses = rec.statuses || rec.times.map((_, idx) => (idx % 2 === 0 ? 0 : 1));
   
@@ -9039,24 +9352,54 @@ function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked
             </div>
           </div>
 
-          {/* Revert Button under main clocks row */}
-          {rec.isSystemCorrected && (
-            <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1 animate-fadeIn">
-              <button
-                type="button"
-                disabled={isMonthLocked}
-                onClick={() => onRevertSystemCorrection(rec.id)}
-                className="flex items-center gap-1 px-2 py-0.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 hover:text-amber-300 rounded-lg border border-amber-500/20 hover:border-amber-500/40 text-[9.5px] font-bold cursor-pointer transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
-                title="بازگردانی تردد به حالت دستی تک‌ساعته قبل از اصلاح سیستم"
-              >
-                <RotateCcw className="h-2.5 w-2.5 text-amber-400 animate-spin-reverse" />
-                <span>بازگردانی اصلاح سیستم</span>
-              </button>
-              <span className="text-[9.5px] text-slate-400 font-medium bg-slate-900/60 px-1.5 py-0.5 rounded border border-slate-800">
-                تنظیم خودکار شیفت
-              </span>
-            </div>
-          )}
+          {/* Revert / Undo / Restore Raw buttons under main clocks row */}
+          {(() => {
+            const hasOrig = Array.isArray(rec.originalTimes) && rec.originalTimes.length > 0;
+            const differsFromRaw = hasOrig && (
+              rec.originalTimes!.join('|') !== rec.times.join('|') ||
+              (rec.originalStatuses || []).join('|') !== (rec.statuses || []).join('|')
+            );
+            if (!rec.isSystemCorrected && !canUndo && !differsFromRaw) return null;
+            return (
+              <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1 animate-fadeIn">
+                {canUndo && onUndoRow && (
+                  <button
+                    type="button"
+                    disabled={isMonthLocked}
+                    onClick={() => onUndoRow(rec.id)}
+                    className="flex items-center gap-1 px-2 py-0.5 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 rounded-lg border border-sky-500/25 text-[9.5px] font-bold cursor-pointer transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                    title="بازگشت به آخرین تغییر قبلی این ردیف"
+                  >
+                    <span>↶ بازگشت</span>
+                  </button>
+                )}
+                {differsFromRaw && onRestoreOriginalRaw && (
+                  <button
+                    type="button"
+                    disabled={isMonthLocked}
+                    onClick={() => onRestoreOriginalRaw(rec.id)}
+                    className="flex items-center gap-1 px-2 py-0.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 rounded-lg border border-rose-500/25 text-[9.5px] font-bold cursor-pointer transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                    title="برگرداندن ساعت‌ها و وضعیت‌ها به تردد خام اولیه دستگاه"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    <span>بازگردانی خام</span>
+                  </button>
+                )}
+                {rec.isSystemCorrected && (
+                  <button
+                    type="button"
+                    disabled={isMonthLocked}
+                    onClick={() => onRevertSystemCorrection(rec.id)}
+                    className="flex items-center gap-1 px-2 py-0.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 hover:text-amber-300 rounded-lg border border-amber-500/20 hover:border-amber-500/40 text-[9.5px] font-bold cursor-pointer transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                    title="بازگردانی تردد به حالت دستی تک‌ساعته قبل از اصلاح سیستم"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5 text-amber-400" />
+                    <span>بازگردانی اصلاح سیستم</span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Render any additional/extra times if they exist */}
           {rec.times.length > ( (entryIdx !== -1 ? 1 : 0) + (exitIdx !== -1 ? 1 : 0) ) && (

@@ -11,11 +11,13 @@ interface AttendanceSettingsFormProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId?: string;
+  isPeriodLocked?: boolean;
 }
 
-export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId }: AttendanceSettingsFormProps) {
+export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId, isPeriodLocked = false }: AttendanceSettingsFormProps) {
   const effectivePeriodId = activePeriodId || db.periods?.[0]?.id || 'p-1';
   const activePeriodObj = useMemo(() => (db.periods || []).find(p => p.id === effectivePeriodId), [db.periods, effectivePeriodId]);
+  const locked = Boolean(isPeriodLocked || activePeriodObj?.isLocked);
   const defaultFiscalYearStr = String(getFiscalYearFromPeriod(activePeriodObj, effectivePeriodId));
 
   // Search and Filter states
@@ -84,6 +86,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
 
   // Update calculation rules in database (scoped to effectivePeriodId)
   const updateRule = <K extends keyof PayrollCalculationRules>(key: K, value: PayrollCalculationRules[K]) => {
+    if (locked) return;
     const updatedRules = { ...rules, [key]: value };
     onUpdateDb(setPeriodPayrollRules(db, effectivePeriodId, updatedRules));
     setCalcNotification('تغییرات محاسبات حقوق با موفقیت در دیتابیس ثبت گردید.');
@@ -93,6 +96,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   // Submit Workday Setting
   const handleSaveWorkdaySetting = (e: React.FormEvent) => {
     e.preventDefault();
+    if (locked) return;
     const year = parseInt(toEnglishDigits(workdayYear)) || 1405;
     const month = parseInt(toEnglishDigits(workdayMonth)) || 1;
     const days = parseInt(toEnglishDigits(workdayDaysInMonth)) || 0;
@@ -175,6 +179,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   const handleDeleteWorkday = (id: string) => {
+    if (locked) return;
     if (confirm('آیا از حذف این ردیف تنظیم کارکرد موظفی مطمئن هستید؟')) {
       const currentList = db.monthlyWorkdaySettings || [];
       onUpdateDb({
@@ -187,6 +192,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   // Submit Official Holiday
   const handleSaveHoliday = (e: React.FormEvent) => {
     e.preventDefault();
+    if (locked) return;
     const year = parseInt(toEnglishDigits(holidayYear)) || 1405;
     const dateStr = toEnglishDigits(holidayDate).trim();
 
@@ -246,6 +252,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   const handleDeleteHoliday = (id: string) => {
+    if (locked) return;
     if (confirm('آیا از حذف این روز تعطیل رسمی مطمئن هستید؟')) {
       const currentList = db.officialHolidays || [];
       onUpdateDb({
@@ -258,6 +265,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   // ====== TAX EXEMPTION CRUD ======
   const handleSaveExemption = (e: React.FormEvent) => {
     e.preventDefault();
+    if (locked) return;
     const year = parseInt(toEnglishDigits(exYear)) || 1403;
     const limitNum = parseFloat(toEnglishDigits(exLimit).replace(/,/g, '')) || 0;
 
@@ -303,6 +311,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   const handleDeleteExemption = (id: string) => {
+    if (locked) return;
     if (confirm('آیا از حذف این سقف معافیت اطمینان دارید؟')) {
       const remaining = (db.taxExemptions || []).filter(item => item.id !== id);
       onUpdateDb({
@@ -316,6 +325,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   // ====== TAX BRACKETS CRUD ======
   const handleSaveBracket = (e: React.FormEvent) => {
     e.preventDefault();
+    if (locked) return;
     const year = parseInt(toEnglishDigits(bracketYear)) || 1403;
     const fromVal = parseFloat(toEnglishDigits(bracketFrom).replace(/,/g, '')) || 0;
     const toValText = toEnglishDigits(bracketTo).replace(/,/g, '');
@@ -373,6 +383,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   const handleDeleteBracket = (id: string) => {
+    if (locked) return;
     if (confirm('آیا از حذف این طبقه مالیاتی اطمینان دارید؟')) {
       const remaining = (db.taxBrackets || []).filter(item => item.id !== id);
       onUpdateDb({
@@ -433,6 +444,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
 
   // EXCEL IMPORTS
   const handleImportWorkdaysExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (locked) { e.target.value = ''; return; }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -553,6 +565,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   const handleImportHolidaysExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (locked) { e.target.value = ''; return; }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -667,6 +680,13 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
 
   return (
     <div className="space-y-8 animate-fade-in text-right" dir="rtl">
+      {locked && (
+        <div className="bg-amber-950/35 border border-amber-500/50 rounded-2xl px-4 py-3 flex items-center gap-3 text-amber-200 text-xs font-bold shadow-md">
+          <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+          <span>این دوره مالی قفل شده و فقط-خواندنی است. امکان تغییر قوانین، کارکرد موظفی، تعطیلات رسمی یا جداول مالیاتی وجود ندارد.</span>
+        </div>
+      )}
+      <fieldset disabled={locked} className={`space-y-8 min-w-0 ${locked ? 'opacity-75' : ''}`}>
 
       {/* 2. calculations rules DIV (محاسبات حقوق) */}
       <div className="bg-slate-950 p-6 rounded-2xl border border-slate-800 shadow-xl space-y-6">
@@ -1580,6 +1600,7 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
         )}
       </div>
 
+      </fieldset>
     </div>
   );
 }

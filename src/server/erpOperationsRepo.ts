@@ -1508,6 +1508,7 @@ export interface DetailedPayrollGlPreviewLine {
     | 'salary_expense'
     | 'employer_insurance_expense'
     | 'employee_net_payable'
+    | 'employee_insurance_receivable'
     | 'social_security_payable'
     | 'payroll_tax_payable'
     | 'other_deductions_payable';
@@ -1626,7 +1627,13 @@ export async function previewDetailedPayrollGl(
     ['3205', '3201']
   );
 
-  if (!salaryExpAcc) missingAccounts.push('حساب هزینه حقوق و دستمزد (پیشنهادی 7101)');
+  const employeeReceivableAcc = findAccountByCodeOrId(
+    accounts,
+    (payload as { employeeReceivableAccountId?: string | null }).employeeReceivableAccountId,
+    ['1204', '1201', '1301', '3201']
+  );
+
+  if (summary.grossTotal > 0 && !salaryExpAcc) missingAccounts.push('حساب هزینه حقوق و دستمزد (پیشنهادی 7101)');
   if (summary.employerInsurance23 > 0 && !empInsExpAcc) {
     missingAccounts.push('حساب هزینه بیمه سهم کارفرما ۲۳٪ (پیشنهادی 7102 یا 7101)');
   }
@@ -1636,8 +1643,11 @@ export async function previewDetailedPayrollGl(
   if (summary.workerInsurance7 > 0 && !workerInsPayAcc) {
     missingAccounts.push('حساب بدهی بیمه سهم کارمند ۷٪ (پیشنهادی 3202)');
   }
-  if (summary.employerInsurance23 > 0 && !employerInsPayAcc) {
-    missingAccounts.push('حساب بدهی بیمه سهم کارفرما ۲۳٪ (پیشنهادی 3202)');
+  if ((summary.employerInsurance23 > 0 || summary.insuranceOnlyReceivableTotal > 0) && !employerInsPayAcc) {
+    missingAccounts.push('حساب بدهی بیمه تأمین اجتماعی (پیشنهادی 3202)');
+  }
+  if (summary.insuranceOnlyReceivableTotal > 0 && !employeeReceivableAcc) {
+    missingAccounts.push('حساب دریافتنی / جاری پرسنل بابت حق بیمه بازیافتی (پیشنهادی 1204)');
   }
   if (summary.payrollTax > 0 && !taxPayAcc) {
     missingAccounts.push('حساب مالیات حقوق پرداختنی (پیشنهادی 3203)');
@@ -1755,6 +1765,43 @@ export async function previewDetailedPayrollGl(
     });
   }
 
+  // Insurance-only personnel (`isInsuranceOnly === true`):
+  // Debit: Employee Receivable / Current Account (with personnel subledger) = totalInsurance30
+  // Credit: Social Security Organization Payable = totalInsurance30
+  for (const emp of summary.employeeLines) {
+    if (!emp.isInsuranceOnly) continue;
+    const recAmt = Math.max(0, roundRial(emp.insuranceReceivableFromEmployee || emp.totalInsurance30 || 0));
+    if (recAmt <= 0) continue;
+    const empCodeClean = clampStr(emp.employeeCode || emp.employeeId, 30);
+    lines.push({
+      side: 'debit',
+      category: 'employee_insurance_receivable',
+      accountId: employeeReceivableAcc?.id || null,
+      accountCode: employeeReceivableAcc?.code || '1204',
+      accountTitle: employeeReceivableAcc?.title || 'حساب دریافتنی / جاری پرسنل',
+      subledgerCode: `EMP-${empCodeClean}`,
+      subledgerTitle: `پرسنل ${emp.employeeName} (${empCodeClean})`,
+      employeeCode: empCodeClean,
+      employeeName: emp.employeeName,
+      amountRial: recAmt,
+      description: `بدهی حق بیمه ۳۰٪ بازیافتی از شخص (صرفاً بیمه) ${emp.employeeName} (کد ${empCodeClean}) — ماه ${periodLabel}`,
+    });
+  }
+
+  if (summary.insuranceOnlyReceivableTotal > 0) {
+    lines.push({
+      side: 'credit',
+      category: 'social_security_payable',
+      accountId: employerInsPayAcc?.id || null,
+      accountCode: employerInsPayAcc?.code || '3202',
+      accountTitle: employerInsPayAcc?.title || 'بیمه تأمین اجتماعی پرداختنی (صرفاً بیمه ۳۰٪)',
+      subledgerCode: 'ORG-SSO',
+      subledgerTitle: 'سازمان تأمین اجتماعی',
+      amountRial: summary.insuranceOnlyReceivableTotal,
+      description: `بدهی بیمه تأمین اجتماعی ۳۰٪ پرسنل صرفاً بیمه (بازیافتی از شخص) — ماه ${periodLabel}`,
+    });
+  }
+
   const totalDebit = lines.filter((l) => l.side === 'debit').reduce((s, l) => s + l.amountRial, 0);
   const totalCredit = lines.filter((l) => l.side === 'credit').reduce((s, l) => s + l.amountRial, 0);
   if (totalDebit !== totalCredit) {
@@ -1824,7 +1871,10 @@ export async function postDetailedPayrollGl(
     }
     let subledgerId: string | null = null;
     if (ln.subledgerCode && ln.subledgerTitle) {
-      const subType: AccSubledgerType = ln.category === 'employee_net_payable' ? 'personnel' : 'other';
+      const subType: AccSubledgerType =
+        ln.category === 'employee_net_payable' || ln.category === 'employee_insurance_receivable'
+          ? 'personnel'
+          : 'other';
       subledgerId = await ensureAutoSubledger(branchId, subType, ln.subledgerCode, ln.subledgerTitle, actor);
     }
     voucherLines.push({

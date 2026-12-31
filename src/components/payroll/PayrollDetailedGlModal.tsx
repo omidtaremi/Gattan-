@@ -288,6 +288,16 @@ export const PayrollDetailedGlModal: React.FC<PayrollDetailedGlModalProps> = ({
                 )}
               </div>
             </div>
+            {(summary.insuranceOnlyReceivableTotal || 0) > 0 && (
+              <div className="col-span-2 lg:col-span-5 p-2.5 px-3.5 rounded-xl bg-cyan-950/35 border border-cyan-500/35 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-cyan-200">
+                  جمع طلب بیمه ۳۰٪ بازیافتی از پرسنل «صرفاً بیمه» (بدون هزینه حقوق و بدون اثر روی COGS):
+                </span>
+                <span dir="ltr" className="text-xs sm:text-sm font-black font-mono tabular-nums text-cyan-300">
+                  {formatWithCommas(summary.insuranceOnlyReceivableTotal)} ریال
+                </span>
+              </div>
+            )}
           </div>
         )}
 

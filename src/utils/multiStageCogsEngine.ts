@@ -61,12 +61,15 @@ export function getUnitWeightGrams(unit?: string): number | null {
 }
 
 export function getPayrollTotalEmployerCost(pi: PayrollItem): number {
+  if (pi.isInsuranceOnly) return 0;
+  if (typeof pi.totalPayrollCost === 'number' && Number.isFinite(pi.totalPayrollCost) && pi.totalPayrollCost > 0) {
+    return safeNum(pi.totalPayrollCost);
+  }
   const ins23 =
     pi.employerInsurance23 !== undefined
       ? safeNum(pi.employerInsurance23)
       : safeNum(pi.employerPensionShare) + safeNum(pi.employerUnemploymentShare);
-  const computed = safeNum(pi.payableAmount) + ins23;
-  return computed > 0 ? computed : safeNum(pi.totalPayrollCost);
+  return safeNum(pi.payableAmount) + safeNum(pi.workerInsurance7) + safeNum(pi.payrollTax) + ins23;
 }
 
 export function hasMultiStageConfig(formula?: ProductFormula | null): boolean {

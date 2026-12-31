@@ -428,6 +428,9 @@ export interface RealPayrollEmployeeLine {
   payrollTax: number;
   otherDeductions: number;
   netPayable: number;
+  isInsuranceOnly?: boolean;
+  insuranceReceivableFromEmployee?: number;
+  totalInsurance30?: number;
   itemBalanceDiff: number;
 }
 
@@ -446,9 +449,10 @@ export interface RealPayrollPeriodSummary {
   payrollTax: number;            // مالیات حقوق (کسر از ناخالص -> بدهی مالیات)
   otherDeductions: number;       // سایر کسورات صریح (بیمه تکمیلی، جریمه تاخیر، کسورات)
   netPayable: number;            // خالص پرداختنی به پرسنل (`payableAmount`)
-  totalEmployerCost: number;     // کل هزینه کارفرما = grossTotal + employerInsurance23
-  totalDebit: number;            // grossTotal + employerInsurance23
-  totalCredit: number;           // netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions
+  insuranceOnlyReceivableTotal: number; // طلب از پرسنل صرفاً بیمه بابت کل حق بیمه ۳۰٪
+  totalEmployerCost: number;     // کل هزینه کارفرما = grossTotal + employerInsurance23 (بدون اقلام صرفاً بیمه)
+  totalDebit: number;            // grossTotal + employerInsurance23 + insuranceOnlyReceivableTotal
+  totalCredit: number;           // netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions + insuranceOnlyReceivableTotal
   balanceDiff: number;           // totalDebit - totalCredit (must be 0 for clean posting)
   isBalanced: boolean;
   blockReasons: string[];
@@ -476,10 +480,62 @@ export function computeRealPayrollAccrualSummary(
   let payrollTax = 0;
   let otherDeductions = 0;
   let netPayable = 0;
+  let insuranceOnlyReceivableTotal = 0;
   const employeeLines: RealPayrollEmployeeLine[] = [];
   const itemDiscrepancyMessages: string[] = [];
 
   for (const it of items) {
+    const rawEmpId = String((it as { employeeId?: string }).employeeId || it.employeeCode || it.id);
+    const empInfo = empById.get(rawEmpId) || (employeeDirectory || []).find((e) => e.code && e.code === it.employeeCode);
+    const employeeCode = String(empInfo?.code || it.employeeCode || rawEmpId);
+    const employeeName = String(empInfo?.fullName || empInfo?.name || (it as { employeeName?: string }).employeeName || `پرسنل ${employeeCode}`);
+
+    // Insurance-only personnel (`isInsuranceOnly === true`):
+    // Full 30% insurance is recorded as receivable from employee vs SSO payable — zero salary expense / zero COGS.
+    if (it.isInsuranceOnly) {
+      const emp23Raw = Math.max(
+        0,
+        roundRial(
+          it.employerInsurance23 !== undefined && it.employerInsurance23 !== null
+            ? it.employerInsurance23
+            : (it.employerPensionShare || 0) + (it.employerUnemploymentShare || 0)
+        )
+      );
+      const wInsRaw = Math.max(0, roundRial(it.workerInsurance7 || 0));
+      const totalIns30 = Math.max(
+        0,
+        roundRial(
+          it.insuranceReceivableFromEmployee !== undefined && it.insuranceReceivableFromEmployee !== null && roundRial(it.insuranceReceivableFromEmployee) > 0
+            ? it.insuranceReceivableFromEmployee
+            : (it.totalInsurance30 !== undefined && it.totalInsurance30 !== null && roundRial(it.totalInsurance30) > 0
+                ? it.totalInsurance30
+                : wInsRaw + emp23Raw)
+        )
+      );
+
+      employeeLines.push({
+        payrollItemId: it.id,
+        employeeId: empInfo?.id || rawEmpId,
+        employeeCode,
+        employeeName,
+        departmentId: empInfo?.departmentId || null,
+        departmentName: empInfo?.departmentName || null,
+        grossSalary: 0,
+        employerInsurance23: 0,
+        workerInsurance7: 0,
+        payrollTax: 0,
+        otherDeductions: 0,
+        netPayable: 0,
+        isInsuranceOnly: true,
+        insuranceReceivableFromEmployee: totalIns30,
+        totalInsurance30: totalIns30,
+        itemBalanceDiff: 0,
+      });
+
+      insuranceOnlyReceivableTotal += totalIns30;
+      continue;
+    }
+
     const net = Math.max(0, roundRial(it.payableAmount || 0));
     const wIns = Math.max(0, roundRial(it.workerInsurance7 || 0));
     const pTax = Math.max(0, roundRial(it.payrollTax || 0));
@@ -495,13 +551,8 @@ export function computeRealPayrollAccrualSummary(
     // NEVER use deductionsAmount as otherDeductions (causes double counting). Only include explicit non-statutory deduction components.
     const explicitOtherDed = Math.max(
       0,
-      roundRial((it.supplementaryInsurance || 0) + (it.delayFineDeduction || 0))
+      roundRial((it.supplementaryInsurance || 0) + (it.delayFineDeduction || 0) + (it.extraInsuranceDeduction || 0))
     );
-
-    const rawEmpId = String((it as { employeeId?: string }).employeeId || it.employeeCode || it.id);
-    const empInfo = empById.get(rawEmpId) || (employeeDirectory || []).find((e) => e.code && e.code === it.employeeCode);
-    const employeeCode = String(empInfo?.code || it.employeeCode || rawEmpId);
-    const employeeName = String(empInfo?.fullName || empInfo?.name || (it as { employeeName?: string }).employeeName || `پرسنل ${employeeCode}`);
 
     const hasStoredGross = it.grossSalary !== undefined && it.grossSalary !== null && roundRial(it.grossSalary) > 0;
     const itemCreditExclEmp23 = net + wIns + pTax + explicitOtherDed;
@@ -555,8 +606,9 @@ export function computeRealPayrollAccrualSummary(
     netPayable += net;
   }
 
-  const totalDebit = grossTotal + employerInsurance23;
-  const totalCredit = netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions;
+  const totalEmployerCost = grossTotal + employerInsurance23;
+  const totalDebit = grossTotal + employerInsurance23 + insuranceOnlyReceivableTotal;
+  const totalCredit = netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions + insuranceOnlyReceivableTotal;
   const balanceDiff = totalDebit - totalCredit;
   const hasAnyLineDiff = employeeLines.some((l) => l.itemBalanceDiff !== 0) || itemDiscrepancyMessages.length > 0;
   const isBalanced = totalDebit > 0 && balanceDiff === 0 && !hasAnyLineDiff;
@@ -589,7 +641,8 @@ export function computeRealPayrollAccrualSummary(
     payrollTax,
     otherDeductions,
     netPayable,
-    totalEmployerCost: totalDebit,
+    insuranceOnlyReceivableTotal,
+    totalEmployerCost,
     totalDebit,
     totalCredit,
     balanceDiff,

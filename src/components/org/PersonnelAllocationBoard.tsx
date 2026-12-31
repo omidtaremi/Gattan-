@@ -36,6 +36,10 @@ import {
   unassignEmployeeInPeriod,
 } from '../../utils/orgChartEngine';
 import {
+  getPeriodPersonnelCapabilities,
+  setPeriodPersonnelCapabilities,
+} from '../../utils/periodIsolation';
+import {
   ErpButton,
   KpiStrip,
   UNIFIED_FILTER_LABEL_CLASS,
@@ -81,6 +85,7 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
   // Transfer / Split modal state
   const [splitEmpCode, setSplitEmpCode] = useState<string | null>(null);
   const [splitRows, setSplitRows] = useState<SplitRowDraft[]>([]);
+  const [autoAddCapability, setAutoAddCapability] = useState<boolean>(true);
 
   const activePeriod = useMemo(
     () => (db.periods || []).find((p) => p.id === activePeriodId),
@@ -280,6 +285,39 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
     })),
   ];
 
+  const appendCapabilitiesIfEnabled = (
+    baseDb: AppDatabase,
+    empCode: string,
+    sectionIds: string[]
+  ): AppDatabase => {
+    if (!autoAddCapability) return baseDb;
+    const validIds = Array.from(new Set(sectionIds.map((id) => String(id || '').trim()).filter(Boolean)));
+    if (validIds.length === 0) return baseDb;
+
+    const currentMap = getPeriodPersonnelCapabilities(baseDb, activePeriodId) || {};
+    const existingMapCaps = Array.isArray(currentMap[empCode]) ? currentMap[empCode] : [];
+    const nextMapCaps = Array.from(new Set([...existingMapCaps, ...validIds]));
+
+    let dbWithMap = baseDb;
+    if (nextMapCaps.length !== existingMapCaps.length) {
+      dbWithMap = setPeriodPersonnelCapabilities(baseDb, activePeriodId, {
+        ...currentMap,
+        [empCode]: nextMapCaps,
+      });
+    }
+
+    const updatedPersonnel = (dbWithMap.personnel || []).map((p) => {
+      if (p.periodId === activePeriodId && p.employeeCode === empCode) {
+        const existingEmpCaps = Array.isArray(p.capabilities) ? p.capabilities : [];
+        const merged = Array.from(new Set([...existingEmpCaps, ...validIds]));
+        return merged.length !== existingEmpCaps.length ? { ...p, capabilities: merged } : p;
+      }
+      return p;
+    });
+
+    return { ...dbWithMap, personnel: updatedPersonnel };
+  };
+
   // Atomic updates scoped strictly to activePeriodId
   const handleDropToDestination = (
     empCode: string,
@@ -297,7 +335,12 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
       departmentCategoryId,
       productionSectionId
     );
-    onUpdateDb({ ...db, personnelAllocations: next });
+    const updatedDb = appendCapabilitiesIfEnabled(
+      { ...db, personnelAllocations: next },
+      empCode,
+      productionSectionId ? [productionSectionId] : []
+    );
+    onUpdateDb(updatedDb);
     const empName = empByCode.get(empCode) ? getEmployeeFullName(empByCode.get(empCode)!) : empCode;
     const deptName = periodDepartments.find((d) => d.id === departmentCategoryId)?.name || '';
     const secName = productionSectionId
@@ -404,7 +447,12 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
         sharePercent: Number(r.sharePercent),
       }))
     );
-    onUpdateDb({ ...db, personnelAllocations: next });
+    const updatedDb = appendCapabilitiesIfEnabled(
+      { ...db, personnelAllocations: next },
+      splitEmpCode,
+      validRows.map((r) => r.productionSectionId).filter(Boolean)
+    );
+    onUpdateDb(updatedDb);
     const sum = Math.round(validRows.reduce((s, r) => s + Number(r.sharePercent), 0) * 100) / 100;
     if (Math.abs(sum - 100) > 0.01) {
       feedback.warning(
@@ -582,6 +630,16 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
             <option value="invalid_share">تخصیص ناقص (≠ ۱۰۰٪)</option>
           </select>
         </div>
+
+        <label className="flex items-center gap-2 self-end pb-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={autoAddCapability}
+            onChange={(e) => setAutoAddCapability(e.target.checked)}
+            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+          />
+          <span>افزودن خودکار زیربخش به توانمندی پرسنل</span>
+        </label>
       </UnifiedFilterBar>
 
       {periodDepartments.length === 0 ? (
@@ -910,6 +968,16 @@ export const PersonnelAllocationBoard: React.FC<PersonnelAllocationBoardProps> =
               )}
             </div>
           </div>
+
+          <label className="flex items-center gap-2 pt-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoAddCapability}
+              onChange={(e) => setAutoAddCapability(e.target.checked)}
+              className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+            />
+            <span>افزودن خودکار این زیربخش به توانمندی پرسنل (بدون حذف توانمندی‌های قبلی)</span>
+          </label>
         </div>
       </UnifiedModal>
     </div>

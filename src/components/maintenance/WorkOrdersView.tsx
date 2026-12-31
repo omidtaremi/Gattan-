@@ -9,7 +9,9 @@ import {
   CheckCircle2,
   ClipboardList,
   Package,
+  Plus,
   Receipt,
+  Trash2,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -75,6 +77,22 @@ const WO_STATUS_TONE: Record<MaintenanceWorkOrderStatus, StatusTone> = {
   cancelled: 'danger',
 };
 
+interface QuickPurchaseDraftLine {
+  key: string;
+  sparePartId: string;
+  quantity: string;
+  totalCost: number;
+  consumeImmediately: boolean;
+}
+
+const makeQpLine = (key: string, sparePartId = ''): QuickPurchaseDraftLine => ({
+  key,
+  sparePartId,
+  quantity: '1',
+  totalCost: 0,
+  consumeImmediately: true,
+});
+
 export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   db,
   periodId,
@@ -107,11 +125,11 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   const [partIdToAdd, setPartIdToAdd] = useState('');
   const [partQtyToAdd, setPartQtyToAdd] = useState('1');
 
-  // Quick Direct Purchase & Consume modal inside WO
+  // Quick Direct Purchase & Consume modal inside WO (Header + Lines[])
   const [showQuickPurchase, setShowQuickPurchase] = useState(false);
-  const [qpPartId, setQpPartId] = useState('');
-  const [qpQty, setQpQty] = useState('1');
-  const [qpAmount, setQpAmount] = useState(0);
+  const [qpLines, setQpLines] = useState<QuickPurchaseDraftLine[]>([makeQpLine('qp-1')]);
+  const [qpExtraAmount, setQpExtraAmount] = useState(0);
+  const [qpDiscountAmount, setQpDiscountAmount] = useState(0);
   const [qpSource, setQpSource] = useState<MaintenancePurchaseSource>('petty_cash');
   const [qpVendorName, setQpVendorName] = useState('');
   const [qpInvoiceNo, setQpInvoiceNo] = useState('');
@@ -319,17 +337,42 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
     }
   };
 
+  const addQpLine = () => {
+    const usedIds = new Set(qpLines.map((l) => l.sparePartId));
+    const suggested = slice.spareParts.find((p) => !usedIds.has(p.id))?.id || '';
+    setQpLines((prev) => [...prev, makeQpLine(`qp-${Date.now()}-${prev.length}`, suggested)]);
+  };
+
+  const updateQpLine = (key: string, patch: Partial<QuickPurchaseDraftLine>) => {
+    setQpLines((prev) => prev.map((line) => (line.key === key ? { ...line, ...patch } : line)));
+  };
+
+  const removeQpLine = (key: string) => {
+    setQpLines((prev) => (prev.length <= 1 ? prev : prev.filter((line) => line.key !== key)));
+  };
+
+  const qpSubtotal = qpLines.reduce((sum, l) => sum + Math.max(0, Math.round(l.totalCost || 0)), 0);
+  const qpAdjustment = Math.round(qpExtraAmount || 0) - Math.round(qpDiscountAmount || 0);
+  const qpGrandTotal = Math.max(0, qpSubtotal + qpAdjustment);
+  const qpExceedsLimit = qpGrandTotal > DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL;
+
   const handleQuickDirectPurchase = () => {
-    if (!activeWO || isPeriodLocked || !qpPartId) {
-      toast.warning('انتخاب قطعه یدکی الزامی است.');
+    if (!activeWO || isPeriodLocked) return;
+    if (qpLines.length === 0 || qpLines.some((l) => !l.sparePartId)) {
+      toast.warning('انتخاب قطعه یدکی برای تمام ردیف‌ها الزامی است.');
       return;
     }
     try {
       const res = recordDirectMaintenancePurchase(db, {
         periodId,
-        sparePartId: qpPartId,
-        quantity: Number(qpQty),
-        actualAmount: qpAmount,
+        items: qpLines.map((l) => ({
+          sparePartId: l.sparePartId,
+          quantity: Number(l.quantity),
+          totalCost: Math.round(l.totalCost || 0),
+          workOrderId: activeWO.id,
+          consumeImmediately: l.consumeImmediately,
+        })),
+        adjustmentAmount: qpAdjustment,
         purchaseSource: qpSource,
         vendorName: qpVendorName,
         invoiceNo: qpInvoiceNo,
@@ -337,16 +380,17 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
         invoiceImageUrl: qpInvoiceImg,
         partPhotoUrl: qpPartImg,
         workOrderId: activeWO.id,
-        consumeImmediately: true,
         submitForAccounting: qpSubmitAcc,
         requestedBy: actorName,
       });
       onUpdateDatabase(res.updatedDb);
       if (res.updatedWorkOrder) setActiveWO(res.updatedWorkOrder);
       if (res.requiresManagerApproval) {
-        toast.warning('مبلغ از سقف مجاز خرید اضطراری بیشتر است و برای تأیید مدیر ثبت شد.');
+        toast.warning('جمع کل فاکتور از سقف مجاز خرید اضطراری بیشتر است و برای تأیید مدیر ثبت شد.');
       } else {
-        toast.success('خرید مستقیم و مصرف فوری در همین دستور کار به‌صورت اتمیک ثبت شد.');
+        toast.success(
+          `فاکتور (${toPersianDigits(res.inboundMovements.length)} ردیف) ثبت شد؛ ${toPersianDigits(res.outboundMovements.length)} ردیف در همین دستور کار مصرف گردید.`
+        );
       }
       setShowQuickPurchase(false);
     } catch (err: any) {
@@ -698,9 +742,9 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
                         size="sm"
                         icon={<Receipt className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />}
                         onClick={() => {
-                          setQpPartId(slice.spareParts[0]?.id || '');
-                          setQpQty('1');
-                          setQpAmount(0);
+                          setQpLines([makeQpLine(`qp-${Date.now()}`, slice.spareParts[0]?.id || '')]);
+                          setQpExtraAmount(0);
+                          setQpDiscountAmount(0);
                           setQpSource('petty_cash');
                           setQpVendorName('');
                           setQpInvoiceNo('');
@@ -817,63 +861,170 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
         );
       })()}
 
-      {/* Quick Direct Purchase & Consume Modal */}
+      {/* Quick Direct Purchase & Consume Modal (Header + Multi-Line Items) */}
       <UnifiedModal
         open={showQuickPurchase}
         onClose={() => setShowQuickPurchase(false)}
         title="خرید مستقیم و مصرف فوری در همین دستور کار"
-        subtitle={`ثبت اتمیک ورود (purchase) و خروج (work_order) · سقف اضطراری: ${formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال`}
+        subtitle={`پشتیبانی از فاکتور چندردیفی · سقف اضطراری کل فاکتور: ${formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال`}
         icon={Receipt}
-        maxWidth="lg"
+        maxWidth="3xl"
         onSave={handleQuickDirectPurchase}
-        saveLabel="ثبت خرید و مصرف فوری"
+        saveLabel={qpExceedsLimit ? 'ثبت و ارسال برای تأیید مدیر' : 'ثبت فاکتور خرید و مصرف'}
       >
-        <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="sm:col-span-2">
-              <label className="block font-bold mb-1">قطعه یدکی *</label>
-              <SearchableSelect
-                options={partOptions}
-                value={qpPartId}
-                onChange={setQpPartId}
-                placeholder="انتخاب قطعه..."
-                searchPlaceholder="جستجوی قطعه..."
-              />
+        <div className="space-y-3.5 text-xs">
+          {qpExceedsLimit && (
+            <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                جمع کل فاکتور ({formatWithCommas(qpGrandTotal)} ریال) از سقف مجاز خرید اضطراری بیشتر است و بدون ثبت گردش انبار برای تأیید مدیر ارسال می‌شود.
+              </span>
             </div>
-            <div>
-              <label className="block font-bold mb-1">تعداد *</label>
-              <input type="number" min="0.1" step="any" value={qpQty} onChange={(e) => setQpQty(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
-            </div>
-            <div>
-              <label className="block font-bold mb-1">مبلغ واقعی فاکتور (ریال) *</label>
-              <RialInput
-                value={qpAmount}
-                onValueChange={(num) => setQpAmount(num)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums font-bold"
-              />
-            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
             <div>
               <label className="block font-bold mb-1">منبع خرید</label>
-              <select value={qpSource} onChange={(e) => setQpSource(e.target.value as MaintenancePurchaseSource)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+              <select value={qpSource} onChange={(e) => setQpSource(e.target.value as MaintenancePurchaseSource)} className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-bold">
                 <option value="petty_cash">{PURCHASE_SOURCE_LABELS.petty_cash}</option>
                 <option value="personal_reimbursement">{PURCHASE_SOURCE_LABELS.personal_reimbursement}</option>
               </select>
             </div>
             <div>
-              <label className="block font-bold mb-1">فروشگاه / شماره فاکتور</label>
-              <div className="flex gap-1.5">
-                <input value={qpVendorName} onChange={(e) => setQpVendorName(e.target.value)} placeholder="فروشگاه" className="w-1/2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
-                <input value={qpInvoiceNo} onChange={(e) => setQpInvoiceNo(e.target.value)} placeholder="شماره ف." className="w-1/2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+              <label className="block font-bold mb-1">نام فروشگاه</label>
+              <input value={qpVendorName} onChange={(e) => setQpVendorName(e.target.value)} placeholder="فروشگاه / تأمین‌کننده" className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">شماره فاکتور</label>
+              <input value={qpInvoiceNo} onChange={(e) => setQpInvoiceNo(e.target.value)} placeholder="شماره فاکتور" className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums" />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-black text-slate-800 dark:text-slate-100">
+                ردیف‌های قطعات فاکتور ({toPersianDigits(qpLines.length)} قلم)
+              </span>
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Plus className="w-3.5 h-3.5" />}
+                onClick={addQpLine}
+              >
+                افزودن ردیف قطعه
+              </ErpButton>
+            </div>
+
+            {qpLines.map((line, idx) => {
+              const qtyNum = Number(line.quantity || 0);
+              const unitCostEst = qtyNum > 0 && line.totalCost > 0 ? Math.round(line.totalCost / qtyNum) : 0;
+              const selectedPart = slice.spareParts.find((p) => p.id === line.sparePartId);
+              return (
+                <div key={line.key} className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+                    <div className="md:col-span-5">
+                      <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                        ردیف {toPersianDigits(idx + 1)} — قطعه یدکی *
+                      </label>
+                      <SearchableSelect
+                        options={partOptions}
+                        value={line.sparePartId}
+                        onChange={(val) => updateQpLine(line.key, { sparePartId: val })}
+                        placeholder="انتخاب قطعه..."
+                        searchPlaceholder="جستجوی قطعه..."
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                        تعداد {selectedPart?.unit ? `(${selectedPart.unit})` : ''} *
+                      </label>
+                      <input
+                        type="number"
+                        min="0.1"
+                        step="any"
+                        value={line.quantity}
+                        onChange={(e) => updateQpLine(line.key, { quantity: e.target.value })}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                      />
+                    </div>
+                    <div className="md:col-span-4">
+                      <label className="block text-[10.5px] font-bold text-slate-500 mb-1">مبلغ کل ردیف (ریال) *</label>
+                      <RialInput
+                        value={line.totalCost}
+                        onValueChange={(num) => updateQpLine(line.key, { totalCost: num })}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums font-bold"
+                      />
+                    </div>
+                    <div className="md:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={qpLines.length <= 1}
+                        onClick={() => removeQpLine(line.key)}
+                        title="حذف ردیف"
+                        className="w-9 h-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/70">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={line.consumeImmediately}
+                        onChange={(e) => updateQpLine(line.key, { consumeImmediately: e.target.checked })}
+                        className="accent-rose-600"
+                      />
+                      <span className={line.consumeImmediately ? 'text-cyan-700 dark:text-cyan-400' : 'text-slate-500'}>
+                        مصرف فوری در همین دستور کار (اگر تیک برداشته شود، در موجودی انبار نت می‌ماند)
+                      </span>
+                    </label>
+                    <span className="text-[10.5px] text-slate-500 tabular-nums">
+                      {unitCostEst > 0 ? `نرخ واحد: ${formatWithCommas(unitCostEst)} ریال` : '—'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 tabular-nums">
+            <div>
+              <label className="block text-[10.5px] font-bold text-slate-500 mb-1">کرایه حمل / مالیات (ریال)</label>
+              <RialInput
+                value={qpExtraAmount}
+                onValueChange={(num) => setQpExtraAmount(num)}
+                placeholder="۰"
+                className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="block text-[10.5px] font-bold text-slate-500 mb-1">تخفیف فاکتور (ریال)</label>
+              <RialInput
+                value={qpDiscountAmount}
+                onValueChange={(num) => setQpDiscountAmount(num)}
+                placeholder="۰"
+                className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div className={`rounded-xl border p-2.5 flex flex-col justify-center ${qpExceedsLimit ? 'border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'}`}>
+              <div className="flex items-center justify-between text-[10.5px] text-slate-500">
+                <span>جمع کل فاکتور</span>
+                <span>ردیف‌ها: {formatWithCommas(qpSubtotal)}</span>
+              </div>
+              <div className={`text-sm font-black mt-0.5 ${qpExceedsLimit ? 'text-amber-700 dark:text-amber-300' : 'text-rose-600 dark:text-rose-400'}`}>
+                {formatWithCommas(qpGrandTotal)} ریال
               </div>
             </div>
           </div>
+
           <label className="flex items-center gap-2 cursor-pointer font-bold">
             <input type="checkbox" checked={qpSubmitAcc} onChange={(e) => setQpSubmitAcc(e.target.checked)} className="accent-rose-600" />
-            <span>ارسال همزمان به صف بررسی حسابداری (نیازمند تصویر فاکتور)</span>
+            <span>ارسال همزمان کل فاکتور به صف بررسی حسابداری (نیازمند تصویر فاکتور)</span>
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 space-y-1.5">
-              <div className="font-bold">تصویر فاکتور {qpSubmitAcc ? '*' : ''}</div>
+              <div className="font-bold">تصویر فاکتور (یک‌بار برای کل فاکتور) {qpSubmitAcc && !qpExceedsLimit ? '*' : ''}</div>
               <input type="file" accept="image/*" onChange={(e) => readPhoto(e.target.files?.[0] || null, setQpInvoiceImg)} className="text-[10.5px]" />
               {qpInvoiceImg && <img src={qpInvoiceImg} alt="فاکتور" className="h-20 w-full object-cover rounded-lg" />}
             </div>

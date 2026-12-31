@@ -1564,7 +1564,14 @@ function computeAttendancePerfForMonth(
     return res;
   }
 
-  const setting = (db.monthlyWorkdaySettings || []).find(
+  const periodWorkdaySettings = (db.monthlyWorkdaySettings || []).filter(
+    s => !activePeriodId || s.periodId === activePeriodId
+  );
+  const effectiveWorkdaySettings =
+    periodWorkdaySettings.length > 0
+      ? periodWorkdaySettings
+      : (db.monthlyWorkdaySettings || []).filter(s => !s.periodId);
+  const setting = effectiveWorkdaySettings.find(
     s => Number(s.year) === targetYear && Number(s.month) === targetMonth
   );
   const reqHours = setting ? Number(setting.requiredWorkHours) : 192;
@@ -1638,11 +1645,25 @@ function computeAttendancePerfForMonth(
   };
 
   const officialHolidaysSet = new Set<string>();
-  (db.officialHolidays || []).forEach(h => {
+  const periodHolidays = (db.officialHolidays || []).filter(
+    h => !activePeriodId || h.periodId === activePeriodId
+  );
+  const effectiveHolidays =
+    periodHolidays.length > 0
+      ? periodHolidays
+      : (db.officialHolidays || []).filter(h => !h.periodId);
+  effectiveHolidays.forEach(h => {
     if (h?.date) officialHolidaysSet.add(normalizeDateStr(h.date));
   });
 
-  const shiftsSource = db.productionSections || [
+  const periodProdSections = (db.productionSections || []).filter(
+    sec => !activePeriodId || sec.periodId === activePeriodId
+  );
+  const effectiveProdSections =
+    periodProdSections.length > 0
+      ? periodProdSections
+      : (db.productionSections || []).filter(sec => !sec.periodId);
+  const shiftsSource = effectiveProdSections.length > 0 ? effectiveProdSections : [
     { id: 'sh-1', name: 'شیفت صبح', startTime: '06:00', endTime: '14:00' },
     { id: 'sh-2', name: 'شیفت عصر', startTime: '14:00', endTime: '22:00' },
     { id: 'sh-3', name: 'شیفت شب', startTime: '22:00', endTime: '06:00' }
@@ -1654,7 +1675,7 @@ function computeAttendancePerfForMonth(
 
   const sectionsById = new Map<string, any>();
   const sectionsByDeptCat = new Map<string, any>();
-  (db.productionSections || []).forEach(sec => {
+  effectiveProdSections.forEach(sec => {
     if (sec?.id) sectionsById.set(sec.id, sec);
     if (sec?.departmentCategoryId && !sectionsByDeptCat.has(sec.departmentCategoryId)) {
       sectionsByDeptCat.set(sec.departmentCategoryId, sec);
@@ -2218,7 +2239,14 @@ export function computeMonthlyPayrollSnapshotForEmployee(
     return null;
   }
 
-  const targetWorkdaySetting = (db.monthlyWorkdaySettings || []).find(
+  const scopedWorkdaySettingsForMonth = (db.monthlyWorkdaySettings || []).filter(
+    s => !activePeriodId || s.periodId === activePeriodId
+  );
+  const effectiveWorkdaySettingsForMonth =
+    scopedWorkdaySettingsForMonth.length > 0
+      ? scopedWorkdaySettingsForMonth
+      : (db.monthlyWorkdaySettings || []).filter(s => !s.periodId);
+  const targetWorkdaySetting = effectiveWorkdaySettingsForMonth.find(
     s => Number(s.year) === Number(targetYear) && Number(s.month) === Number(targetMonth)
   );
   const td =

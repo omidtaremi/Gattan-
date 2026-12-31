@@ -537,6 +537,7 @@ export interface Personnel {
   shaba?: string;
   cardNo?: string;
   hasInsurance?: boolean;
+  isInsuranceOnly?: boolean; // صرفاً بیمه — بدون کارکرد و بازیافتی از شخص
   employerPremium3?: number; // حق بیمه ۳ درصد بیکاری
   employerPremium?: number; // حق بیمه کارفرما ۲۰ درصد
   workerPremium?: number; // حق بیمه کارگر ۷ درصد
@@ -785,6 +786,10 @@ export interface PayrollItem {
   insuranceMonthlyBenefits?: number;
   taxableBase?: number;
   totalInsurance30?: number;
+  isInsuranceOnly?: boolean; // صرفاً بیمه — بدون کارکرد و بدون اثر روی COGS
+  insuranceReceivableFromEmployee?: number; // طلب شرکت از شخص بابت کل حق بیمه ۳۰٪
+  extraInsuranceDays?: number; // تعداد روز بیمه مازاد بر روز کارکرد
+  extraInsuranceDeduction?: number; // مابه‌التفاوت سهم بیمه کارفرما (۲۳٪) بابت روزهای مازاد که از پرسنل کسر می‌شود
   // Contract snapshot captured at payroll registration/lock time
   contractId?: string;
   contractStartDate?: string;
@@ -2358,6 +2363,23 @@ export type MaintenanceCostType =
   | 'expense' // هزینه جاری تعمیرات
   | 'capital'; // بهسازی / افزایش ارزش دارایی ثابت
 
+export interface MaintenancePurchaseLineItem {
+  id: string;
+  sparePartId: string;
+  partCode?: string;
+  partName: string;
+  unit?: string;
+  quantity: number;
+  unitCost: number; // نرخ واحد (ریال)
+  totalCost: number; // مبلغ کل ردیف (ریال)
+  consumeImmediately?: boolean; // مصرف فوری در دستور کار
+  workOrderId?: string; // دستور کار اختصاصی این ردیف (اختیاری؛ پیش‌فرض از سربرگ)
+  partPhotoUrl?: string; // تصویر قطعه جدید یا داغی مربوط به این ردیف
+  inboundMovementId?: string;
+  outboundMovementId?: string;
+  notes?: string;
+}
+
 export interface MaintenancePurchaseRequest {
   id: string;
   periodId: string;
@@ -2373,17 +2395,21 @@ export interface MaintenancePurchaseRequest {
   status: MaintenancePurchaseRequestStatus;
   procurementOrderId?: string;
   notes?: string;
+  // Multi-line invoice structure (Header + Lines)
+  items?: MaintenancePurchaseLineItem[];
+  subtotalAmount?: number; // جمع مبلغ ردیف‌ها (ریال)
+  adjustmentAmount?: number; // کرایه حمل / مالیات (+) یا تخفیف (-) کل فاکتور (ریال)
   // Direct technician purchase fields (strictly separate from Procurement_Orders)
   purchaseSource?: MaintenancePurchaseSource;
   vendorName?: string;
   invoiceNo?: string;
   invoiceDate?: string; // Jalali YYYY/MM/DD
-  actualAmount?: number; // مبلغ واقعی فاکتور (ریال)
+  actualAmount?: number; // مبلغ کل واقعی فاکتور (ریال)
   invoiceImageUrl?: string; // تصویر فاکتور (الزامی هنگام ارسال برای تسویه مالی)
   partPhotoUrl?: string; // تصویر قطعه جدید یا قطعه خراب (داغی)
   workOrderId?: string; // دستور کار مرتبط
   consumeImmediately?: boolean; // خرید و مصرف فوری در همین دستور کار
-  emergencyApprovalRequired?: boolean; // عبور مبلغ از سقف مجاز خرید اضطراری
+  emergencyApprovalRequired?: boolean; // عبور مبلغ کل فاکتور از سقف مجاز خرید اضطراری
   emergencyLimitAtRequest?: number;
   managerApprovedBy?: string;
   managerApprovedAt?: string;

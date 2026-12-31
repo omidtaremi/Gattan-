@@ -141,6 +141,8 @@ export interface PayslipItemData {
   totalEmployerInsurance23: number;
   totalInsurance30: number;
   totalEmployerCost: number;
+  isInsuranceOnly?: boolean;
+  insuranceReceivableFromEmployee?: number;
 }
 
 interface PersonnelPayslipModalProps {
@@ -855,21 +857,38 @@ export const PersonnelPayslipModal: React.FC<PersonnelPayslipModalProps> = ({
       </table>
 
       <!-- 5. Net Payable Banner -->
-      <div class="net-box">
-        <div>
-          <div style="font-size: 9.5px; font-weight: 900; color: #000000;">
-            خالص پرداختی نهایی به کارگر (پس از کسر کلیه کسورات قانونی):
+      ${s.isInsuranceOnly ? `
+        <div class="net-box" style="border-color: #0e7490; background: #ecfeff;">
+          <div>
+            <div style="font-size: 9.5px; font-weight: 900; color: #164e63;">
+              حالت صرفاً بیمه (بدون کارکرد) — بدهی بیمه ۳۰٪ بازیافتی از شخص:
+            </div>
+            <div style="font-size: 8px; color: #155e75; margin-top: 1.5px;">
+              خالص پرداختی حقوق: <strong>۰ ریال</strong> | کل حق بیمه ۳۰٪ به‌عنوان طلب شرکت از حساب شخص منظور شده و هزینه‌ای برای کارفرما ندارد.
+            </div>
           </div>
-          <div style="font-size: 8px; color: #111111; margin-top: 1.5px;">
-            مبلغ به حروف: <strong>« ${s.netPayableInWords} ریال »</strong>
-            ${s.netPayable > 0 ? `<span style="margin-right: 6px; color: #000000; font-weight: bold;">(معادل: ${formatWithCommas(Math.round(s.netPayable / 10))} تومان)</span>` : ''}
+          <div style="text-align: left;">
+            <div class="net-number" style="color: #0e7490;">${formatWithCommas(s.insuranceReceivableFromEmployee ?? s.totalInsurance30)} ریال</div>
+            <div style="font-size: 7.5px; color: #155e75; font-weight: bold;">طلب شرکت از شخص (بیمه ۳۰٪)</div>
           </div>
         </div>
-        <div style="text-align: left;">
-          <div class="net-number">${formatWithCommas(s.netPayable)} ریال</div>
-          <div style="font-size: 7.5px; color: #000000; font-weight: bold;">آماده حواله پایا / ساتنا به شبا</div>
+      ` : `
+        <div class="net-box">
+          <div>
+            <div style="font-size: 9.5px; font-weight: 900; color: #000000;">
+              خالص پرداختی نهایی به کارگر (پس از کسر کلیه کسورات قانونی):
+            </div>
+            <div style="font-size: 8px; color: #111111; margin-top: 1.5px;">
+              مبلغ به حروف: <strong>« ${s.netPayableInWords} ریال »</strong>
+              ${s.netPayable > 0 ? `<span style="margin-right: 6px; color: #000000; font-weight: bold;">(معادل: ${formatWithCommas(Math.round(s.netPayable / 10))} تومان)</span>` : ''}
+            </div>
+          </div>
+          <div style="text-align: left;">
+            <div class="net-number">${formatWithCommas(s.netPayable)} ریال</div>
+            <div style="font-size: 7.5px; color: #000000; font-weight: bold;">آماده حواله پایا / ساتنا به شبا</div>
+          </div>
         </div>
-      </div>
+      `}
 
       <!-- 6. Legal Acknowledgement & Signatures -->
       ${showSignatures ? `
@@ -1542,27 +1561,52 @@ export const PersonnelPayslipModal: React.FC<PersonnelPayslipModalProps> = ({
             </div>
 
             {/* Block 4: Final Net Payable Banner */}
-            <div className="p-4 my-3 flex flex-col sm:flex-row items-center justify-between gap-3 bg-gradient-to-r from-emerald-100 via-slate-50 to-emerald-100 border-2 border-emerald-600 rounded-xl shadow-md">
-              <div className="text-right">
-                <span className="text-xs font-black block text-slate-950">
-                  مبلغ خالص حقوق قابل پرداخت به پرسنل:
-                </span>
-                <span className="text-xs font-black mt-1 block text-slate-950">
-                  به حروف: <strong className="text-emerald-950 font-black">« {currentPayslip.netPayableInWords} ریال »</strong>
-                </span>
-                <span className="text-[11.5px] mt-0.5 block text-slate-800 font-bold">
-                  معادل: <strong className="text-emerald-950 font-black">{formatWithCommas(Math.round(currentPayslip.netPayable / 10))} تومان</strong>
-                </span>
-              </div>
-              <div className="text-left font-mono">
-                <div className="text-2xl font-black text-emerald-950">
-                  {formatWithCommas(currentPayslip.netPayable)} <span className="text-sm font-bold text-slate-800">ریال</span>
+            {currentPayslip.isInsuranceOnly ? (
+              <div className="p-4 my-3 flex flex-col sm:flex-row items-center justify-between gap-3 bg-gradient-to-r from-cyan-100 via-slate-50 to-cyan-100 border-2 border-cyan-600 rounded-xl shadow-md">
+                <div className="text-right">
+                  <span className="text-xs font-black block text-cyan-950">
+                    صرفاً بیمه (بدون کارکرد) — بدهی بیمه ۳۰٪ بازیافتی از شخص
+                  </span>
+                  <span className="text-xs font-bold mt-1 block text-slate-900">
+                    خالص پرداختی حقوق: <strong className="text-slate-950 font-black">۰ ریال</strong> | بهای تمام‌شده کارفرما: <strong className="text-slate-950 font-black">۰ ریال</strong>
+                  </span>
+                  <span className="text-[11px] mt-0.5 block text-cyan-900 font-bold">
+                    کل حق بیمه ۳۰٪ به‌عنوان طلب شرکت به حساب شخص منظور شده است.
+                  </span>
                 </div>
-                <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full inline-block mt-1 text-emerald-950 bg-emerald-200 border border-emerald-500">
-                  تایید شده جهت واریز حواله بانکی
-                </span>
+                <div className="text-left font-mono">
+                  <div className="text-2xl font-black text-cyan-950">
+                    {formatWithCommas(currentPayslip.insuranceReceivableFromEmployee ?? currentPayslip.totalInsurance30)}{' '}
+                    <span className="text-sm font-bold text-slate-800">ریال</span>
+                  </div>
+                  <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full inline-block mt-1 text-cyan-950 bg-cyan-200 border border-cyan-500">
+                    طلب شرکت از شخص (بیمه ۳۰٪)
+                  </span>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-4 my-3 flex flex-col sm:flex-row items-center justify-between gap-3 bg-gradient-to-r from-emerald-100 via-slate-50 to-emerald-100 border-2 border-emerald-600 rounded-xl shadow-md">
+                <div className="text-right">
+                  <span className="text-xs font-black block text-slate-950">
+                    مبلغ خالص حقوق قابل پرداخت به پرسنل:
+                  </span>
+                  <span className="text-xs font-black mt-1 block text-slate-950">
+                    به حروف: <strong className="text-emerald-950 font-black">« {currentPayslip.netPayableInWords} ریال »</strong>
+                  </span>
+                  <span className="text-[11.5px] mt-0.5 block text-slate-800 font-bold">
+                    معادل: <strong className="text-emerald-950 font-black">{formatWithCommas(Math.round(currentPayslip.netPayable / 10))} تومان</strong>
+                  </span>
+                </div>
+                <div className="text-left font-mono">
+                  <div className="text-2xl font-black text-emerald-950">
+                    {formatWithCommas(currentPayslip.netPayable)} <span className="text-sm font-bold text-slate-800">ریال</span>
+                  </div>
+                  <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full inline-block mt-1 text-emerald-950 bg-emerald-200 border border-emerald-500">
+                    تایید شده جهت واریز حواله بانکی
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Block 5: Signatures & Legal Verification */}
             {showSignatures && (

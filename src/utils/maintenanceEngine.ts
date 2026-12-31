@@ -12,6 +12,7 @@ import type {
   MaintenancePartMovement,
   MaintenancePmCadence,
   MaintenancePmPlan,
+  MaintenancePurchaseLineItem,
   MaintenancePurchaseRequest,
   MaintenancePurchaseRequestStatus,
   MaintenancePurchaseSource,
@@ -512,11 +513,25 @@ export function getLowStockSpareParts(parts: MaintenanceSparePart[]): Maintenanc
 // Direct Technician Purchase & Accounting Review Engine (No Auto Vouchers)
 // ============================================================================
 
-export interface RecordDirectPurchaseInput {
-  periodId: string;
+export interface RecordDirectPurchaseLineInput {
   sparePartId: string;
   quantity: number;
-  actualAmount: number; // total invoice amount in Rials
+  totalCost: number; // مبلغ کل این ردیف (ریال)
+  consumeImmediately?: boolean;
+  workOrderId?: string; // دستور کار اختصاصی ردیف؛ اگر خالی باشد از سربرگ ارث می‌برد
+  partPhotoUrl?: string;
+  notes?: string;
+}
+
+export interface RecordDirectPurchaseInput {
+  periodId: string;
+  // Multi-line invoice mode (preferred)
+  items?: RecordDirectPurchaseLineInput[];
+  adjustmentAmount?: number; // کرایه حمل / مالیات (+) یا تخفیف (-) روی کل فاکتور (ریال)
+  // Legacy single-line fallback fields (used only when items is omitted)
+  sparePartId?: string;
+  quantity?: number;
+  actualAmount?: number; // total invoice amount in Rials
   purchaseSource: MaintenancePurchaseSource;
   vendorName?: string;
   invoiceNo?: string;
@@ -543,16 +558,223 @@ export interface RecordDirectPurchaseResult {
   inboundMovement?: MaintenancePartMovement;
   outboundMovement?: MaintenancePartMovement;
   updatedWorkOrder?: MaintenanceWorkOrder;
+  inboundMovements: MaintenancePartMovement[];
+  outboundMovements: MaintenancePartMovement[];
+  updatedWorkOrders: MaintenanceWorkOrder[];
 }
 
 /**
- * Records a direct technician CMMS purchase strictly separate from `Procurement_Orders`.
+ * Returns normalized invoice line items for any MaintenancePurchaseRequest.
+ * For legacy single-part requests without `items[]`, synthesizes a 1-element array.
+ */
+export function getPurchaseRequestLines(pr: MaintenancePurchaseRequest): MaintenancePurchaseLineItem[] {
+  if (Array.isArray(pr.items) && pr.items.length > 0) {
+    return pr.items;
+  }
+  const qty = Math.max(0.001, Number(pr.requestedQty || 0));
+  const totalCost = Math.round(
+    Number(pr.actualAmount ?? Math.round(qty * Number(pr.estimatedUnitCost || 0)))
+  );
+  const unitCost = Math.round(totalCost / qty) || Math.round(Number(pr.estimatedUnitCost || 0));
+  return [
+    {
+      id: `${pr.id}-ln-1`,
+      sparePartId: pr.sparePartId,
+      partName: pr.partName,
+      unit: pr.unit,
+      quantity: Number(pr.requestedQty || 0),
+      unitCost,
+      totalCost,
+      consumeImmediately: pr.consumeImmediately,
+      workOrderId: pr.workOrderId,
+      partPhotoUrl: pr.partPhotoUrl,
+    },
+  ];
+}
+
+/**
+ * Distributes a header-level adjustment (freight/tax positive, discount negative)
+ * proportionally across invoice line totals so inventory valuation sums accurately
+ * to the true grand total without losing rounding Rials.
+ */
+function allocateEffectiveLineTotals(
+  lines: Array<{ totalCost: number }>,
+  adjustmentAmount: number
+): number[] {
+  const adj = Math.round(Number(adjustmentAmount || 0));
+  if (adj === 0 || lines.length === 0) {
+    return lines.map((l) => Math.max(0, Math.round(l.totalCost)));
+  }
+  const subtotal = lines.reduce((sum, l) => sum + Math.max(0, Math.round(l.totalCost)), 0);
+  if (subtotal <= 0) {
+    return lines.map((l) => Math.max(0, Math.round(l.totalCost)));
+  }
+  let allocatedAdj = 0;
+  return lines.map((l, idx) => {
+    const base = Math.max(0, Math.round(l.totalCost));
+    let share: number;
+    if (idx === lines.length - 1) {
+      share = adj - allocatedAdj;
+    } else {
+      share = Math.round((adj * base) / subtotal);
+      allocatedAdj += share;
+    }
+    return Math.max(0, base + share);
+  });
+}
+
+function executeLineMovements(
+  initialDb: AppDatabase,
+  params: {
+    periodId: string;
+    lines: MaintenancePurchaseLineItem[];
+    adjustmentAmount: number;
+    headerWorkOrderId?: string;
+    invoiceDate: string;
+    invoiceNo?: string;
+    purchaseSource?: MaintenancePurchaseSource;
+    vendorName?: string;
+    actorName?: string;
+    notePrefix: string;
+  }
+): {
+  updatedDb: AppDatabase;
+  lines: MaintenancePurchaseLineItem[];
+  inboundMovements: MaintenancePartMovement[];
+  outboundMovements: MaintenancePartMovement[];
+  updatedWorkOrders: MaintenanceWorkOrder[];
+} {
+  let workingDb = initialDb;
+  const nowIso = new Date().toISOString();
+  const effectiveTotals = allocateEffectiveLineTotals(params.lines, params.adjustmentAmount);
+  const inboundMovements: MaintenancePartMovement[] = [];
+  const outboundMovements: MaintenancePartMovement[] = [];
+  const touchedWoIds = new Set<string>();
+  const nextLines: MaintenancePurchaseLineItem[] = [];
+
+  for (let i = 0; i < params.lines.length; i += 1) {
+    const line = params.lines[i];
+    const qty = Math.max(0.001, Number(line.quantity || 0));
+    const effectiveLineTotal = effectiveTotals[i];
+    const unitCost =
+      Math.round(effectiveLineTotal / qty) || Math.round(Number(line.unitCost || 0));
+    const targetWoId = line.workOrderId || params.headerWorkOrderId || undefined;
+    const allWosBefore = Array.isArray(workingDb.maintenanceWorkOrders)
+      ? workingDb.maintenanceWorkOrders
+      : [];
+    const targetWo = targetWoId
+      ? allWosBefore.find((w) => w.id === targetWoId && w.periodId === params.periodId)
+      : undefined;
+    const shouldConsumeLine = Boolean(line.consumeImmediately && targetWo);
+
+    const sourceLabel = params.purchaseSource
+      ? ` (${PURCHASE_SOURCE_LABELS[params.purchaseSource]})`
+      : '';
+    const inRes = applyPartMovementToDatabase(workingDb, {
+      periodId: params.periodId,
+      sparePartId: line.sparePartId,
+      type: 'purchase',
+      quantity: line.quantity,
+      unitCost,
+      date: params.invoiceDate,
+      workOrderId: targetWo?.id,
+      referenceNo: params.invoiceNo,
+      notes: shouldConsumeLine && targetWo
+        ? `${params.notePrefix}${sourceLabel} و مصرف فوری در دستور کار ${targetWo.workOrderNumber || targetWo.id}`
+        : `${params.notePrefix}${sourceLabel}${params.vendorName ? ` از ${params.vendorName}` : ''}`,
+      createdBy: params.actorName,
+    });
+    workingDb = inRes.updatedDb;
+    inboundMovements.push(inRes.movement);
+
+    let outboundMovementId: string | undefined = line.outboundMovementId;
+
+    if (shouldConsumeLine && targetWo) {
+      const outRes = applyPartMovementToDatabase(workingDb, {
+        periodId: params.periodId,
+        sparePartId: line.sparePartId,
+        type: 'work_order',
+        quantity: line.quantity,
+        date: params.invoiceDate,
+        workOrderId: targetWo.id,
+        referenceNo: params.invoiceNo,
+        notes: `مصرف فوری از ${params.notePrefix}${params.invoiceNo ? ` (فاکتور ${params.invoiceNo})` : ''}`,
+        createdBy: params.actorName,
+      });
+      workingDb = outRes.updatedDb;
+      outboundMovements.push(outRes.movement);
+      outboundMovementId = outRes.movement.id;
+
+      const curWos = Array.isArray(workingDb.maintenanceWorkOrders)
+        ? [...workingDb.maintenanceWorkOrders]
+        : [];
+      const wIdx = curWos.findIndex((w) => w.id === targetWo.id && w.periodId === params.periodId);
+      if (wIdx >= 0) {
+        const curWo = curWos[wIdx];
+        const partObj = (workingDb.maintenanceSpareParts || []).find((p) => p.id === line.sparePartId);
+        const nextConsumed = [
+          ...(curWo.consumedParts || []),
+          {
+            id: `ln-${outRes.movement.id}`,
+            movementId: outRes.movement.id,
+            sparePartId: line.sparePartId,
+            partCode: line.partCode || partObj?.code,
+            partName: line.partName || partObj?.name || line.sparePartId,
+            unit: line.unit || partObj?.unit || '',
+            quantity: line.quantity,
+            unitCost: outRes.movement.unitCost,
+            totalCost: outRes.movement.totalCost,
+          },
+        ];
+        const totals = computeWorkOrderTotals({
+          consumedParts: nextConsumed,
+          laborCost: curWo.laborCost,
+          vendorCost: curWo.vendorCost,
+        });
+        curWos[wIdx] = {
+          ...curWo,
+          consumedParts: nextConsumed,
+          partsCost: totals.partsCost,
+          totalCost: totals.totalCost,
+          updatedAt: nowIso,
+        };
+        workingDb = { ...workingDb, maintenanceWorkOrders: curWos };
+        touchedWoIds.add(targetWo.id);
+      }
+    }
+
+    nextLines.push({
+      ...line,
+      workOrderId: targetWo?.id ?? line.workOrderId,
+      consumeImmediately: shouldConsumeLine,
+      inboundMovementId: inRes.movement.id,
+      outboundMovementId,
+    });
+  }
+
+  const updatedWorkOrders = (workingDb.maintenanceWorkOrders || []).filter((w) =>
+    touchedWoIds.has(w.id)
+  );
+
+  return {
+    updatedDb: workingDb,
+    lines: nextLines,
+    inboundMovements,
+    outboundMovements,
+    updatedWorkOrders,
+  };
+}
+
+/**
+ * Records a direct technician CMMS purchase invoice (Header + Lines `items[]`)
+ * strictly separate from `Procurement_Orders`.
+ * - Enforces `emergencyLimitRial` strictly against the TRUE invoice grand total
+ *   (`subtotalAmount + adjustmentAmount = actualAmount`), never per individual line.
  * - If `actualAmount > emergencyLimitRial` and not pre-approved, status becomes
- *   `pending_manager_approval` and no stock movements are recorded yet.
+ *   `pending_manager_approval` and zero stock movements are recorded yet.
  * - If `submitForAccounting` is true, `invoiceImageUrl` is strictly mandatory.
- * - If `consumeImmediately && workOrderId` is true (and purchase is executed), BOTH inbound
- *   (`purchase`) AND outbound (`work_order`) movements are recorded atomically so net stock
- *   stays exact and cost hits the linked work order / asset / department.
+ * - When executed, iterates EVERY line in `items[]` and records inbound (`purchase`)
+ *   and conditional outbound (`work_order`) movements atomically.
  * - NEVER creates or posts any accounting voucher automatically.
  */
 export function recordDirectMaintenancePurchase(
@@ -561,19 +783,75 @@ export function recordDirectMaintenancePurchase(
 ): RecordDirectPurchaseResult {
   const pid = String(input.periodId || '');
   const parts = Array.isArray(db.maintenanceSpareParts) ? db.maintenanceSpareParts : [];
-  const part = parts.find((p) => p.id === input.sparePartId && p.periodId === pid);
-  if (!part) {
-    throw new Error('قطعه یدکی انتخاب‌شده در این دوره مالی یافت نشد.');
+  const workOrders = Array.isArray(db.maintenanceWorkOrders) ? db.maintenanceWorkOrders : [];
+  const assets = Array.isArray(db.maintenanceAssets) ? db.maintenanceAssets : [];
+
+  const rawLines: RecordDirectPurchaseLineInput[] =
+    Array.isArray(input.items) && input.items.length > 0
+      ? input.items
+      : [
+          {
+            sparePartId: String(input.sparePartId || ''),
+            quantity: Number(input.quantity || 0),
+            totalCost: Number(input.actualAmount || 0),
+            consumeImmediately: input.consumeImmediately,
+            workOrderId: input.workOrderId,
+            partPhotoUrl: input.partPhotoUrl,
+          },
+        ];
+
+  if (rawLines.length === 0) {
+    throw new Error('حداقل یک ردیف قطعه یدکی باید در فاکتور ثبت شود.');
   }
 
-  const qty = Math.max(0, Number(input.quantity || 0));
-  if (qty <= 0) {
-    throw new Error('تعداد / مقدار خرید باید بزرگ‌تر از صفر باشد.');
-  }
+  const purchaseList = Array.isArray(db.maintenancePurchaseRequests)
+    ? [...db.maintenancePurchaseRequests]
+    : [];
+  const genPrId = createSimpleIdGenerator(purchaseList, 'mpr');
+  const prId = genPrId();
 
-  const actualAmount = Math.max(0, Math.round(Number(input.actualAmount || 0)));
+  const headerLinkedWo = input.workOrderId
+    ? workOrders.find((w) => w.id === input.workOrderId && w.periodId === pid)
+    : undefined;
+
+  const builtLines: MaintenancePurchaseLineItem[] = rawLines.map((raw, idx) => {
+    const part = parts.find((p) => p.id === raw.sparePartId && p.periodId === pid);
+    if (!part) {
+      throw new Error(`قطعه یدکی ردیف ${idx + 1} در این دوره مالی یافت نشد.`);
+    }
+    const qty = Math.max(0, Number(raw.quantity || 0));
+    if (qty <= 0) {
+      throw new Error(`تعداد / مقدار ردیف ${idx + 1} («${part.name}») باید بزرگ‌تر از صفر باشد.`);
+    }
+    const lineTotal = Math.max(0, Math.round(Number(raw.totalCost || 0)));
+    if (lineTotal <= 0) {
+      throw new Error(`مبلغ کل ردیف ${idx + 1} («${part.name}») باید بزرگ‌تر از صفر باشد.`);
+    }
+    const rawWoId = raw.workOrderId || headerLinkedWo?.id || undefined;
+    const validWo = rawWoId
+      ? workOrders.find((w) => w.id === rawWoId && w.periodId === pid)
+      : undefined;
+    return {
+      id: `${prId}-ln-${idx + 1}`,
+      sparePartId: part.id,
+      partCode: part.code,
+      partName: part.name,
+      unit: part.unit,
+      quantity: qty,
+      unitCost: Math.round(lineTotal / qty),
+      totalCost: lineTotal,
+      consumeImmediately: Boolean(raw.consumeImmediately && validWo),
+      workOrderId: validWo?.id,
+      partPhotoUrl: String(raw.partPhotoUrl || '').trim() || undefined,
+      notes: String(raw.notes || '').trim() || undefined,
+    };
+  });
+
+  const subtotalAmount = builtLines.reduce((sum, l) => sum + l.totalCost, 0);
+  const adjustmentAmount = Math.round(Number(input.adjustmentAmount || 0));
+  const actualAmount = Math.round(subtotalAmount + adjustmentAmount);
   if (actualAmount <= 0) {
-    throw new Error('مبلغ واقعی فاکتور باید بزرگ‌تر از صفر باشد.');
+    throw new Error('مبلغ کل واقعی فاکتور باید بزرگ‌تر از صفر باشد.');
   }
 
   const emergencyLimit =
@@ -587,110 +865,58 @@ export function recordDirectMaintenancePurchase(
     !input.preApprovedByManager;
 
   const invoiceImageUrl = String(input.invoiceImageUrl || '').trim() || undefined;
-  const partPhotoUrl = String(input.partPhotoUrl || '').trim() || undefined;
+  const headerPartPhotoUrl =
+    String(input.partPhotoUrl || '').trim() ||
+    builtLines.find((l) => l.partPhotoUrl)?.partPhotoUrl ||
+    undefined;
 
   if (input.submitForAccounting && !exceedsEmergencyLimit && !invoiceImageUrl) {
     throw new Error('برای ارسال خرید جهت بررسی و تسویه مالی حسابداری، بارگذاری تصویر فاکتور الزامی است.');
   }
 
-  const workOrders = Array.isArray(db.maintenanceWorkOrders) ? [...db.maintenanceWorkOrders] : [];
-  const assets = Array.isArray(db.maintenanceAssets) ? db.maintenanceAssets : [];
-  const linkedWoIdx = input.workOrderId
-    ? workOrders.findIndex((w) => w.id === input.workOrderId && w.periodId === pid)
-    : -1;
-  const linkedWo = linkedWoIdx >= 0 ? workOrders[linkedWoIdx] : undefined;
-  const linkedAsset = linkedWo ? assets.find((a) => a.id === linkedWo.assetId && a.periodId === pid) : undefined;
+  const firstWoId = headerLinkedWo?.id || builtLines.find((l) => l.workOrderId)?.workOrderId;
+  const primaryWo = firstWoId
+    ? workOrders.find((w) => w.id === firstWoId && w.periodId === pid)
+    : undefined;
+  const primaryAsset = primaryWo
+    ? assets.find((a) => a.id === primaryWo.assetId && a.periodId === pid)
+    : undefined;
   const resolvedDepartmentId =
-    input.departmentId || linkedWo?.departmentId || linkedAsset?.departmentId || undefined;
+    input.departmentId || primaryWo?.departmentId || primaryAsset?.departmentId || undefined;
 
   const nowIso = new Date().toISOString();
   const invoiceDate =
     normalizeJalaliDate(toEnglishDigits(input.invoiceDate || getTodayJalali())) || getTodayJalali();
-  const unitCost = Math.round(actualAmount / qty);
 
   let workingDb: AppDatabase = { ...db };
-  let inboundMovement: MaintenancePartMovement | undefined;
-  let outboundMovement: MaintenancePartMovement | undefined;
-  let updatedWorkOrder: MaintenanceWorkOrder | undefined;
+  let finalLines = builtLines;
+  let inboundMovements: MaintenancePartMovement[] = [];
+  let outboundMovements: MaintenancePartMovement[] = [];
+  let updatedWorkOrders: MaintenanceWorkOrder[] = [];
 
-  const shouldRecordStockMovements = !exceedsEmergencyLimit;
-  const shouldConsumeNow = shouldRecordStockMovements && Boolean(input.consumeImmediately && linkedWo);
-
-  if (shouldRecordStockMovements) {
-    const inRes = applyPartMovementToDatabase(workingDb, {
+  if (!exceedsEmergencyLimit) {
+    const execRes = executeLineMovements(workingDb, {
       periodId: pid,
-      sparePartId: part.id,
-      type: 'purchase',
-      quantity: qty,
-      unitCost,
-      date: invoiceDate,
-      workOrderId: linkedWo?.id,
-      referenceNo: input.invoiceNo,
-      notes: input.consumeImmediately
-        ? `خرید مستقیم (${PURCHASE_SOURCE_LABELS[input.purchaseSource]}) و مصرف فوری${linkedWo ? ` در دستور کار ${linkedWo.workOrderNumber || linkedWo.id}` : ''}`
-        : `خرید مستقیم (${PURCHASE_SOURCE_LABELS[input.purchaseSource]})${input.vendorName ? ` از ${input.vendorName}` : ''}`,
-      createdBy: input.requestedBy,
+      lines: builtLines,
+      adjustmentAmount,
+      headerWorkOrderId: headerLinkedWo?.id,
+      invoiceDate,
+      invoiceNo: input.invoiceNo,
+      purchaseSource: input.purchaseSource,
+      vendorName: input.vendorName,
+      actorName: input.requestedBy,
+      notePrefix: 'خرید مستقیم',
     });
-    workingDb = inRes.updatedDb;
-    inboundMovement = inRes.movement;
-
-    if (shouldConsumeNow && linkedWo) {
-      const outRes = applyPartMovementToDatabase(workingDb, {
-        periodId: pid,
-        sparePartId: part.id,
-        type: 'work_order',
-        quantity: qty,
-        date: invoiceDate,
-        workOrderId: linkedWo.id,
-        referenceNo: input.invoiceNo,
-        notes: `مصرف فوری از خرید مستقیم${input.invoiceNo ? ` (فاکتور ${input.invoiceNo})` : ''}`,
-        createdBy: input.requestedBy,
-      });
-      workingDb = outRes.updatedDb;
-      outboundMovement = outRes.movement;
-
-      const curWos = Array.isArray(workingDb.maintenanceWorkOrders)
-        ? [...workingDb.maintenanceWorkOrders]
-        : [];
-      const wIdx = curWos.findIndex((w) => w.id === linkedWo.id && w.periodId === pid);
-      if (wIdx >= 0) {
-        const curWo = curWos[wIdx];
-        const nextConsumed = [
-          ...(curWo.consumedParts || []),
-          {
-            id: `ln-${outRes.movement.id}`,
-            movementId: outRes.movement.id,
-            sparePartId: part.id,
-            partCode: part.code,
-            partName: part.name,
-            unit: part.unit,
-            quantity: qty,
-            unitCost: outRes.movement.unitCost,
-            totalCost: outRes.movement.totalCost,
-          },
-        ];
-        const totals = computeWorkOrderTotals({
-          consumedParts: nextConsumed,
-          laborCost: curWo.laborCost,
-          vendorCost: curWo.vendorCost,
-        });
-        updatedWorkOrder = {
-          ...curWo,
-          consumedParts: nextConsumed,
-          partsCost: totals.partsCost,
-          totalCost: totals.totalCost,
-          updatedAt: nowIso,
-        };
-        curWos[wIdx] = updatedWorkOrder;
-        workingDb = { ...workingDb, maintenanceWorkOrders: curWos };
-      }
-    }
+    workingDb = execRes.updatedDb;
+    finalLines = execRes.lines;
+    inboundMovements = execRes.inboundMovements;
+    outboundMovements = execRes.outboundMovements;
+    updatedWorkOrders = execRes.updatedWorkOrders;
   }
 
-  const purchaseList = Array.isArray(workingDb.maintenancePurchaseRequests)
+  const nextPurchaseList = Array.isArray(workingDb.maintenancePurchaseRequests)
     ? [...workingDb.maintenancePurchaseRequests]
     : [];
-  const genPrId = createSimpleIdGenerator(purchaseList, 'mpr');
 
   let status: MaintenancePurchaseRequestStatus = 'purchased';
   if (exceedsEmergencyLimit) {
@@ -699,52 +925,79 @@ export function recordDirectMaintenancePurchase(
     status = 'pending_accounting';
   }
 
+  const uniqueUnits = Array.from(new Set(finalLines.map((l) => l.unit || '').filter(Boolean)));
+  const totalQty =
+    uniqueUnits.length === 1
+      ? Number(finalLines.reduce((s, l) => s + l.quantity, 0).toFixed(4))
+      : finalLines.length;
+  const summaryUnit = uniqueUnits.length === 1 ? uniqueUnits[0] : 'قلم';
+  const summaryPartName =
+    finalLines.length === 1
+      ? finalLines[0].partName
+      : `${finalLines[0].partName} و ${finalLines.length - 1} قلم دیگر`;
+  const anyConsumeImmediately = finalLines.some((l) => Boolean(l.consumeImmediately && l.workOrderId));
+
   const purchaseRequest: MaintenancePurchaseRequest = {
-    id: genPrId(),
+    id: prId,
     periodId: pid,
-    sparePartId: part.id,
-    partName: part.name,
-    unit: part.unit,
-    requestedQty: qty,
-    estimatedUnitCost: unitCost,
-    urgency: input.urgency || (input.consumeImmediately ? 'urgent' : 'normal'),
-    reason: input.reason || (linkedWo ? `مصرف در دستور کار ${linkedWo.workOrderNumber || linkedWo.id}` : 'خرید مستقیم نت'),
+    sparePartId: finalLines[0].sparePartId,
+    partName: summaryPartName,
+    unit: summaryUnit,
+    requestedQty: totalQty,
+    estimatedUnitCost:
+      finalLines.length === 1
+        ? finalLines[0].unitCost
+        : Math.round(actualAmount / Math.max(1, finalLines.length)),
+    urgency: input.urgency || (anyConsumeImmediately ? 'urgent' : 'normal'),
+    reason:
+      input.reason ||
+      (primaryWo
+        ? `مصرف در دستور کار ${primaryWo.workOrderNumber || primaryWo.id}`
+        : finalLines.length > 1
+          ? `خرید مستقیم چندردیفی (${finalLines.length} قلم)`
+          : 'خرید مستقیم نت'),
     requestedBy: input.requestedBy,
     requestedAt: nowIso,
     status,
+    items: finalLines,
+    subtotalAmount,
+    adjustmentAmount,
     purchaseSource: input.purchaseSource,
     vendorName: String(input.vendorName || '').trim() || undefined,
     invoiceNo: String(input.invoiceNo || '').trim() || undefined,
     invoiceDate,
     actualAmount,
     invoiceImageUrl,
-    partPhotoUrl,
-    workOrderId: linkedWo?.id,
-    consumeImmediately: Boolean(input.consumeImmediately && linkedWo),
+    partPhotoUrl: headerPartPhotoUrl,
+    workOrderId: primaryWo?.id,
+    consumeImmediately: anyConsumeImmediately,
     emergencyApprovalRequired: exceedsEmergencyLimit,
     emergencyLimitAtRequest: emergencyLimit,
     managerApprovedBy: input.preApprovedByManager ? input.managerApprovedBy : undefined,
     managerApprovedAt: input.preApprovedByManager ? nowIso : undefined,
     departmentId: resolvedDepartmentId,
     isSettled: false,
-    notes: input.notes,
+    notes: String(input.notes || '').trim() || undefined,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
 
-  purchaseList.push(purchaseRequest);
+  nextPurchaseList.push(purchaseRequest);
   workingDb = {
     ...workingDb,
-    maintenancePurchaseRequests: purchaseList,
+    maintenancePurchaseRequests: nextPurchaseList,
   };
 
   return {
     updatedDb: workingDb,
     purchaseRequest,
     requiresManagerApproval: exceedsEmergencyLimit,
-    inboundMovement,
-    outboundMovement,
-    updatedWorkOrder,
+    inboundMovement: inboundMovements[0],
+    outboundMovement: outboundMovements[0],
+    updatedWorkOrder: updatedWorkOrders[0],
+    inboundMovements,
+    outboundMovements,
+    updatedWorkOrders,
   };
 }
 
@@ -771,72 +1024,29 @@ export function approveMaintenancePurchaseByManager(
 
   let workingDb: AppDatabase = { ...db };
   let nextStatus: MaintenancePurchaseRequestStatus = 'approved';
+  let updatedLines: MaintenancePurchaseLineItem[] | undefined = req.items;
 
   if (input.markPurchasedWithMovements && req.status === 'pending_manager_approval') {
-    const qty = Math.max(0.001, Number(req.requestedQty || 0));
-    const unitCost = Math.round(Number(req.actualAmount || 0) / qty) || Math.round(Number(req.estimatedUnitCost || 0));
+    const lines = getPurchaseRequestLines(req);
+    const subtotal = req.subtotalAmount ?? lines.reduce((sum, l) => sum + l.totalCost, 0);
+    const adjustment = req.adjustmentAmount ?? ((req.actualAmount ?? subtotal) - subtotal);
     const date = req.invoiceDate || getTodayJalali();
-    const inRes = applyPartMovementToDatabase(workingDb, {
-      periodId: input.periodId,
-      sparePartId: req.sparePartId,
-      type: 'purchase',
-      quantity: qty,
-      unitCost,
-      date,
-      workOrderId: req.workOrderId,
-      referenceNo: req.invoiceNo,
-      notes: `خرید پس از تأیید مدیر${req.vendorName ? ` از ${req.vendorName}` : ''}`,
-      createdBy: input.approvedBy,
-    });
-    workingDb = inRes.updatedDb;
 
-    if (req.consumeImmediately && req.workOrderId) {
-      const outRes = applyPartMovementToDatabase(workingDb, {
-        periodId: input.periodId,
-        sparePartId: req.sparePartId,
-        type: 'work_order',
-        quantity: qty,
-        date,
-        workOrderId: req.workOrderId,
-        referenceNo: req.invoiceNo,
-        notes: 'مصرف فوری پس از تأیید مدیر',
-        createdBy: input.approvedBy,
-      });
-      workingDb = outRes.updatedDb;
-      const curWos = Array.isArray(workingDb.maintenanceWorkOrders)
-        ? [...workingDb.maintenanceWorkOrders]
-        : [];
-      const wIdx = curWos.findIndex((w) => w.id === req.workOrderId && w.periodId === input.periodId);
-      if (wIdx >= 0) {
-        const curWo = curWos[wIdx];
-        const nextConsumed = [
-          ...(curWo.consumedParts || []),
-          {
-            id: `ln-${outRes.movement.id}`,
-            movementId: outRes.movement.id,
-            sparePartId: req.sparePartId,
-            partCode: (workingDb.maintenanceSpareParts || []).find((p) => p.id === req.sparePartId)?.code,
-            partName: req.partName,
-            unit: req.unit || '',
-            quantity: qty,
-            unitCost: outRes.movement.unitCost,
-            totalCost: outRes.movement.totalCost,
-          },
-        ];
-        const totals = computeWorkOrderTotals({
-          consumedParts: nextConsumed,
-          laborCost: curWo.laborCost,
-          vendorCost: curWo.vendorCost,
-        });
-        curWos[wIdx] = {
-          ...curWo,
-          consumedParts: nextConsumed,
-          partsCost: totals.partsCost,
-          totalCost: totals.totalCost,
-          updatedAt: nowIso,
-        };
-        workingDb = { ...workingDb, maintenanceWorkOrders: curWos };
-      }
+    const execRes = executeLineMovements(workingDb, {
+      periodId: input.periodId,
+      lines,
+      adjustmentAmount: adjustment,
+      headerWorkOrderId: req.workOrderId,
+      invoiceDate: date,
+      invoiceNo: req.invoiceNo,
+      purchaseSource: req.purchaseSource,
+      vendorName: req.vendorName,
+      actorName: input.approvedBy,
+      notePrefix: 'خرید پس از تأیید مدیر',
+    });
+    workingDb = execRes.updatedDb;
+    if (Array.isArray(req.items) && req.items.length > 0) {
+      updatedLines = execRes.lines;
     }
     nextStatus = input.invoiceImageUrl || req.invoiceImageUrl ? 'pending_accounting' : 'purchased';
   }
@@ -849,6 +1059,7 @@ export function approveMaintenancePurchaseByManager(
     nextList[nIdx] = {
       ...nextList[nIdx],
       status: nextStatus,
+      items: updatedLines,
       emergencyApprovalRequired: false,
       managerApprovedBy: input.approvedBy,
       managerApprovedAt: nowIso,
@@ -887,6 +1098,19 @@ export function submitMaintenancePurchaseForAccounting(
   if (!finalInvoiceImg) {
     throw new Error('برای ارسال جهت بررسی و تسویه مالی، تصویر فاکتور الزامی است.');
   }
+  const nextActual =
+    typeof input.actualAmount === 'number' && input.actualAmount > 0
+      ? Math.round(input.actualAmount)
+      : req.actualAmount;
+  const hasItems = Array.isArray(req.items) && req.items.length > 0;
+  const nextSubtotal = hasItems
+    ? (req.subtotalAmount ?? req.items!.reduce((s, l) => s + l.totalCost, 0))
+    : req.subtotalAmount;
+  const nextAdjustment =
+    hasItems && typeof nextActual === 'number' && typeof nextSubtotal === 'number'
+      ? Math.round(nextActual - nextSubtotal)
+      : req.adjustmentAmount;
+
   list[idx] = {
     ...req,
     status: 'pending_accounting',
@@ -896,10 +1120,9 @@ export function submitMaintenancePurchaseForAccounting(
     invoiceDate:
       normalizeJalaliDate(toEnglishDigits(input.invoiceDate || req.invoiceDate || getTodayJalali())) ||
       getTodayJalali(),
-    actualAmount:
-      typeof input.actualAmount === 'number' && input.actualAmount > 0
-        ? Math.round(input.actualAmount)
-        : req.actualAmount,
+    actualAmount: nextActual,
+    subtotalAmount: nextSubtotal,
+    adjustmentAmount: nextAdjustment,
     vendorName: String(input.vendorName ?? req.vendorName ?? '').trim() || undefined,
     rejectionReason: undefined,
     notes: input.notes ?? req.notes,

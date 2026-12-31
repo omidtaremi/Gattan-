@@ -20,6 +20,7 @@ import {
   computeMaintenanceKpis,
   getLowStockSpareParts,
   getPeriodMaintenanceSlice,
+  getPurchaseRequestLines,
   hasExistingPmWorkOrder,
   parseAssetCodeFromQrOrQuery,
   recordDirectMaintenancePurchase,
@@ -758,3 +759,171 @@ test('Strict per-collection RBAC enforces exact sub-permissions for CMMS roles a
   assert.equal(canApproveMaintenanceAccounting({ permissions: reporter.permissions }), false);
 });
 
+test('Multi-line direct purchase supports mixed consumeImmediately/stock lines under one invoice header and photo', () => {
+  const db = makeBaseDb();
+  const initialProcurementCount = db.procurementOrders.length;
+  const part1Before = db.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!; // stock 5, cost 500k
+  const part2Before = db.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!; // stock 1, cost 200k
+  const movesBefore = db.maintenancePartMovements!.length;
+
+  const res = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    items: [
+      {
+        sparePartId: 'msp-1',
+        quantity: 1,
+        totalCost: 1_000_000,
+        workOrderId: 'mwo-open',
+        consumeImmediately: true,
+      },
+      {
+        sparePartId: 'msp-2',
+        quantity: 3,
+        totalCost: 900_000, // 300k each -> stays in stock
+        consumeImmediately: false,
+      },
+    ],
+    purchaseSource: 'petty_cash',
+    vendorName: 'بازار قطعات صنعتی',
+    invoiceNo: 'ML-101',
+    invoiceDate: '1404/10/15',
+    invoiceImageUrl: 'data:image/png;base64,ONE_INVOICE_IMAGE',
+    submitForAccounting: true,
+    notes: 'یک فاکتور شامل دو ردیف با مصرف متفاوت',
+    requestedBy: 'علی رضایی',
+  });
+
+  assert.equal(res.requiresManagerApproval, false);
+  assert.equal(res.purchaseRequest.status, 'pending_accounting');
+  assert.equal(res.purchaseRequest.items?.length, 2);
+  assert.equal(res.purchaseRequest.subtotalAmount, 1_900_000);
+  assert.equal(res.purchaseRequest.adjustmentAmount, 0);
+  assert.equal(res.purchaseRequest.actualAmount, 1_900_000);
+  assert.equal(res.purchaseRequest.invoiceImageUrl, 'data:image/png;base64,ONE_INVOICE_IMAGE');
+  assert.equal(res.purchaseRequest.notes, 'یک فاکتور شامل دو ردیف با مصرف متفاوت');
+  assert.equal(res.inboundMovements.length, 2);
+  assert.equal(res.outboundMovements.length, 1);
+  assert.equal(res.updatedDb.maintenancePartMovements!.length, movesBefore + 3); // 2 in + 1 out
+  assert.equal(res.updatedDb.procurementOrders.length, initialProcurementCount);
+
+  // msp-1 bought 1 and consumed 1 -> net stock unchanged
+  const part1After = res.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!;
+  assert.equal(part1After.currentStock, part1Before.currentStock);
+
+  // msp-2 bought 3 and kept in stock -> stock +3, weighted avg updated
+  const part2After = res.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!;
+  assert.equal(part2After.currentStock, part2Before.currentStock + 3);
+  assert.equal(part2After.unitCost, 275_000); // (1*200k + 3*300k) / 4
+
+  // WO got only the consumed line (msp-1)
+  const woAfter = res.updatedDb.maintenanceWorkOrders!.find((w) => w.id === 'mwo-open')!;
+  assert.equal(woAfter.consumedParts.length, 1);
+  assert.equal(woAfter.consumedParts[0].sparePartId, 'msp-1');
+  assert.equal(woAfter.partsCost, res.outboundMovements[0].totalCost);
+
+  // getPurchaseRequestLines returns exact stored items
+  assert.equal(getPurchaseRequestLines(res.purchaseRequest).length, 2);
+});
+
+test('Emergency limit is enforced strictly on multi-line grand total even when every individual line is below limit', () => {
+  const db = makeBaseDb();
+  const halfPlus = Math.floor(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL * 0.6);
+  assert.ok(halfPlus < DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL);
+  assert.ok(halfPlus * 2 > DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL);
+
+  const movesBefore = db.maintenancePartMovements!.length;
+  const p1Before = db.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock;
+  const p2Before = db.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!.currentStock;
+
+  const pendingRes = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    items: [
+      {
+        sparePartId: 'msp-1',
+        quantity: 1,
+        totalCost: halfPlus,
+        workOrderId: 'mwo-open',
+        consumeImmediately: true,
+      },
+      {
+        sparePartId: 'msp-2',
+        quantity: 2,
+        totalCost: halfPlus,
+        consumeImmediately: false,
+      },
+    ],
+    purchaseSource: 'personal_reimbursement',
+    vendorName: 'پخش قطعات تهران',
+    invoiceNo: 'SPLIT-GUARD-1',
+    invoiceImageUrl: 'data:image/png;base64,SPLIT_PROOF',
+    requestedBy: 'تکنسین نت',
+  });
+
+  // MUST block because grand total exceeds limit!
+  assert.equal(pendingRes.requiresManagerApproval, true);
+  assert.equal(pendingRes.purchaseRequest.status, 'pending_manager_approval');
+  assert.equal(pendingRes.inboundMovements.length, 0);
+  assert.equal(pendingRes.outboundMovements.length, 0);
+  assert.equal(pendingRes.updatedDb.maintenancePartMovements!.length, movesBefore);
+  assert.equal(pendingRes.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock, p1Before);
+  assert.equal(pendingRes.updatedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!.currentStock, p2Before);
+
+  // Manager approves once -> BOTH lines execute atomically and route to pending_accounting (invoice image already attached)
+  const approvedDb = approveMaintenancePurchaseByManager(pendingRes.updatedDb, {
+    periodId: 'p-1',
+    purchaseRequestId: pendingRes.purchaseRequest.id,
+    approvedBy: 'مدیر فنی',
+    markPurchasedWithMovements: true,
+  });
+
+  const prAfter = approvedDb.maintenancePurchaseRequests!.find((r) => r.id === pendingRes.purchaseRequest.id)!;
+  assert.equal(prAfter.status, 'pending_accounting');
+  assert.equal(prAfter.emergencyApprovalRequired, false);
+  assert.ok(prAfter.items![0].inboundMovementId);
+  assert.ok(prAfter.items![0].outboundMovementId);
+  assert.ok(prAfter.items![1].inboundMovementId);
+  assert.equal(prAfter.items![1].outboundMovementId, undefined);
+  assert.equal(approvedDb.maintenancePartMovements!.length, movesBefore + 3);
+  assert.equal(approvedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-1')!.currentStock, p1Before);
+  assert.equal(approvedDb.maintenanceSpareParts!.find((p) => p.id === 'msp-2')!.currentStock, p2Before + 2);
+});
+
+test('Header adjustmentAmount (freight/discount) is reflected in grand total, emergency limit check, and unit cost allocation', () => {
+  const db = makeBaseDb();
+  const limit = DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL;
+
+  // Subtotal is below limit (limit - 200,000), freight (+500,000) pushes grand total over limit!
+  const pendingRes = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    items: [
+      { sparePartId: 'msp-1', quantity: 1, totalCost: Math.floor((limit - 200_000) / 2) },
+      { sparePartId: 'msp-2', quantity: 1, totalCost: limit - 200_000 - Math.floor((limit - 200_000) / 2) },
+    ],
+    adjustmentAmount: 500_000,
+    purchaseSource: 'petty_cash',
+    vendorName: 'ابزار مرکزی',
+    requestedBy: 'تکنسین نت',
+  });
+
+  assert.equal(pendingRes.purchaseRequest.subtotalAmount, limit - 200_000);
+  assert.equal(pendingRes.purchaseRequest.adjustmentAmount, 500_000);
+  assert.equal(pendingRes.purchaseRequest.actualAmount, limit + 300_000);
+  assert.equal(pendingRes.requiresManagerApproval, true);
+  assert.equal(pendingRes.purchaseRequest.status, 'pending_manager_approval');
+
+  // Below limit with discount: subtotal (limit + 200,000) - discount (400,000) = limit - 200,000 -> executes immediately!
+  const discountedRes = recordDirectMaintenancePurchase(db, {
+    periodId: 'p-1',
+    items: [
+      { sparePartId: 'msp-2', quantity: 2, totalCost: limit + 200_000 },
+    ],
+    adjustmentAmount: -400_000,
+    purchaseSource: 'petty_cash',
+    vendorName: 'ابزار مرکزی',
+    requestedBy: 'تکنسین نت',
+  });
+
+  assert.equal(discountedRes.requiresManagerApproval, false);
+  assert.equal(discountedRes.purchaseRequest.actualAmount, limit - 200_000);
+  assert.equal(discountedRes.inboundMovements[0].unitCost, Math.round((limit - 200_000) / 2));
+});

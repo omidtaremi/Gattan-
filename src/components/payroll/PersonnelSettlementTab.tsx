@@ -68,6 +68,7 @@ interface PersonnelSettlementTabProps {
   onSettlementTypeChange?: (settlementType: SettlementType) => void;
   onSettlementCloseOrCancel?: () => void;
   onClearInitialEmployee?: () => void;
+  isPeriodLocked?: boolean;
 }
 
 const JALALI_MONTH_NAMES = [
@@ -285,7 +286,8 @@ export default function PersonnelSettlementTab({
   provisionalSettlementPreview,
   onSettlementTypeChange,
   onSettlementCloseOrCancel,
-  onClearInitialEmployee
+  onClearInitialEmployee,
+  isPeriodLocked = false
 }: PersonnelSettlementTabProps) {
   // Filters & State
   const [searchQuery, setSearchQuery] = useState('');
@@ -1000,13 +1002,16 @@ export default function PersonnelSettlementTab({
     };
   };
 
+  const isPeriodReadOnly = Boolean(isPeriodLocked || activePeriod?.isLocked);
+
   // Settlements require registered monthly payroll lists in the active fiscal period,
   // so registering payroll must NOT lock the settlement form or block creating/editing settlements.
+  // Only locking the entire fiscal period makes settlements read-only.
   const isSettlementRecordLocked = (_s: Pick<PersonnelSettlement, 'endDate' | 'settlementType'>): boolean => {
-    return false;
+    return isPeriodReadOnly;
   };
 
-  const isModalReadOnly = Boolean(forceReadOnlyView);
+  const isModalReadOnly = Boolean(forceReadOnlyView || isPeriodReadOnly);
 
   const priorWithoutDepartureForForm = useMemo(() => {
     return getPriorWithoutDepartureSettlements(
@@ -2187,6 +2192,10 @@ export default function PersonnelSettlementTab({
     preselectEmpCode?: string,
     ctx?: { year: number; month: number; readOnly?: boolean }
   ) => {
+    if (isPeriodReadOnly) {
+      setListNotice({ type: 'warning', text: 'این دوره مالی قفل شده و فقط-خواندنی است. امکان ثبت تسویه حساب جدید وجود ندارد.' });
+      return;
+    }
     setFormErrorMessage('');
     setListNotice(null);
     setEditingId(null);
@@ -2554,6 +2563,10 @@ export default function PersonnelSettlementTab({
 
   // Delete Settlement
   const handleDelete = (s: PersonnelSettlement) => {
+    if (isPeriodReadOnly) {
+      alert('این دوره مالی قفل شده و فقط-خواندنی است. امکان حذف برگه تسویه حساب وجود ندارد.');
+      return;
+    }
     if (isSettlementRecordLocked(s)) {
       alert('سند حقوق و دستمزد ماه ترک کار قفل است و امکان حذف این برگه تسویه حساب وجود ندارد.');
       return;
@@ -2817,6 +2830,10 @@ export default function PersonnelSettlementTab({
   };
 
   const handleImportSettlementsFile = async (file: File) => {
+    if (isPeriodReadOnly) {
+      setListNotice({ type: 'warning', text: 'این دوره مالی قفل شده و فقط-خواندنی است. امکان ورود اکسل تسویه حساب وجود ندارد.' });
+      return;
+    }
     try {
       const rows = await readSpreadsheetRows(file);
       if (rows.length === 0) {
@@ -2925,6 +2942,12 @@ export default function PersonnelSettlementTab({
 
   return (
     <div className="space-y-5 text-slate-100 font-sans" dir="rtl">
+      {isPeriodReadOnly && (
+        <div className="bg-amber-950/35 border border-amber-500/50 rounded-2xl px-4 py-3 flex items-center gap-3 text-amber-200 text-xs font-bold shadow-md print:hidden">
+          <AlertCircle className="h-5 w-5 text-amber-400 shrink-0" />
+          <span>این دوره مالی قفل شده و فقط-خواندنی است. امکان ثبت، ویرایش، حذف یا ورود اکسل تسویه حساب وجود ندارد.</span>
+        </div>
+      )}
       {/* Background Dashboard & Form Sections (hidden in print when preview is active) */}
       <div className={printingSettlement ? 'print:hidden space-y-5' : 'space-y-5'}>
         {showModal && (
@@ -3040,11 +3063,11 @@ export default function PersonnelSettlementTab({
             setStatusFilter('all');
           }}
           onDownloadTemplate={handleDownloadSettlementTemplate}
-          onImportExcel={handleImportSettlementsFile}
+          onImportExcel={isPeriodReadOnly ? undefined : handleImportSettlementsFile}
           importAccept=".xlsx,.xls,.csv"
           onExportExcel={handleExportExcel}
           onPrint={() => printElement('settlements-printable-section', 'فهرست اسناد تسویه حساب پرسنل')}
-          onAdd={() => handleOpenAdd()}
+          onAdd={isPeriodReadOnly ? undefined : () => handleOpenAdd()}
           addLabel="افزودن تسویه حساب جدید"
         />
 

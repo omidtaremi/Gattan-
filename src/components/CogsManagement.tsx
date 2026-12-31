@@ -89,11 +89,14 @@ const normalizeCatName = (name?: string): string =>
   String(name || '').trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\s+/g, ' ');
 
 const getPayrollItemTotalCost = (pi: PayrollItem): number => {
+  if (pi.isInsuranceOnly) return 0;
+  if (typeof pi.totalPayrollCost === 'number' && Number.isFinite(pi.totalPayrollCost) && pi.totalPayrollCost > 0) {
+    return Number(pi.totalPayrollCost);
+  }
   const ins23 = pi.employerInsurance23 !== undefined
     ? Number(pi.employerInsurance23 || 0)
     : (Number(pi.employerPensionShare || 0) + Number(pi.employerUnemploymentShare || 0));
-  const computed = Number(pi.payableAmount || 0) + ins23;
-  return computed > 0 ? computed : Number(pi.totalPayrollCost || 0);
+  return Number(pi.payableAmount || 0) + Number(pi.workerInsurance7 || 0) + Number(pi.payrollTax || 0) + ins23;
 };
 
 export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId, embeddedReportMode }: CogsManagementProps) {

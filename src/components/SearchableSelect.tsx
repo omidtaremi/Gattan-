@@ -18,6 +18,7 @@ export interface SearchableSelectOption {
   subLabel?: string;
   searchText?: string;
   disabled?: boolean;
+  group?: string;
 }
 
 export interface SearchableSelectProps {
@@ -242,17 +243,30 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
           filteredOptions.map((opt, idx) => {
             const isSelected = opt.value === value;
             const isActive = idx === activeIndex;
+            const prevGroup = idx > 0 ? filteredOptions[idx - 1].group : undefined;
+            const showGroupHeader = Boolean(opt.group && opt.group !== prevGroup);
             return (
-              <button
-                key={`${opt.value}-${idx}`}
-                data-option-index={idx}
-                type="button"
-                disabled={opt.disabled}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => handleSelect(opt)}
-                className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 text-xs transition-colors ${
-                  opt.disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-                } ${
+              <React.Fragment key={`${opt.value}-${idx}`}>
+                {showGroupHeader && (
+                  <div
+                    className={`px-3 py-1.5 text-[10.5px] font-black select-none sticky top-0 z-10 ${
+                      isDarkVariant
+                        ? 'bg-slate-950 text-amber-400 border-b border-slate-800'
+                        : 'bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-amber-400 border-b border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    {opt.group}
+                  </div>
+                )}
+                <button
+                  data-option-index={idx}
+                  type="button"
+                  disabled={opt.disabled}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => handleSelect(opt)}
+                  className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 text-xs transition-colors ${
+                    opt.disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                  } ${
                   isSelected
                     ? isDarkVariant
                       ? 'bg-rose-950/50 text-rose-300 font-bold'
@@ -275,7 +289,8 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
                   )}
                 </div>
                 {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-rose-600 dark:text-rose-400" />}
-              </button>
+                </button>
+              </React.Fragment>
             );
           })
         )}

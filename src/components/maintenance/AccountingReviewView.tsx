@@ -25,6 +25,7 @@ import {
   PURCHASE_STATUS_LABELS,
   approveMaintenancePurchaseByManager,
   getPeriodMaintenanceSlice,
+  getPurchaseRequestLines,
   reviewMaintenancePurchaseAccounting,
 } from '../../utils/maintenanceEngine';
 import { formatWithCommas, matchPersianString, toPersianDigits } from '../../utils/persianUtils';
@@ -130,7 +131,8 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
       if (sourceFilter && pr.purchaseSource !== sourceFilter) return false;
       if (search.trim()) {
         const wo = woById(pr.workOrderId);
-        const hay = `${pr.partName} ${pr.vendorName || ''} ${pr.invoiceNo || ''} ${pr.requestedBy || ''} ${wo?.workOrderNumber || ''} ${wo?.title || ''}`;
+        const linesHay = (pr.items || []).map((l) => `${l.partName} ${l.partCode || ''}`).join(' ');
+        const hay = `${pr.partName} ${linesHay} ${pr.vendorName || ''} ${pr.invoiceNo || ''} ${pr.requestedBy || ''} ${wo?.workOrderNumber || ''} ${wo?.title || ''}`;
         if (!matchPersianString(hay, search)) return false;
       }
       return true;
@@ -326,17 +328,25 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {filteredItems.map((pr) => {
                   const wo = woById(pr.workOrderId);
+                  const lines = getPurchaseRequestLines(pr);
+                  const isMultiLine = lines.length > 1;
                   return (
                     <tr
                       key={pr.id}
                       className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="py-3 px-3">
-                        <div className="font-bold text-slate-900 dark:text-slate-100">
-                          {pr.partName}
-                          <span className="text-[11px] font-normal text-slate-500 mr-1.5 tabular-nums">
-                            ({toPersianDigits(pr.requestedQty)} {pr.unit || ''})
-                          </span>
+                        <div className="font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                          <span>{pr.partName}</span>
+                          {isMultiLine ? (
+                            <span className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10.5px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                              {toPersianDigits(lines.length)} قلم
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-normal text-slate-500 tabular-nums">
+                              ({toPersianDigits(pr.requestedQty)} {pr.unit || ''})
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                           {pr.requestedBy || '—'}
@@ -392,7 +402,14 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-3 tabular-nums font-black text-slate-900 dark:text-slate-100">
-                        {formatWithCommas(displayAmount(pr))}
+                        <div>{formatWithCommas(displayAmount(pr))}</div>
+                        {Boolean(pr.adjustmentAmount) && (
+                          <div className="text-[10px] font-normal text-slate-500">
+                            {pr.adjustmentAmount! > 0
+                              ? `+${formatWithCommas(pr.adjustmentAmount!)} اضافات`
+                              : `${formatWithCommas(pr.adjustmentAmount!)} تخفیف`}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-[11px]">
                         <div className="font-bold text-slate-700 dark:text-slate-300">
@@ -432,14 +449,17 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
       {/* Review Modal */}
       {selectedReq && (() => {
         const linkedWo = woById(selectedReq.workOrderId);
+        const modalLines = getPurchaseRequestLines(selectedReq);
+        const subtotal = selectedReq.subtotalAmount ?? modalLines.reduce((s, l) => s + l.totalCost, 0);
+        const adjustment = selectedReq.adjustmentAmount ?? (displayAmount(selectedReq) - subtotal);
         return (
           <UnifiedModal
             open={Boolean(selectedReq)}
             onClose={() => setSelectedReq(null)}
             title={`بررسی مالی و تسویه: ${selectedReq.partName}`}
-            subtitle={`${selectedReq.purchaseSource ? PURCHASE_SOURCE_LABELS[selectedReq.purchaseSource] : 'درخواست خرید نت'} · مبلغ: ${formatWithCommas(displayAmount(selectedReq))} ریال`}
+            subtitle={`${selectedReq.purchaseSource ? PURCHASE_SOURCE_LABELS[selectedReq.purchaseSource] : 'درخواست خرید نت'} · مبلغ کل فاکتور: ${formatWithCommas(displayAmount(selectedReq))} ریال`}
             icon={FileCheck2}
-            maxWidth="2xl"
+            maxWidth="3xl"
             footer={
               <div className="flex flex-wrap items-center justify-between gap-2 w-full">
                 <ErpButton variant="secondary" onClick={() => setSelectedReq(null)}>
@@ -505,13 +525,17 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
               {/* Summary Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 tabular-nums">
                 <div>
-                  <span className="text-[10.5px] text-slate-500 block">تعداد</span>
+                  <span className="text-[10.5px] text-slate-500 block">
+                    {modalLines.length > 1 ? 'تعداد اقلام فاکتور' : 'تعداد'}
+                  </span>
                   <span className="font-black text-slate-900 dark:text-slate-100">
-                    {toPersianDigits(selectedReq.requestedQty)} {selectedReq.unit || ''}
+                    {modalLines.length > 1
+                      ? `${toPersianDigits(modalLines.length)} قلم`
+                      : `${toPersianDigits(selectedReq.requestedQty)} ${selectedReq.unit || ''}`}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10.5px] text-slate-500 block">مبلغ واقعی</span>
+                  <span className="text-[10.5px] text-slate-500 block">مبلغ کل واقعی</span>
                   <span className="font-black text-rose-600 dark:text-rose-400">
                     {formatWithCommas(displayAmount(selectedReq))} ریال
                   </span>
@@ -527,6 +551,61 @@ export const AccountingReviewView: React.FC<AccountingReviewViewProps> = ({
                   <span className="font-bold text-slate-800 dark:text-slate-200">
                     {linkedWo ? toPersianDigits(linkedWo.workOrderNumber || linkedWo.id) : 'ندارد'}
                   </span>
+                </div>
+              </div>
+
+              {/* Invoice Line Items Breakdown */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <span className="font-black text-slate-800 dark:text-slate-200">
+                    اقلام فاکتور ({toPersianDigits(modalLines.length)} ردیف)
+                  </span>
+                  {adjustment !== 0 && (
+                    <span className="text-[10.5px] text-slate-500 tabular-nums">
+                      جمع ردیف‌ها: {formatWithCommas(subtotal)} ·{' '}
+                      {adjustment > 0 ? `اضافات/حمل: +${formatWithCommas(adjustment)}` : `تخفیف: ${formatWithCommas(adjustment)}`} ریال
+                    </span>
+                  )}
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] text-right">
+                    <thead>
+                      <tr className="bg-slate-50/50 dark:bg-slate-900 text-slate-500 border-b border-slate-100 dark:border-slate-800">
+                        <th className="py-2 px-2.5 font-bold">#</th>
+                        <th className="py-2 px-2.5 font-bold">قطعه یدکی</th>
+                        <th className="py-2 px-2.5 font-bold">مقدار</th>
+                        <th className="py-2 px-2.5 font-bold">نرخ واحد (ریال)</th>
+                        <th className="py-2 px-2.5 font-bold">جمع ردیف (ریال)</th>
+                        <th className="py-2 px-2.5 font-bold">مسیر مصرف</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                      {modalLines.map((ln, idx) => {
+                        const lnWo = woById(ln.workOrderId || selectedReq.workOrderId);
+                        return (
+                          <tr key={ln.id}>
+                            <td className="py-2 px-2.5 text-slate-400">{toPersianDigits(idx + 1)}</td>
+                            <td className="py-2 px-2.5 font-bold text-slate-800 dark:text-slate-100">
+                              {ln.partName}
+                              {ln.partCode && <span className="text-[10px] font-normal text-slate-400 mr-1">({ln.partCode})</span>}
+                            </td>
+                            <td className="py-2 px-2.5">{toPersianDigits(ln.quantity)} {ln.unit || ''}</td>
+                            <td className="py-2 px-2.5">{formatWithCommas(ln.unitCost)}</td>
+                            <td className="py-2 px-2.5 font-bold">{formatWithCommas(ln.totalCost)}</td>
+                            <td className="py-2 px-2.5">
+                              {ln.consumeImmediately && lnWo ? (
+                                <span className="text-cyan-700 dark:text-cyan-400 font-bold">
+                                  مصرف فوری ({toPersianDigits(lnWo.workOrderNumber || lnWo.id)})
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">ورود به انبار نت</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
 

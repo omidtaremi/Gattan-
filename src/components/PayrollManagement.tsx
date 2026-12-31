@@ -17,6 +17,7 @@ import ShamsiDatePicker from './ShamsiDatePicker';
 import SearchableSelect from './SearchableSelect';
 import type { PayslipItemData } from './payroll/PersonnelPayslipModal';
 import { PayrollNavigationShell } from './payroll/PayrollNavigationShell';
+import { PersonnelCapabilityModal } from './payroll/PersonnelCapabilityModal';
 import { OrgChartView } from './org/OrgChartView';
 import { PersonnelAllocationBoard } from './org/PersonnelAllocationBoard';
 import { assignEmployeeSingleDestination, getPeriodOrgPositions } from '../utils/orgChartEngine';
@@ -49,6 +50,11 @@ import {
   setPeriodPersonnelCapabilities
 } from '../utils/periodIsolation';
 import {
+  calculateProgressivePayrollTax,
+  computeEmployerPayrollCost,
+  computeInsuranceReceivableFromEmployee
+} from '../utils/payrollTax';
+import {
   nextSimpleId,
   createSimpleIdGenerator,
   getPrefixForCollection
@@ -74,7 +80,7 @@ import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { 
   Users, Search, Plus, Trash, Trash2, Printer, CheckCircle, FileSpreadsheet, Sparkles, Layers,
   DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
-  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows
+  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Lock, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows
 } from 'lucide-react';
 import { PayrollDetailedGlModal } from './payroll/PayrollDetailedGlModal';
 
@@ -301,45 +307,7 @@ const computeProgressiveTaxHelper = (
   taxBase: number,
   monthlyExemption: number,
   yearBrackets: any[]
-): number => {
-  if (taxBase <= monthlyExemption) return 0;
-  if (yearBrackets.length > 0) {
-    let taxSum = 0;
-    for (let i = 0; i < yearBrackets.length; i++) {
-      const b = yearBrackets[i];
-      const from = Number(b.fromAmount);
-      const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-      const rate = Number(b.taxRate) / 100;
-      if (taxBase > from) {
-        const portion = Math.min(taxBase, to) - from;
-        if (portion > 0) taxSum += portion * rate;
-      }
-    }
-    return Math.round(taxSum);
-  }
-  let taxSum = 0;
-  const limit1 = monthlyExemption;
-  const limit2 = Math.round(monthlyExemption * 1.375);
-  const limit3 = Math.round(monthlyExemption * 2.25);
-  const limit4 = Math.round(monthlyExemption * 3.3333);
-  if (taxBase > limit1) {
-    const b1 = Math.min(taxBase, limit2) - limit1;
-    if (b1 > 0) taxSum += b1 * 0.10;
-  }
-  if (taxBase > limit2) {
-    const b2 = Math.min(taxBase, limit3) - limit2;
-    if (b2 > 0) taxSum += b2 * 0.15;
-  }
-  if (taxBase > limit3) {
-    const b3 = Math.min(taxBase, limit4) - limit3;
-    if (b3 > 0) taxSum += b3 * 0.20;
-  }
-  if (taxBase > limit4) {
-    const b4 = taxBase - limit4;
-    if (b4 > 0) taxSum += b4 * 0.30;
-  }
-  return Math.round(taxSum);
-};
+): number => calculateProgressivePayrollTax(taxBase, monthlyExemption, yearBrackets);
 
 interface BufferedInputProps {
   value: number | string | undefined;
@@ -1209,47 +1177,9 @@ const getContractNetPayableHelper = (c: any, emp: any, db: AppDatabase, activePe
         if (isKeyTaxable('baseYearsRate')) taxBase26 += seniorityBaseCalc;
         if (isKeyTaxable('jobAllowance')) taxBase26 += candidateJ;
 
-        let taxVal = 0;
-        if (isTaxCalculationEnabled && taxBase26 > monthlyExemption) {
-          if (yearBrackets.length > 0) {
-            let taxSum = 0;
-            yearBrackets.forEach(b => {
-              const from = Number(b.fromAmount);
-              const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-              const rate = Number(b.taxRate) / 100;
-              if (taxBase26 > from) {
-                const portion = Math.min(taxBase26, to) - from;
-                if (portion > 0) taxSum += portion * rate;
-              }
-            });
-            taxVal = Math.round(taxSum);
-          } else {
-            let remaining = taxBase26;
-            let taxSum = 0;
-            const limit1 = monthlyExemption;
-            const limit2 = Math.round(monthlyExemption * 1.375);
-            const limit3 = Math.round(monthlyExemption * 2.25);
-            const limit4 = Math.round(monthlyExemption * 3.3333);
-
-            if (remaining > limit1) {
-              const b1 = Math.min(remaining, limit2) - limit1;
-              if (b1 > 0) taxSum += b1 * 0.10;
-            }
-            if (remaining > limit2) {
-              const b2 = Math.min(remaining, limit3) - limit2;
-              if (b2 > 0) taxSum += b2 * 0.15;
-            }
-            if (remaining > limit3) {
-              const b3 = Math.min(remaining, limit4) - limit3;
-              if (b3 > 0) taxSum += b3 * 0.20;
-            }
-            if (remaining > limit4) {
-              const b4 = remaining - limit4;
-              if (b4 > 0) taxSum += b4 * 0.30;
-            }
-            taxVal = Math.round(taxSum);
-          }
-        }
+        const taxVal = isTaxCalculationEnabled
+          ? calculateProgressivePayrollTax(taxBase26, monthlyExemption, yearBrackets)
+          : 0;
 
         const supplementary = calSupplementaryPremium;
         const netVal = Math.max(0, grossCalculated - bimeh7 - taxVal - supplementary);
@@ -1311,51 +1241,9 @@ const getContractNetPayableHelper = (c: any, emp: any, db: AppDatabase, activePe
   if (isKeyTaxable('monthlyEidi')) computedTaxBase30 += calMonthlyEidi;
   if (isKeyTaxable('monthlyYearsBenefit')) computedTaxBase30 += calMonthlyYears;
 
-  let calculatedTax30 = 0;
-
-  if (isTaxCalculationEnabled && computedTaxBase30 > monthlyExemption) {
-    if (yearBrackets.length > 0) {
-      let tax = 0;
-      yearBrackets.forEach(b => {
-        const from = Number(b.fromAmount);
-        const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-        const rate = Number(b.taxRate) / 100;
-        
-        if (computedTaxBase30 > from) {
-          const portion = Math.min(computedTaxBase30, to) - from;
-          if (portion > 0) {
-            tax += portion * rate;
-          }
-        }
-      });
-      calculatedTax30 = Math.round(tax);
-    } else {
-      let remaining = computedTaxBase30;
-      let tax = 0;
-      const limit1 = monthlyExemption;
-      const limit2 = Math.round(monthlyExemption * 1.375);
-      const limit3 = Math.round(monthlyExemption * 2.25);
-      const limit4 = Math.round(monthlyExemption * 3.3333);
-
-      if (remaining > limit1) {
-        const b1 = Math.min(remaining, limit2) - limit1;
-        if (b1 > 0) tax += b1 * 0.10;
-      }
-      if (remaining > limit2) {
-        const b2 = Math.min(remaining, limit3) - limit2;
-        if (b2 > 0) tax += b2 * 0.15;
-      }
-      if (remaining > limit3) {
-        const b3 = Math.min(remaining, limit4) - limit3;
-        if (b3 > 0) tax += b3 * 0.20;
-      }
-      if (remaining > limit4) {
-        const b4 = remaining - limit4;
-        if (b4 > 0) tax += b4 * 0.30;
-      }
-      calculatedTax30 = Math.round(tax);
-    }
-  }
+  const calculatedTax30 = isTaxCalculationEnabled
+    ? calculateProgressivePayrollTax(computedTaxBase30, monthlyExemption, yearBrackets)
+    : 0;
 
   const totalPayableWithoutAccruals = calBaseSalary + calHousingAllowance + calFoodAllowance + calChildAllowance + calMarriageAllowance + calJobAllowance + calSeniorityBase;
   const totalPayableWithAccruals = totalPayableWithoutAccruals + calMonthlyYears + calMonthlyEidi;
@@ -1561,47 +1449,9 @@ const calculateContractFieldsForDb = (
         if (isKeyTaxable('baseYearsRate')) taxBase26 += seniorityBaseCalc;
         if (isKeyTaxable('jobAllowance')) taxBase26 += candidateJ;
 
-        let taxVal = 0;
-        if (isTaxCalculationEnabled && taxBase26 > monthlyExemption) {
-          if (yearBrackets.length > 0) {
-            let taxSum = 0;
-            yearBrackets.forEach(b => {
-              const from = Number(b.fromAmount);
-              const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-              const rate = Number(b.taxRate) / 100;
-              if (taxBase26 > from) {
-                const portion = Math.min(taxBase26, to) - from;
-                if (portion > 0) taxSum += portion * rate;
-              }
-            });
-            taxVal = Math.round(taxSum);
-          } else {
-            let remaining = taxBase26;
-            let taxSum = 0;
-            const limit1 = monthlyExemption;
-            const limit2 = Math.round(monthlyExemption * 1.375);
-            const limit3 = Math.round(monthlyExemption * 2.25);
-            const limit4 = Math.round(monthlyExemption * 3.3333);
-
-            if (remaining > limit1) {
-              const b1 = Math.min(remaining, limit2) - limit1;
-              if (b1 > 0) taxSum += b1 * 0.10;
-            }
-            if (remaining > limit2) {
-              const b2 = Math.min(remaining, limit3) - limit2;
-              if (b2 > 0) taxSum += b2 * 0.15;
-            }
-            if (remaining > limit3) {
-              const b3 = Math.min(remaining, limit4) - limit3;
-              if (b3 > 0) taxSum += b3 * 0.20;
-            }
-            if (remaining > limit4) {
-              const b4 = remaining - limit4;
-              if (b4 > 0) taxSum += b4 * 0.30;
-            }
-            taxVal = Math.round(taxSum);
-          }
-        }
+        const taxVal = isTaxCalculationEnabled
+          ? calculateProgressivePayrollTax(taxBase26, monthlyExemption, yearBrackets)
+          : 0;
 
         const supplementary = calSupplementaryPremium;
         const netVal = Math.max(0, grossCalculated - bimeh7 - taxVal - supplementary);
@@ -1666,51 +1516,9 @@ const calculateContractFieldsForDb = (
   if (isKeyTaxable('monthlyEidi')) computedTaxBase30 += calMonthlyEidi;
   if (isKeyTaxable('monthlyYearsBenefit')) computedTaxBase30 += calMonthlyYears;
 
-  let calculatedTax30 = 0;
-
-  if (isTaxCalculationEnabled && computedTaxBase30 > monthlyExemption) {
-    if (yearBrackets.length > 0) {
-      let tax = 0;
-      yearBrackets.forEach(b => {
-        const from = Number(b.fromAmount);
-        const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-        const rate = Number(b.taxRate) / 100;
-        
-        if (computedTaxBase30 > from) {
-          const portion = Math.min(computedTaxBase30, to) - from;
-          if (portion > 0) {
-            tax += portion * rate;
-          }
-        }
-      });
-      calculatedTax30 = Math.round(tax);
-    } else {
-      let remaining = computedTaxBase30;
-      let tax = 0;
-      const limit1 = monthlyExemption;
-      const limit2 = Math.round(monthlyExemption * 1.375);
-      const limit3 = Math.round(monthlyExemption * 2.25);
-      const limit4 = Math.round(monthlyExemption * 3.3333);
-
-      if (remaining > limit1) {
-        const b1 = Math.min(remaining, limit2) - limit1;
-        if (b1 > 0) tax += b1 * 0.10;
-      }
-      if (remaining > limit2) {
-        const b2 = Math.min(remaining, limit3) - limit2;
-        if (b2 > 0) tax += b2 * 0.15;
-      }
-      if (remaining > limit3) {
-        const b3 = Math.min(remaining, limit4) - limit3;
-        if (b3 > 0) tax += b3 * 0.20;
-      }
-      if (remaining > limit4) {
-        const b4 = remaining - limit4;
-        if (b4 > 0) tax += b4 * 0.30;
-      }
-      calculatedTax30 = Math.round(tax);
-    }
-  }
+  const calculatedTax30 = isTaxCalculationEnabled
+    ? calculateProgressivePayrollTax(computedTaxBase30, monthlyExemption, yearBrackets)
+    : 0;
 
   const totalPayableWithoutAccruals = calBaseSalary + calHousingAllowance + calFoodAllowance + calChildAllowance + calMarriageAllowance + calJobAllowance + calSeniorityBase;
   const totalPayableWithAccruals = totalPayableWithoutAccruals + calMonthlyYears + calMonthlyEidi;
@@ -1850,6 +1658,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [showPersonnelCrossPeriodSyncModal, setShowPersonnelCrossPeriodSyncModal] = useState(false);
   const periodPayrollRules = useMemo(() => getPeriodPayrollRules(db, activePeriodId), [db, activePeriodId]);
   const periodPersonnelCapabilities = useMemo(() => getPeriodPersonnelCapabilities(db, activePeriodId), [db, activePeriodId]);
+  const isPeriodLocked = useMemo(
+    () => Boolean((db.periods || []).find((p) => p.id === activePeriodId)?.isLocked),
+    [db.periods, activePeriodId]
+  );
 
   const onUpdateDb = (updated: AppDatabase) => {
     const periodSchemes = (updated.shiftSchemes || []).filter(s => s.periodId === activePeriodId);
@@ -1991,7 +1803,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   }, [activeTab, pendingSettlementPreview]);
 
   // --- States for Attendance-based Payroll ---
-  const [payrollSubTab, setPayrollSubTab] = useState<'shifts' | 'attendance_records' | 'calc_attendance' | 'excel' | 'annual_personnel_report'>('shifts');
+  const [payrollSubTab, setPayrollSubTab] = useState<'import_attendance' | 'shifts' | 'attendance_records' | 'calc_attendance' | 'excel' | 'annual_personnel_report'>('import_attendance');
+  const [attendanceMismatchCount, setAttendanceMismatchCount] = useState<number>(0);
+  const [capabilityDeptFilter, setCapabilityDeptFilter] = useState<string>('');
+  const [capabilityModalEmp, setCapabilityModalEmp] = useState<Personnel | null>(null);
   // Fiscal year is determined automatically based on Time and Fiscal Periods Management
   const activePeriod = db.periods.find(p => p.id === activePeriodId);
   const activeFiscalYearStr = String(getFiscalYearFromPeriod(activePeriod, activePeriodId));
@@ -2120,6 +1935,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   // Track months explicitly unlocked for dynamic recalculation
   const [recalculatedMonths, setRecalculatedMonths] = useState<Record<string, boolean>>({});
+  // Track baseline signature captured when a registered month is unlocked (to detect unsaved edits before re-locking)
+  const [unlockBaselineSignatures, setUnlockBaselineSignatures] = useState<Record<string, string>>({});
+  const [explicitRecalcMonths, setExplicitRecalcMonths] = useState<Record<string, boolean>>({});
+  const pendingUnlockBaselineRef = useRef<Record<string, boolean>>({});
 
   const manualOverrideKey = `${activePeriodId}_${calcYear}_${calcMonth}`;
 
@@ -2194,6 +2013,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     );
   }, [db.payrollPeriods, activePeriodId, calcYear, calcMonth]);
 
+  const monthAttendanceRecordsCount = useMemo(() => {
+    const targetY = Number(calcYear);
+    const targetM = Number(calcMonth);
+    return (db.attendanceRecords || []).reduce((count, rec) => {
+      if (!rec || rec.periodId !== activePeriodId || !rec.date) return count;
+      const parts = toEnglishDigits(String(rec.date)).replace(/-/g, '/').split('/');
+      if (parts.length < 2) return count;
+      const rY = parseInt(parts[0], 10);
+      const rM = parseInt(parts[1], 10);
+      return rY === targetY && rM === targetM ? count + 1 : count;
+    }, 0);
+  }, [db.attendanceRecords, activePeriodId, calcYear, calcMonth]);
+
   const currentMonthLockKey = `${calcYear}-${calcMonth}`;
   const isMonthLocked = !!activeRegisteredPayrollPeriod && !recalculatedMonths[currentMonthLockKey];
   const hasLockedSnapshots = isMonthLocked && Boolean(activeRegisteredPayrollPeriod?.attendancePerformanceSnapshot?.length) && monthlyRegisteredPayrollItems.length > 0;
@@ -2210,10 +2042,13 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     title: string;
     message: string;
     onConfirm: () => void;
+    confirmLabel?: string;
+    secondaryLabel?: string;
+    onSecondary?: () => void;
   } | null>(null);
 
-  const askConfirm = (title: string, message: string, action: () => void) => {
-    setConfirmModal({ title, message, onConfirm: action });
+  const askConfirm = (title: string, message: string, action: () => void, confirmLabel?: string) => {
+    setConfirmModal({ title, message, onConfirm: action, confirmLabel });
   };
 
   const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
@@ -3520,8 +3355,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     return list
       .filter(p => {
         if (!p.employeeCode) return true;
-        const dup = seen.has(p.employeeCode.trim());
-        seen.add(p.employeeCode.trim());
+        const normCode = toEnglishDigits(String(p.employeeCode)).trim();
+        const dup = seen.has(normCode);
+        seen.add(normCode);
         return !dup;
       })
       .sort((a, b) => {
@@ -3533,6 +3369,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         return codeA.localeCompare(codeB, 'en', { numeric: true });
       });
   }, [db.personnel, activePeriodId]);
+
+  const activePeriodPersonnelCount = useMemo(
+    () => personnel.filter(p => p.isActive !== false).length,
+    [personnel]
+  );
 
   const personnelByCodeMap = useMemo(() => {
     const map = new Map<string, Personnel>();
@@ -5298,11 +5139,38 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           totalHolidayWorkPay
         : 0;
 
-      const calculatedTaxUser = b.isTaxCalculationEnabled
-        ? computeProgressiveTaxHelper(computedTaxBaseUser, b.monthlyExemption, b.yearBrackets)
+      const isInsuranceOnly = Boolean(emp.isInsuranceOnly);
+      // When insurance days exceed worked days (and employee actually worked > 0 days),
+      // deduct the employer's 23% insurance difference for the extra unworked insurance days from the employee.
+      const extraInsuranceDays =
+        !isInsuranceOnly && hasActiveInsuranceDays && userWorkDaysCount > 0 && userInsuranceDaysCount > userWorkDaysCount
+          ? (userInsuranceDaysCount - userWorkDaysCount)
+          : 0;
+      const extraInsuranceDeduction =
+        extraInsuranceDays > 0 && userInsuranceDaysCount > 0
+          ? Math.round((calEmployerInsurance20 + calUnemploymentInsurance3) * (extraInsuranceDays / userInsuranceDaysCount))
+          : 0;
+      const calculatedTaxUser = (!isInsuranceOnly && b.isTaxCalculationEnabled)
+        ? calculateProgressivePayrollTax(computedTaxBaseUser, b.monthlyExemption, b.yearBrackets)
         : 0;
-      const totalDeductionsUser = calWorkerInsurance7 + calculatedTaxUser + b.calSupplementaryPremium;
-      const netPayableUser = Math.max(0, totalGrossWithAdditions - totalDeductionsUser);
+      const totalDeductionsUser = isInsuranceOnly
+        ? 0
+        : (calWorkerInsurance7 + extraInsuranceDeduction + calculatedTaxUser + b.calSupplementaryPremium);
+      const netPayableUser = isInsuranceOnly
+        ? 0
+        : Math.max(0, totalGrossWithAdditions - totalDeductionsUser);
+      const insuranceReceivableFromEmployee = computeInsuranceReceivableFromEmployee(
+        isInsuranceOnly,
+        totalInsurance30
+      );
+      const totalPayrollCost = computeEmployerPayrollCost({
+        isInsuranceOnly,
+        netPayableUser,
+        workerInsurance7: calWorkerInsurance7,
+        payrollTax: calculatedTaxUser,
+        employerInsurance20: calEmployerInsurance20,
+        unemploymentInsurance3: calUnemploymentInsurance3
+      });
 
       return {
         employee: emp,
@@ -5450,6 +5318,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         calSupplementaryPremium: b.calSupplementaryPremium,
         totalDeductionsUser,
         netPayableUser,
+        extraInsuranceDays,
+        extraInsuranceDeduction,
+        isInsuranceOnly,
+        insuranceReceivableFromEmployee,
+        totalPayrollCost,
         attendanceDaysWorked,
         isNormalWorkFullOrMore,
         daysWorkedCount,
@@ -7143,21 +7016,53 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     );
   };
 
-  const handleToggleCapability = (empCode: string, deptId: string) => {
-    const updatedPersonnel = db.personnel.map(p => {
-      if (p.employeeCode === empCode && p.periodId === activePeriodId) {
-        const currentCaps = p.capabilities || [];
-        const newCaps = currentCaps.includes(deptId)
-          ? currentCaps.filter(id => id !== deptId)
-          : [deptId, ...currentCaps];
-        return { ...p, capabilities: newCaps };
-      }
-      return p;
-    });
+  const getEmployeeCapabilitiesList = (emp: Personnel): string[] => {
+    const mapCaps = emp.employeeCode ? (periodPersonnelCapabilities?.[emp.employeeCode] || []) : [];
+    const empCaps = Array.isArray(emp.capabilities) ? emp.capabilities : [];
+    return Array.from(new Set([...empCaps, ...mapCaps]));
+  };
+
+  const applyCapabilitiesForEmployee = (empCode: string, newCaps: string[]) => {
+    const deduped = Array.from(new Set(newCaps.filter(Boolean)));
+    const nextMap = {
+      ...(periodPersonnelCapabilities || {}),
+      [empCode]: deduped,
+    };
+    const dbWithMap = setPeriodPersonnelCapabilities(db, activePeriodId, nextMap);
+    const updatedPersonnel = dbWithMap.personnel.map(p =>
+      p.employeeCode === empCode && p.periodId === activePeriodId
+        ? { ...p, capabilities: deduped }
+        : p
+    );
     onUpdateDb({
-      ...db,
+      ...dbWithMap,
       personnel: updatedPersonnel
     });
+  };
+
+  const handleToggleCapability = (empCode: string, deptId: string) => {
+    const emp = db.personnel.find(p => p.employeeCode === empCode && p.periodId === activePeriodId);
+    const currentCaps = emp ? getEmployeeCapabilitiesList(emp) : (periodPersonnelCapabilities?.[empCode] || []);
+    const newCaps = currentCaps.includes(deptId)
+      ? currentCaps.filter(id => id !== deptId)
+      : [deptId, ...currentCaps];
+    applyCapabilitiesForEmployee(empCode, newCaps);
+  };
+
+  const handleSelectAllDeptCapabilities = (empCode: string, sectionIds: string[]) => {
+    if (sectionIds.length === 0) return;
+    const emp = db.personnel.find(p => p.employeeCode === empCode && p.periodId === activePeriodId);
+    const currentCaps = emp ? getEmployeeCapabilitiesList(emp) : (periodPersonnelCapabilities?.[empCode] || []);
+    const allSelected = sectionIds.every(id => currentCaps.includes(id));
+    const nextCaps = allSelected
+      ? currentCaps.filter(id => !sectionIds.includes(id))
+      : Array.from(new Set([...currentCaps, ...sectionIds]));
+    applyCapabilitiesForEmployee(empCode, nextCaps);
+  };
+
+  const handleCopyCapabilitiesFromColleague = (targetEmpCode: string, sourceCaps: string[], sourceName: string) => {
+    applyCapabilitiesForEmployee(targetEmpCode, sourceCaps);
+    feedback.success(`توانمندی‌ها از «${sourceName}» با موفقیت کپی شد.`);
   };
 
   const handleAddShiftAssignment = (day: string, shiftId: string, deptId: string, empCode: string) => {
@@ -8875,8 +8780,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         delayFineDeduction: delayDed,
         totalDeductions: deductions,
 
-        netPayable: item.payableAmount || 0,
-        netPayableInWords: netWords,
+        netPayable: item.isInsuranceOnly ? 0 : (item.payableAmount || 0),
+        netPayableInWords: item.isInsuranceOnly ? 'صفر' : netWords,
 
         insurableBase: insBase,
         taxableBase: item.taxableBase ?? 0,
@@ -8884,7 +8789,22 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         unemploymentInsurance3: empUnemp3,
         totalEmployerInsurance23: totalEmp23,
         totalInsurance30: totalIns30,
-        totalEmployerCost: item.totalPayrollCost || ((item.payableAmount || 0) + totalEmp23)
+        isInsuranceOnly: Boolean(item.isInsuranceOnly),
+        insuranceReceivableFromEmployee: computeInsuranceReceivableFromEmployee(
+          Boolean(item.isInsuranceOnly),
+          item.insuranceReceivableFromEmployee ?? totalIns30
+        ),
+        totalEmployerCost: item.isInsuranceOnly
+          ? 0
+          : (item.totalPayrollCost !== undefined && item.totalPayrollCost !== null && item.totalPayrollCost > 0
+            ? item.totalPayrollCost
+            : computeEmployerPayrollCost({
+                payableAmount: item.payableAmount || 0,
+                workerInsurance7: workerIns7,
+                payrollTax,
+                employerInsurance20: empPension20,
+                unemploymentInsurance3: empUnemp3
+              }))
       };
     };
 
@@ -9010,7 +8930,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           totalDeductions: row.totalDeductionsUser,
 
           netPayable: row.netPayableUser,
-          netPayableInWords: netWords,
+          netPayableInWords: row.isInsuranceOnly ? 'صفر' : netWords,
 
           insurableBase: row.computedInsBaseUser,
           taxableBase: row.computedTaxBaseUser,
@@ -9018,7 +8938,16 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           unemploymentInsurance3: row.calUnemploymentInsurance3,
           totalEmployerInsurance23: row.calEmployerInsurance20 + row.calUnemploymentInsurance3,
           totalInsurance30: row.totalInsurance30,
-          totalEmployerCost: row.netPayableUser + row.calWorkerInsurance7 + row.calculatedTaxUser + row.calEmployerInsurance20 + row.calUnemploymentInsurance3
+          isInsuranceOnly: Boolean(row.isInsuranceOnly),
+          insuranceReceivableFromEmployee: row.insuranceReceivableFromEmployee || 0,
+          totalEmployerCost: row.totalPayrollCost ?? computeEmployerPayrollCost({
+            isInsuranceOnly: row.isInsuranceOnly,
+            netPayableUser: row.netPayableUser,
+            workerInsurance7: row.calWorkerInsurance7,
+            payrollTax: row.calculatedTaxUser,
+            employerInsurance20: row.calEmployerInsurance20,
+            unemploymentInsurance3: row.calUnemploymentInsurance3
+          })
         };
       });
     }
@@ -9166,8 +9095,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         delayFineDeduction: 0,
         totalDeductions: ins7,
 
-        netPayable: net,
-        netPayableInWords: numberToWordsPersian(net),
+        netPayable: emp.isInsuranceOnly ? 0 : net,
+        netPayableInWords: emp.isInsuranceOnly ? 'صفر' : numberToWordsPersian(net),
 
         insurableBase: insBase,
         taxableBase: 0,
@@ -9175,7 +9104,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         unemploymentInsurance3: ins3,
         totalEmployerInsurance23: ins20 + ins3,
         totalInsurance30: ins7 + ins20 + ins3,
-        totalEmployerCost: gross + ins20 + ins3
+        isInsuranceOnly: Boolean(emp.isInsuranceOnly),
+        insuranceReceivableFromEmployee: computeInsuranceReceivableFromEmployee(
+          emp.isInsuranceOnly,
+          ins7 + ins20 + ins3
+        ),
+        totalEmployerCost: computeEmployerPayrollCost({
+          isInsuranceOnly: emp.isInsuranceOnly,
+          netPayableUser: net,
+          workerInsurance7: ins7,
+          payrollTax: 0,
+          employerInsurance20: ins20,
+          unemploymentInsurance3: ins3
+        })
       };
     });
   }, [isPayslipModalOpen, attendancePayrollCalculations.rows, activeAttendancePerfRows, monthlyRegisteredPayrollItems, isMonthLocked, personnel, personnelByCodeMap, allocMap, departmentNameMap, db.personnelContracts, db.salaryBaseRates, calcYear, calcMonth, activePeriodId]);
@@ -9684,45 +9625,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const workerPrem = isInsured ? Math.round(insBase * 0.07) : 0;
 
       const taxBase = staticTaxBase + (jobAllowanceIsTaxable ? candidateJ : 0);
-      let taxVal = 0;
-      if (isTaxCalculationEnabled && taxBase > monthlyExemption) {
-        if (yearBrackets.length > 0) {
-          let taxSum = 0;
-          yearBrackets.forEach(b => {
-            const from = Number(b.fromAmount);
-            const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-            const rate = Number(b.taxRate) / 100;
-            if (taxBase > from) {
-              const portion = Math.min(taxBase, to) - from;
-              if (portion > 0) taxSum += portion * rate;
-            }
-          });
-          taxVal = Math.round(taxSum);
-        } else {
-          let taxSum = 0;
-          const limit1 = monthlyExemption;
-          const limit2 = Math.round(monthlyExemption * 1.375);
-          const limit3 = Math.round(monthlyExemption * 2.25);
-          const limit4 = Math.round(monthlyExemption * 3.3333);
-          if (taxBase > limit1) {
-            const b1 = Math.min(taxBase, limit2) - limit1;
-            if (b1 > 0) taxSum += b1 * 0.10;
-          }
-          if (taxBase > limit2) {
-            const b2 = Math.min(taxBase, limit3) - limit2;
-            if (b2 > 0) taxSum += b2 * 0.15;
-          }
-          if (taxBase > limit3) {
-            const b3 = Math.min(taxBase, limit4) - limit3;
-            if (b3 > 0) taxSum += b3 * 0.20;
-          }
-          if (taxBase > limit4) {
-            const b4 = taxBase - limit4;
-            if (b4 > 0) taxSum += b4 * 0.30;
-          }
-          taxVal = Math.round(taxSum);
-        }
-      }
+      const taxVal = isTaxCalculationEnabled
+        ? calculateProgressivePayrollTax(taxBase, monthlyExemption, yearBrackets)
+        : 0;
 
       return Math.max(0, staticGrossWithAccruals + candidateJ - workerPrem - calSupplementaryPremium - taxVal);
     };
@@ -9920,6 +9825,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [isSubjectToEmployerPremium, setIsSubjectToEmployerPremium] = useState(true);
   const [isSubjectToUnemploymentPremium, setIsSubjectToUnemploymentPremium] = useState(true);
   const [isSubjectToWorkerPremium, setIsSubjectToWorkerPremium] = useState(true);
+  const [isInsuranceOnly, setIsInsuranceOnly] = useState(false);
 
   // ====== DOCUMENTS STATES ======
   const [hasNationalCardCopy, setHasNationalCardCopy] = useState(false);
@@ -12245,6 +12151,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setIsSubjectToEmployerPremium(true);
     setIsSubjectToUnemploymentPremium(true);
     setIsSubjectToWorkerPremium(true);
+    setIsInsuranceOnly(false);
     setGender('مرد');
     setMaritalStatus('مجرد');
     setChildrenList([]);
@@ -12396,6 +12303,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       isSubjectToEmployerPremium: isSubjectToEmployerPremium,
       isSubjectToUnemploymentPremium: isSubjectToUnemploymentPremium,
       isSubjectToWorkerPremium: isSubjectToWorkerPremium,
+      isInsuranceOnly: isInsuranceOnly,
       gender: gender,
       maritalStatus: maritalStatus,
       childrenList: childrenList,
@@ -12639,6 +12547,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setIsSubjectToEmployerPremium(emp.isSubjectToEmployerPremium !== undefined ? emp.isSubjectToEmployerPremium : true);
     setIsSubjectToUnemploymentPremium(emp.isSubjectToUnemploymentPremium !== undefined ? emp.isSubjectToUnemploymentPremium : true);
     setIsSubjectToWorkerPremium(emp.isSubjectToWorkerPremium !== undefined ? emp.isSubjectToWorkerPremium : true);
+    setIsInsuranceOnly(Boolean(emp.isInsuranceOnly));
     setGender(emp.gender || 'مرد');
     setMaritalStatus(emp.maritalStatus || (emp.isMarried ? 'متاهل' : 'مجرد'));
     setChildrenList(emp.childrenList || []);
@@ -12713,6 +12622,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       isSubjectToEmployerPremium: isSubjectToEmployerPremium,
       isSubjectToUnemploymentPremium: isSubjectToUnemploymentPremium,
       isSubjectToWorkerPremium: isSubjectToWorkerPremium,
+      isInsuranceOnly: isInsuranceOnly,
       gender: gender,
       maritalStatus: maritalStatus,
       childrenList: childrenList,
@@ -13455,11 +13365,107 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     feedback.success(`شیفت‌بندی و اطلاعات تردد ماه ${curMonthName} با موفقیت بازنشانی شد و بر اساس الگوی پایه مجدداً محاسبه گردید.`);
   };
 
+  const currentMonthEditableSignature = useMemo(() => {
+    const ov = db.payrollManualOverrides?.[manualOverrideKey];
+    const normMap = (m?: Record<string, number>) => {
+      if (!m) return '';
+      return Object.keys(m)
+        .sort()
+        .map(k => `${k}:${m[k]}`)
+        .join(',');
+    };
+    const manualSig = `${normMap(ov?.workDays)}|${normMap(ov?.insuranceDays)}|${normMap(ov?.normalMgmtDeductions)}`;
+
+    const targetY = Number(calcYear);
+    const targetM = Number(calcMonth);
+    const attParts: string[] = [];
+    (db.attendanceRecords || []).forEach(rec => {
+      if (!rec || rec.periodId !== activePeriodId || !rec.date) return;
+      const parts = toEnglishDigits(String(rec.date)).replace(/-/g, '/').split('/');
+      if (parts.length < 2) return;
+      if (parseInt(parts[0], 10) !== targetY || parseInt(parts[1], 10) !== targetM) return;
+      attParts.push(`${rec.date}:${rec.attendanceCode || rec.employeeId || ''}:${(rec.times || []).join(',')}`);
+    });
+    attParts.sort();
+
+    const rowParts = (attendancePayrollCalculations.rows || []).map((r: any) =>
+      `${r.employee?.employeeCode || ''}:${r.workedDays ?? 0}:${r.insuranceDaysCount ?? 0}:${Math.round(Number(r.netPayableUser || 0))}:${Math.round(Number(r.totalPayrollCost || 0))}:${Math.round(Number(r.totalInsurance30 || 0))}:${Math.round(Number(r.payrollTax || 0))}:${r.isInsuranceOnly ? 1 : 0}`
+    );
+    rowParts.sort();
+
+    return `${manualSig}#${attParts.join(';')}#${rowParts.join(';')}`;
+  }, [db.payrollManualOverrides, manualOverrideKey, db.attendanceRecords, activePeriodId, calcYear, calcMonth, attendancePayrollCalculations.rows]);
+
+  useEffect(() => {
+    if (!activeRegisteredPayrollPeriod) return;
+    if (!recalculatedMonths[currentMonthLockKey]) return;
+    if (!pendingUnlockBaselineRef.current[currentMonthLockKey]) return;
+    if (unlockBaselineSignatures[currentMonthLockKey]) return;
+    pendingUnlockBaselineRef.current[currentMonthLockKey] = false;
+    setUnlockBaselineSignatures(prev => ({
+      ...prev,
+      [currentMonthLockKey]: currentMonthEditableSignature
+    }));
+  }, [
+    activeRegisteredPayrollPeriod,
+    recalculatedMonths,
+    currentMonthLockKey,
+    unlockBaselineSignatures,
+    currentMonthEditableSignature
+  ]);
+
+  const hasUnsavedChangesAfterUnlock = useMemo(() => {
+    if (!activeRegisteredPayrollPeriod || isMonthLocked) return false;
+    if (explicitRecalcMonths[currentMonthLockKey]) return true;
+    const baseline = unlockBaselineSignatures[currentMonthLockKey];
+    if (!baseline) return false;
+    return baseline !== currentMonthEditableSignature;
+  }, [
+    activeRegisteredPayrollPeriod,
+    isMonthLocked,
+    explicitRecalcMonths,
+    unlockBaselineSignatures,
+    currentMonthLockKey,
+    currentMonthEditableSignature
+  ]);
+
+  const clearUnlockTrackingForKey = (lockKey: string) => {
+    delete pendingUnlockBaselineRef.current[lockKey];
+    setUnlockBaselineSignatures(prev => {
+      if (!(lockKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[lockKey];
+      return next;
+    });
+    setExplicitRecalcMonths(prev => {
+      if (!(lockKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[lockKey];
+      return next;
+    });
+  };
+
+  const doRelockDocumentOnly = () => {
+    clearUnlockTrackingForKey(currentMonthLockKey);
+    setRecalculatedMonths(prev => {
+      const next = { ...prev };
+      delete next[currentMonthLockKey];
+      return next;
+    });
+    feedback.success(`سند حقوق ماه ${curMonthName} بدون تغییر و بدون بازمحاسبه مجدداً قفل شد.`);
+  };
+
   const handleRecalculatePayrollOnly = () => {
     askConfirm(
       'محاسبه مجدد کارکرد و حقوق و دستمزد',
       `آیا می‌خواهید محاسبات کارکرد، حقوق و دستمزد ماه «${curMonthName} ${toPersianDigits(calcYear)}» بر اساس جدیدترین ترددها و فرمول‌های قانونی مجدداً محاسبه شود؟ (شیفت‌بندی‌ها و تنظیمات شیفت دست‌نخورده باقی خواهند ماند)`,
       () => {
+        if (activeRegisteredPayrollPeriod) {
+          setExplicitRecalcMonths(prev => ({
+            ...prev,
+            [currentMonthLockKey]: true
+          }));
+        }
         setRecalculatedMonths(prev => ({
           ...prev,
           [currentMonthLockKey]: true
@@ -13470,17 +13476,37 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   };
 
   const handleUnlockDocumentOnly = () => {
-    askConfirm(
-      'بازگشایی سند حقوق ماه',
-      `آیا می‌خواهید قفل سند حقوق ماه «${curMonthName} ${toPersianDigits(calcYear)}» را بدون تغییر اطلاعات، ترددها و شیفت‌بندی‌ها باز کنید؟ (جهت امکان ویرایش دستی مقادیر)`,
-      () => {
-        setRecalculatedMonths(prev => ({
-          ...prev,
-          [currentMonthLockKey]: true
-        }));
-        feedback.success(`قفل سند حقوق ماه ${curMonthName} با موفقیت باز شد. اطلاعات حقوق، دستمزد، ترددها و شیفت‌ها دست‌نخورده باقی ماندند و اکنون می‌توانید مقادیر دلخواه را اصلاح نمایید.`);
-      }
-    );
+    if (isPeriodLocked) {
+      feedback.info('دوره مالی قفل است و امکان بازگشایی سند ماه وجود ندارد.');
+      return;
+    }
+    clearUnlockTrackingForKey(currentMonthLockKey);
+    pendingUnlockBaselineRef.current[currentMonthLockKey] = true;
+    setRecalculatedMonths(prev => ({
+      ...prev,
+      [currentMonthLockKey]: true
+    }));
+    feedback.success(`قفل سند حقوق ماه ${curMonthName} بدون بازمحاسبه و بدون تغییر مقادیر باز شد. در صورت عدم تغییر می‌توانید هر زمان بدون ذخیره مجدداً قفل کنید.`);
+  };
+
+  const handleRelockDocumentOnly = () => {
+    if (!activeRegisteredPayrollPeriod) return;
+    if (hasUnsavedChangesAfterUnlock) {
+      setConfirmModal({
+        title: 'تغییرات ذخیره‌نشده وجود دارد',
+        message: `پس از بازگشایی سند حقوق ماه «${curMonthName} ${toPersianDigits(calcYear)}» تغییراتی اعمال شده است که هنوز در لیست حقوق ذخیره نشده‌اند. برای ثبت تغییرات گزینه «ذخیره و قفل سند» را انتخاب کنید. در صورت قفل کردن بدون ذخیره، سند قبلی بدون تغییر حفظ می‌شود.`,
+        confirmLabel: 'ذخیره تغییرات و قفل سند',
+        onConfirm: () => {
+          handleRegisterMonthlyPayroll(calcMonth, calcYear);
+        },
+        secondaryLabel: 'قفل بدون ذخیره',
+        onSecondary: () => {
+          doRelockDocumentOnly();
+        }
+      });
+      return;
+    }
+    doRelockDocumentOnly();
   };
 
   // ==========================================
@@ -13489,7 +13515,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const handleRegisterMonthlyPayroll = (
     targetMonth: number = calcMonth,
     targetYear: number = calcYear,
-    options?: { silent?: boolean }
+    options?: {
+      silent?: boolean;
+      skipInsuranceOnlyCheck?: boolean;
+      forceInsuranceOnlyEmpIds?: Set<string>;
+    }
   ) => {
     const monthName = PERSIAN_MONTHS_NAMES[targetMonth - 1] || `ماه ${targetMonth}`;
     const targetPeriodExists = (db.payrollPeriods || []).some(
@@ -13498,9 +13528,49 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const targetLockKey = `${targetYear}-${targetMonth}`;
     if (targetPeriodExists && !recalculatedMonths[targetLockKey]) {
       if (!options?.silent) {
-        feedback.info(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت اصلاح یا ثبت مجدد ابتدا دکمه «بازگشایی قفل و محاسبه مجدد حقوق» را بزنید.`);
+        feedback.info(`سند حقوق ماه «${monthName} ${toPersianDigits(targetYear)}» قفل شده است. جهت اصلاح یا ثبت مجدد ابتدا دکمه «بازگشایی قفل سند» را بزنید.`);
       }
       return;
+    }
+
+    // Pre-lock check: prompt if any employee has insurance days > 0 and worked days <= 0 without `isInsuranceOnly` marked
+    if (!options?.silent && !options?.skipInsuranceOnlyCheck) {
+      const checkRows = attendancePayrollCalculations.rows || [];
+      const unmarkedInsOnlyRows = checkRows.filter((r: any) => {
+        const wDays = Number(r.userWorkDaysCount !== undefined ? r.userWorkDaysCount : r.daysWorkedCount) || 0;
+        const insDays = Number(r.userInsuranceDaysCount !== undefined ? r.userInsuranceDaysCount : r.daysWorkedCount) || 0;
+        return insDays > 0 && wDays <= 0 && !r.isInsuranceOnly;
+      });
+      if (unmarkedInsOnlyRows.length > 0) {
+        const previewNames = unmarkedInsOnlyRows
+          .slice(0, 6)
+          .map((r: any) => r.employee?.fullName || `${r.employee?.firstName || ''} ${r.employee?.lastName || ''}`.trim() || r.employee?.employeeCode)
+          .join('، ');
+        const moreSuffix = unmarkedInsOnlyRows.length > 6
+          ? ` و ${toPersianDigits(unmarkedInsOnlyRows.length - 6)} نفر دیگر`
+          : '';
+        setConfirmModal({
+          title: 'بررسی وضعیت «صرفاً بیمه» پیش از قفل سند',
+          message: `${toPersianDigits(unmarkedInsOnlyRows.length)} نفر از پرسنل (${previewNames}${moreSuffix}) بدون کارکرد اما دارای روز بیمه هستند و گزینه «صرفاً بیمه» برای آن‌ها ثبت نشده است. آیا می‌خواهید وضعیت «صرفاً بیمه (بدون کارکرد — بازیافتی از شخص)» برای آن‌ها فعال و سپس سند قفل شود؟`,
+          confirmLabel: 'ثبت به‌عنوان صرفاً بیمه و قفل سند',
+          onConfirm: () => {
+            const ids = new Set<string>(unmarkedInsOnlyRows.map((r: any) => r.employee.id));
+            handleRegisterMonthlyPayroll(targetMonth, targetYear, {
+              ...options,
+              skipInsuranceOnlyCheck: true,
+              forceInsuranceOnlyEmpIds: ids
+            });
+          },
+          secondaryLabel: 'ادامه بدون تغییر',
+          onSecondary: () => {
+            handleRegisterMonthlyPayroll(targetMonth, targetYear, {
+              ...options,
+              skipInsuranceOnlyCheck: true
+            });
+          }
+        });
+        return;
+      }
     }
     // Finalize & synchronize month attendance records (auto-register unknown codes & link employeeId)
     const normAttCode = (val: any): string => {
@@ -13644,77 +13714,111 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     let totalCost = 0;
     let newPayrollItems: PayrollItem[] = [];
 
+    const forcedInsOnlyIds = options?.forceInsuranceOnlyEmpIds;
+    const isRowInsuranceOnlyResolved = (r: any) =>
+      Boolean(r.isInsuranceOnly) || Boolean(forcedInsOnlyIds?.has(r.employee?.id));
+
     if (rows.length > 0) {
       totalEmployees = rows.length;
-      totalNetPayable = rows.reduce((sum, r) => sum + (r.netPayableUser || 0), 0);
+      totalNetPayable = rows.reduce((sum, r) => sum + (isRowInsuranceOnlyResolved(r) ? 0 : (r.netPayableUser || 0)), 0);
       totalInsurance = rows.reduce((sum, r) => sum + (r.totalInsurance30 || 0), 0);
-      totalCost = rows.reduce((sum, r) => sum + (r.netPayableUser || 0) + (r.calEmployerInsurance20 || 0) + (r.calUnemploymentInsurance3 || 0), 0);
+      totalCost = rows.reduce((sum, r) => sum + computeEmployerPayrollCost({
+        isInsuranceOnly: isRowInsuranceOnlyResolved(r),
+        netPayableUser: r.netPayableUser,
+        workerInsurance7: r.calWorkerInsurance7,
+        payrollTax: r.calculatedTaxUser,
+        employerInsurance20: r.calEmployerInsurance20,
+        unemploymentInsurance3: r.calUnemploymentInsurance3
+      }), 0);
 
-      newPayrollItems = rows.map((r, idx) => ({
-        id: `pay-${targetYear}-${targetMonth}-${r.employee.employeeCode}-${idx}`,
-        payrollPeriodId,
-        periodId: activePeriodId,
-        employeeCode: r.employee.employeeCode,
-        month: targetMonth,
-        year: targetYear,
-        baseSalary: r.monthlyBaseSalaryCalculated !== undefined ? r.monthlyBaseSalaryCalculated : (r.contractMonthlyBaseSalary || r.employee.baseSalary || 0),
-        housingAllowance: r.computedHousingAllowance || 0,
-        foodAllowance: r.computedFoodAllowance || 0,
-        childAllowance: r.childAllowance || 0,
-        overtimeHoursAmount: r.overtimePay || 0,
-        deductionsAmount: r.totalDeductionsUser || 0,
-        employerInsurance23: (r.calEmployerInsurance20 || 0) + (r.calUnemploymentInsurance3 || 0),
-        employerPensionShare: r.calEmployerInsurance20 || 0,
-        employerUnemploymentShare: r.calUnemploymentInsurance3 || 0,
-        payableAmount: r.netPayableUser || 0,
-        totalPayrollCost: (r.netPayableUser || 0) + (r.calEmployerInsurance20 || 0) + (r.calUnemploymentInsurance3 || 0),
+      newPayrollItems = rows.map((r, idx) => {
+        const rowIsInsOnly = isRowInsuranceOnlyResolved(r);
+        const rowPayable = rowIsInsOnly ? 0 : (r.netPayableUser || 0);
+        const rowTotalIns30 = r.totalInsurance30 || 0;
+        const rowTotalCost = computeEmployerPayrollCost({
+          isInsuranceOnly: rowIsInsOnly,
+          netPayableUser: rowPayable,
+          workerInsurance7: r.calWorkerInsurance7,
+          payrollTax: r.calculatedTaxUser,
+          employerInsurance20: r.calEmployerInsurance20,
+          unemploymentInsurance3: r.calUnemploymentInsurance3
+        });
+        return {
+          id: `pay-${targetYear}-${targetMonth}-${r.employee.employeeCode}-${idx}`,
+          payrollPeriodId,
+          periodId: activePeriodId,
+          employeeCode: r.employee.employeeCode,
+          month: targetMonth,
+          year: targetYear,
+          baseSalary: r.monthlyBaseSalaryCalculated !== undefined ? r.monthlyBaseSalaryCalculated : (r.contractMonthlyBaseSalary || r.employee.baseSalary || 0),
+          housingAllowance: r.computedHousingAllowance || 0,
+          foodAllowance: r.computedFoodAllowance || 0,
+          childAllowance: r.childAllowance || 0,
+          overtimeHoursAmount: r.overtimePay || 0,
+          deductionsAmount: rowIsInsOnly ? 0 : (r.totalDeductionsUser || 0),
+          employerInsurance23: (r.calEmployerInsurance20 || 0) + (r.calUnemploymentInsurance3 || 0),
+          employerPensionShare: r.calEmployerInsurance20 || 0,
+          employerUnemploymentShare: r.calUnemploymentInsurance3 || 0,
+          payableAmount: rowPayable,
+          totalPayrollCost: rowTotalCost,
+          isInsuranceOnly: rowIsInsOnly,
+          insuranceReceivableFromEmployee: computeInsuranceReceivableFromEmployee(rowIsInsOnly, rowTotalIns30),
 
-        // Granular calculation fields for backup and reporting
-        attendanceDaysWorked: r.daysWorkedCount,
-        workDaysCount: r.userWorkDaysCount !== undefined ? r.userWorkDaysCount : r.daysWorkedCount,
-        insuranceDaysCount: r.userInsuranceDaysCount !== undefined ? r.userInsuranceDaysCount : r.daysWorkedCount,
-        dailyBaseSalary: r.contractDailyBaseSalary || 0,
-        dailyInsuranceSalary: r.contractDailyInsuranceSalary || 0,
-        workedHours: r.finalWorkedHours || 0,
-        workedHoursHM: r.finalWorkedHM || '',
-        overtimeHours: r.finalOtHours || 0,
-        overtimeHoursHM: r.finalOtHM || '',
-        overtimePay: r.overtimePay || 0,
-        fridayWorkHours: r.finalFridayHours || 0,
-        fridayWorkHoursHM: r.finalFridayHM || '',
-        fridayWorkPay: r.fridayWorkPay || 0,
-        holidayWorkHours: r.finalHolidayHours || 0,
-        holidayWorkHoursHM: r.finalHolidayHM || '',
-        holidayWorkPay: r.totalHolidayWorkPay || r.holidayWorkPay || 0,
-        marriageAllowance: r.marriageAllowance || 0,
-        seniorityBase: r.computedSeniorityBase || 0,
-        jobAllowance: r.computedJobAllowance || 0,
-        monthlyEidi: r.monthlyEidi || 0,
-        monthlyYearsBenefit: r.monthlyYearsBenefit || 0,
-        grossSalary: r.totalGrossWithAdditions || r.grossBaseSalaryCalculated || 0,
-        workerInsurance7: r.calWorkerInsurance7 || 0,
-        payrollTax: r.calculatedTaxUser || 0,
-        supplementaryInsurance: r.calSupplementaryPremium || 0,
-        delayFineDeduction: r.delayFineDeduction || 0,
-        normalManagementDeductionHours: r.normalMgmtDeductionHours || 0,
-        normalManagementDeductionMinutes: r.normalMgmtDeductionMinutes || 0,
-        normalManagementDeductionHM: r.normalMgmtDeductionHM || '۰:۰۰',
-        insurableBase: r.computedInsBaseUser || 0,
-        insuranceMonthlyBaseSalary: r.insuranceMonthlyBaseSalary || 0,
-        insuranceMonthlyBenefits: r.insuranceMonthlyBenefits || 0,
-        taxableBase: r.computedTaxBaseUser || 0,
-        totalInsurance30: r.totalInsurance30 || 0,
-        contractId: r.contractId,
-        contractStartDate: r.contractStartDate,
-        contractEndDate: r.contractEndDate,
-        contractRole: r.contractRole,
-        salaryBaseRateId: r.contractSalaryBaseRateId
-      }));
+          // Granular calculation fields for backup and reporting
+          attendanceDaysWorked: r.daysWorkedCount,
+          workDaysCount: r.userWorkDaysCount !== undefined ? r.userWorkDaysCount : r.daysWorkedCount,
+          insuranceDaysCount: r.userInsuranceDaysCount !== undefined ? r.userInsuranceDaysCount : r.daysWorkedCount,
+          dailyBaseSalary: r.contractDailyBaseSalary || 0,
+          dailyInsuranceSalary: r.contractDailyInsuranceSalary || 0,
+          workedHours: r.finalWorkedHours || 0,
+          workedHoursHM: r.finalWorkedHM || '',
+          overtimeHours: r.finalOtHours || 0,
+          overtimeHoursHM: r.finalOtHM || '',
+          overtimePay: r.overtimePay || 0,
+          fridayWorkHours: r.finalFridayHours || 0,
+          fridayWorkHoursHM: r.finalFridayHM || '',
+          fridayWorkPay: r.fridayWorkPay || 0,
+          holidayWorkHours: r.finalHolidayHours || 0,
+          holidayWorkHoursHM: r.finalHolidayHM || '',
+          holidayWorkPay: r.totalHolidayWorkPay || r.holidayWorkPay || 0,
+          marriageAllowance: r.marriageAllowance || 0,
+          seniorityBase: r.computedSeniorityBase || 0,
+          jobAllowance: r.computedJobAllowance || 0,
+          monthlyEidi: r.monthlyEidi || 0,
+          monthlyYearsBenefit: r.monthlyYearsBenefit || 0,
+          grossSalary: r.totalGrossWithAdditions || r.grossBaseSalaryCalculated || 0,
+          workerInsurance7: r.calWorkerInsurance7 || 0,
+          payrollTax: r.calculatedTaxUser || 0,
+          supplementaryInsurance: r.calSupplementaryPremium || 0,
+          delayFineDeduction: r.delayFineDeduction || 0,
+          extraInsuranceDays: r.extraInsuranceDays || 0,
+          extraInsuranceDeduction: r.extraInsuranceDeduction || 0,
+          normalManagementDeductionHours: r.normalMgmtDeductionHours || 0,
+          normalManagementDeductionMinutes: r.normalMgmtDeductionMinutes || 0,
+          normalManagementDeductionHM: r.normalMgmtDeductionHM || '۰:۰۰',
+          insurableBase: r.computedInsBaseUser || 0,
+          insuranceMonthlyBaseSalary: r.insuranceMonthlyBaseSalary || 0,
+          insuranceMonthlyBenefits: r.insuranceMonthlyBenefits || 0,
+          taxableBase: r.computedTaxBaseUser || 0,
+          totalInsurance30: rowTotalIns30,
+          contractId: r.contractId,
+          contractStartDate: r.contractStartDate,
+          contractEndDate: r.contractEndDate,
+          contractRole: r.contractRole,
+          salaryBaseRateId: r.contractSalaryBaseRateId
+        };
+      });
     } else if (activePayrollItemsForAllocation && activePayrollItemsForAllocation.length > 0) {
       totalEmployees = activePayrollItemsForAllocation.length;
-      totalNetPayable = activePayrollItemsForAllocation.reduce((sum, p) => sum + (p.payableAmount || 0), 0);
-      totalInsurance = activePayrollItemsForAllocation.reduce((sum, p) => sum + (p.employerInsurance23 || 0), 0);
-      totalCost = activePayrollItemsForAllocation.reduce((sum, p) => sum + (p.totalPayrollCost || (p.payableAmount + (p.employerInsurance23 || 0))), 0);
+      totalNetPayable = activePayrollItemsForAllocation.reduce((sum, p) => sum + (p.isInsuranceOnly ? 0 : (p.payableAmount || 0)), 0);
+      totalInsurance = activePayrollItemsForAllocation.reduce((sum, p) => sum + (p.totalInsurance30 || p.employerInsurance23 || 0), 0);
+      totalCost = activePayrollItemsForAllocation.reduce((sum, p) => sum + computeEmployerPayrollCost({
+        isInsuranceOnly: p.isInsuranceOnly,
+        payableAmount: p.payableAmount || 0,
+        workerInsurance7: p.workerInsurance7 || 0,
+        payrollTax: p.payrollTax || 0,
+        employerInsurance23: p.employerInsurance23 || 0
+      }), 0);
 
       newPayrollItems = activePayrollItemsForAllocation.map((p, idx) => ({
         ...p,
@@ -13824,14 +13928,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     );
     const updatedPayrollItems = [...otherItems, ...newPayrollItems];
 
+    const persistedPersonnelList =
+      forcedInsOnlyIds && forcedInsOnlyIds.size > 0
+        ? finalPersonnelList.map(p =>
+            p.periodId === activePeriodId && forcedInsOnlyIds.has(p.id)
+              ? { ...p, isInsuranceOnly: true }
+              : p
+          )
+        : finalPersonnelList;
+
     onUpdateDb({
       ...db,
-      personnel: finalPersonnelList,
+      personnel: persistedPersonnelList,
       attendanceRecords: updatedAttendanceRecords,
       payrollPeriods: updatedPayrollPeriods,
       payrollItems: updatedPayrollItems
     });
 
+    clearUnlockTrackingForKey(`${targetYear}-${targetMonth}`);
     setRecalculatedMonths(prev => ({
       ...prev,
       [`${targetYear}-${targetMonth}`]: false
@@ -14019,6 +14133,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       payrollItems: updatedPayrollItems
     });
 
+    clearUnlockTrackingForKey(`${targetYear}-${targetMonth}`);
     setRecalculatedMonths(prev => {
       const next = { ...prev };
       delete next[`${targetYear}-${targetMonth}`];
@@ -14026,6 +14141,95 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
 
     feedback.success(`لیست حقوق ماه ${monthName} با موفقیت حذف گردید.`);
+  };
+
+  const handleToggleEmployeeInsuranceOnly = (emp: Personnel, nextVal: boolean) => {
+    if (isMonthLocked || isPeriodLocked) return;
+    const updatedPersonnel = (db.personnel || []).map(p =>
+      p.periodId === activePeriodId && p.id === emp.id
+        ? { ...p, isInsuranceOnly: nextVal }
+        : p
+    );
+    onUpdateDb({
+      ...db,
+      personnel: updatedPersonnel
+    });
+    feedback.info(
+      nextVal
+        ? `حالت «صرفاً بیمه (بدون کارکرد — بازیافتی از شخص)» برای «${emp.fullName || emp.lastName}» فعال شد.`
+        : `حالت «صرفاً بیمه» برای «${emp.fullName || emp.lastName}» غیرفعال شد.`
+    );
+  };
+
+  const handleRepairOpenMonthsEmployerCost = async () => {
+    if (isPeriodLocked) {
+      feedback.warning('این دوره مالی قفل شده و فقط-خواندنی است.');
+      return;
+    }
+    const openPeriods = (db.payrollPeriods || []).filter(pp => {
+      if (pp.periodId !== activePeriodId) return false;
+      if (pp.status === 'بسته شده') return false;
+      const lockKey = `${pp.year}-${pp.month}`;
+      return pp.status === 'پیش‌نویس' || Boolean(recalculatedMonths[lockKey]);
+    });
+    if (openPeriods.length === 0) {
+      feedback.info('هیچ ماه بازی (پیش‌نویس یا بازگشایی‌شده) در این دوره مالی برای اصلاح یافت نشد. ماه‌های قفل‌شده دست‌نخورده باقی ماندند.');
+      return;
+    }
+    const confirmed = await feedback.confirm({
+      title: 'اصلاح بهای تمام‌شده کارفرما در ماه‌های باز',
+      message: `این عملیات بهای تمام‌شده کل کارفرما (خالص + بیمه ۷٪ + مالیات + بیمه ۲۳٪) را صرفاً برای ${toPersianDigits(openPeriods.length)} ماه بازِ دوره جاری اصلاح می‌کند و به ماه‌های قفل‌شده یا بسته‌شده هیچ دست نمی‌زند. ادامه می‌دهید؟`,
+      confirmLabel: 'اصلاح ماه‌های باز',
+      variant: 'primary'
+    });
+    if (!confirmed) return;
+
+    const openPeriodIds = new Set(openPeriods.map(pp => pp.id));
+    let updatedItemsCount = 0;
+    const costByPeriodId = new Map<string, number>();
+
+    const updatedItems = (db.payrollItems || []).map(item => {
+      if (item.periodId !== activePeriodId || !openPeriodIds.has(item.payrollPeriodId)) {
+        return item;
+      }
+      const nextCost = computeEmployerPayrollCost({
+        isInsuranceOnly: item.isInsuranceOnly,
+        payableAmount: item.payableAmount || 0,
+        workerInsurance7: item.workerInsurance7 || 0,
+        payrollTax: item.payrollTax || 0,
+        employerInsurance23: item.employerInsurance23,
+        employerInsurance20: item.employerPensionShare,
+        unemploymentInsurance3: item.employerUnemploymentShare
+      });
+      const nextReceivable = computeInsuranceReceivableFromEmployee(
+        item.isInsuranceOnly,
+        item.totalInsurance30 ?? ((item.workerInsurance7 || 0) + (item.employerInsurance23 || 0))
+      );
+      costByPeriodId.set(item.payrollPeriodId, (costByPeriodId.get(item.payrollPeriodId) || 0) + nextCost);
+      if (item.totalPayrollCost !== nextCost || (item.insuranceReceivableFromEmployee || 0) !== nextReceivable) {
+        updatedItemsCount++;
+      }
+      return {
+        ...item,
+        totalPayrollCost: nextCost,
+        insuranceReceivableFromEmployee: nextReceivable
+      };
+    });
+
+    const updatedPeriods = (db.payrollPeriods || []).map(pp => {
+      if (!openPeriodIds.has(pp.id)) return pp;
+      return {
+        ...pp,
+        totalCost: costByPeriodId.get(pp.id) ?? 0
+      };
+    });
+
+    onUpdateDb({
+      ...db,
+      payrollItems: updatedItems,
+      payrollPeriods: updatedPeriods
+    });
+    feedback.success(`بهای تمام‌شده کارفرما در ${toPersianDigits(openPeriods.length)} ماه باز (${toPersianDigits(updatedItemsCount)} ردیف) با موفقیت اصلاح شد. ماه‌های قفل‌شده دست‌نخورده باقی ماندند.`);
   };
 
 
@@ -14045,9 +14249,21 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       employeeCode: row.employee.employeeCode,
       month: calcMonth,
       year: calcYear,
-      payableAmount: row.netPayableUser || 0,
+      payableAmount: row.isInsuranceOnly ? 0 : (row.netPayableUser || 0),
+      workerInsurance7: row.calWorkerInsurance7 || 0,
+      payrollTax: row.calculatedTaxUser || 0,
       employerInsurance23: (row.calEmployerInsurance20 || 0) + (row.calUnemploymentInsurance3 || 0),
-      totalPayrollCost: (row.netPayableUser || 0) + (row.calEmployerInsurance20 || 0) + (row.calUnemploymentInsurance3 || 0)
+      totalInsurance30: row.totalInsurance30 || 0,
+      isInsuranceOnly: Boolean(row.isInsuranceOnly),
+      insuranceReceivableFromEmployee: row.insuranceReceivableFromEmployee || 0,
+      totalPayrollCost: row.totalPayrollCost ?? computeEmployerPayrollCost({
+        isInsuranceOnly: row.isInsuranceOnly,
+        netPayableUser: row.netPayableUser,
+        workerInsurance7: row.calWorkerInsurance7,
+        payrollTax: row.calculatedTaxUser,
+        employerInsurance20: row.calEmployerInsurance20,
+        unemploymentInsurance3: row.calUnemploymentInsurance3
+      })
     }));
   }, [activeTab, monthlyRegisteredPayrollItems, attendancePayrollCalculations.rows, activePeriodId, calcMonth, calcYear]);
 
@@ -14335,195 +14551,227 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   }, [activeTab, payrollSubTab, calcSubSection, isMonthLocked, monthlyRegisteredPayrollItems.length, attendancePayrollCalculations.rows]);
 
   // ==========================================
-  // 12-MONTH PAYROLL SELECTOR & REGISTRATION HEADER
+  // MONTHLY PAYROLL STATUS & ACTIONS PANEL (Step 5)
   // ==========================================
-  const renderMonthlyPayrollSelectorHeader = (sectionType?: 'shifts' | 'calc' | 'allocation' | 'attendance') => {
+  const renderMonthlyPayrollStatusPanel = () => {
     const isRegistered = !!activeRegisteredPayrollPeriod;
     const curMonthName = PERSIAN_MONTHS_NAMES[(calcMonth || 1) - 1] || `ماه ${calcMonth}`;
 
-    const effectiveSection = sectionType || (
-      payrollSubTab === 'shifts' ? 'shifts' :
-      payrollSubTab === 'attendance_records' ? 'attendance' :
-      payrollSubTab === 'excel' ? 'allocation' : 'calc'
-    );
+    const useLockedSummary = isRegistered && isMonthLocked && monthlyRegisteredPayrollItems.length > 0;
+    const summaryMetrics = useLockedSummary
+      ? monthlyRegisteredPayrollItems.reduce(
+          (acc, item) => {
+            const w7 = Number(item.workerInsurance7 || 0);
+            const e23 =
+              item.employerInsurance23 !== undefined
+                ? Number(item.employerInsurance23 || 0)
+                : Number(item.employerPensionShare || 0) + Number(item.employerUnemploymentShare || 0);
+            const ins30 = item.totalInsurance30 !== undefined ? Number(item.totalInsurance30 || 0) : w7 + e23;
+            const isInsOnly = Boolean(item.isInsuranceOnly);
+            return {
+              netPayable: acc.netPayable + (isInsOnly ? 0 : Number(item.payableAmount || 0)),
+              workerIns7: acc.workerIns7 + w7,
+              employerIns23: acc.employerIns23 + e23,
+              totalIns30: acc.totalIns30 + ins30,
+              payrollTax: acc.payrollTax + (isInsOnly ? 0 : Number(item.payrollTax || 0)),
+              insOnlyReceivable:
+                acc.insOnlyReceivable +
+                (isInsOnly ? Number(item.insuranceReceivableFromEmployee ?? ins30) : 0),
+              totalCost: acc.totalCost + Number(item.totalPayrollCost || 0),
+              insOnlyCount: acc.insOnlyCount + (isInsOnly ? 1 : 0),
+            };
+          },
+          {
+            netPayable: 0,
+            workerIns7: 0,
+            employerIns23: 0,
+            totalIns30: 0,
+            payrollTax: 0,
+            insOnlyReceivable: 0,
+            totalCost: 0,
+            insOnlyCount: 0,
+          }
+        )
+      : (attendancePayrollCalculations.rows || []).reduce(
+          (acc, r: any) => {
+            const w7 = Number(r.calWorkerInsurance7 || 0);
+            const e23 = Number(r.calEmployerInsurance20 || 0) + Number(r.calUnemploymentInsurance3 || 0);
+            const ins30 = Number(r.totalInsurance30 || w7 + e23);
+            const isInsOnly = Boolean(r.isInsuranceOnly);
+            return {
+              netPayable: acc.netPayable + (isInsOnly ? 0 : Number(r.netPayableUser || 0)),
+              workerIns7: acc.workerIns7 + w7,
+              employerIns23: acc.employerIns23 + e23,
+              totalIns30: acc.totalIns30 + ins30,
+              payrollTax: acc.payrollTax + (isInsOnly ? 0 : Number(r.calculatedTaxUser || 0)),
+              insOnlyReceivable: acc.insOnlyReceivable + (isInsOnly ? ins30 : 0),
+              totalCost:
+                acc.totalCost +
+                computeEmployerPayrollCost({
+                  isInsuranceOnly: isInsOnly,
+                  netPayableUser: r.netPayableUser,
+                  workerInsurance7: w7,
+                  payrollTax: r.calculatedTaxUser,
+                  employerInsurance20: r.calEmployerInsurance20,
+                  unemploymentInsurance3: r.calUnemploymentInsurance3,
+                }),
+              insOnlyCount: acc.insOnlyCount + (isInsOnly ? 1 : 0),
+            };
+          },
+          {
+            netPayable: 0,
+            workerIns7: 0,
+            employerIns23: 0,
+            totalIns30: 0,
+            payrollTax: 0,
+            insOnlyReceivable: 0,
+            totalCost: 0,
+            insOnlyCount: 0,
+          }
+        );
 
-    const subTabContext = effectiveSection === 'shifts'
-      ? {
-          title: `انتخاب ماه و شیفت‌بندی پرسنل - ماه ${curMonthName} ${toPersianDigits(calcYear)}`,
-          desc: `ماه کاری را انتخاب کنید تا شیفت‌بندی، پرسنل مجاز (حتی پرسنلی که در ماه‌های بعد ترک کار کرده‌اند) و جانشینی‌ها به صورت کاملاً مستقل برای همین ماه ثبت و مدیریت شوند.`,
-          iconColor: 'bg-rose-500/10 text-rose-400'
-        }
-      : effectiveSection === 'attendance'
-      ? {
-          title: `انتخاب ماه و مدیریت ترددهای پرسنل - ماه ${curMonthName} ${toPersianDigits(calcYear)}`,
-          desc: `ماه کاری را انتخاب کنید تا فایل تردد مختص این ماه را بارگذاری نموده و اطلاعات حضور و غیاب پرسنل همان ماه نمایش داده شود. در صورت تمایل می‌توانید لیست حقوق این ماه را ثبت و نهایی فرمایید.`,
-          iconColor: 'bg-indigo-500/10 text-indigo-400'
-        }
-      : effectiveSection === 'allocation'
-      ? {
-          title: `انتخاب ماه و تسهیم هزینه حقوق کارگاه - ماه ${curMonthName} ${toPersianDigits(calcYear)}`,
-          desc: `ماه کاری را انتخاب کنید تا هزینه‌های پرسنلی و فیش‌های همان ماه بر دپارتمان‌ها و بهای تمام‌شده (COGS) تسهیم و ثبت نهایی شود.`,
-          iconColor: 'bg-emerald-500/10 text-emerald-400'
-        }
-      : {
-          title: `انتخاب ماه و ثبت لیست حقوق - ماه ${curMonthName} ${toPersianDigits(calcYear)}`,
-          desc: `ماه کاری را انتخاب کنید تا محاسبات کارکرد، ترددها و فیش‌های حقوقی آن ماه نمایش داده شده و در صورت تمایل نهایی و ثبت شود.`,
-          iconColor: 'bg-rose-500/10 text-rose-500'
-        };
+    const displayNetPayable = useLockedSummary
+      ? (activeRegisteredPayrollPeriod?.totalNetPayable ?? summaryMetrics.netPayable)
+      : summaryMetrics.netPayable;
+    const displayTotalIns30 = useLockedSummary
+      ? (summaryMetrics.totalIns30 > 0 ? summaryMetrics.totalIns30 : (activeRegisteredPayrollPeriod?.totalInsurance || 0))
+      : summaryMetrics.totalIns30;
+    const displayTotalCost = useLockedSummary
+      ? (activeRegisteredPayrollPeriod?.totalCost ?? summaryMetrics.totalCost)
+      : summaryMetrics.totalCost;
+
+    const statusBadgeClass = !isRegistered
+      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+      : isMonthLocked
+      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+      : 'bg-sky-500/15 text-sky-300 border-sky-500/35';
+
+    const statusLabel = !isRegistered
+      ? 'پیش‌نویس'
+      : isMonthLocked
+      ? 'قفل و نهایی'
+      : hasUnsavedChangesAfterUnlock
+      ? 'باز — تغییرات ذخیره‌نشده'
+      : 'باز برای ویرایش';
 
     return (
-      <div className="bg-slate-950 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4" dir="rtl">
-        {/* Top bar: Title, Year Switcher, Annual Summary */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-          <div className="flex items-center gap-3">
-            <div className={`p-2.5 rounded-2xl shrink-0 ${subTabContext.iconColor}`}>
-              <Calendar className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-black text-white flex items-center gap-2">
-                <span>{subTabContext.title}</span>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  isRegistered 
-                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' 
-                    : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                }`}>
-                  {isRegistered ? '✓ ثبت شده در دوره' : '⏳ پیش‌نویس'}
-                </span>
-              </h3>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                {subTabContext.desc}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Fiscal Year badge (locked to fiscal period, determined automatically) */}
-            <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-2xl shadow-inner" title="سال مالی بر اساس دوره فعال در مدیریت دوره‌های زمانی و مالی تعیین شده است">
-              <span className="text-[10.5px] text-slate-400 font-bold">سال مالی دوره:</span>
-              <span className="text-xs font-black text-rose-400 font-mono">
-                {toPersianDigits(calcYear)}
-              </span>
-              <span className="text-[9.5px] px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold">
-                متصل به دوره
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowYearlySummaryModal(true)}
-              className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 hover:text-white text-xs font-bold px-3 py-2 rounded-2xl transition-all cursor-pointer shadow-sm"
-              title="مشاهده کارنامه تجمیعی ۱۲ ماهه سال"
-            >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
-              <span>کارنامه ۱۲ ماهه</span>
-            </button>
-          </div>
-        </div>
-
-        {/* 12 Months Selection Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-12 gap-2">
-          {PERSIAN_MONTHS_NAMES.map((name, idx) => {
-            const monthNum = idx + 1;
-            const isSelected = calcMonth === monthNum;
-            const registeredList = registeredPeriodsByMonthMap.get(monthNum);
-
-            return (
-              <button
-                key={monthNum}
-                type="button"
-                onClick={() => setCalcMonth(monthNum)}
-                className={`p-2.5 rounded-2xl border transition-all text-right flex flex-col justify-between gap-1.5 cursor-pointer relative ${
-                  isSelected
-                    ? 'bg-rose-950/50 border-rose-500 shadow-md shadow-rose-950/30 ring-2 ring-rose-500/50'
-                    : registeredList
-                      ? 'bg-slate-900/80 border-emerald-500/30 hover:border-emerald-500/60 hover:bg-slate-900'
-                      : 'bg-slate-900/40 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
+      <div className="space-y-3" dir="rtl">
+        <div
+          className={`rounded-2xl border overflow-hidden shadow-lg bg-slate-950 transition-colors ${
+            isRegistered && isMonthLocked
+              ? 'border-emerald-500/35'
+              : hasUnsavedChangesAfterUnlock
+              ? 'border-amber-500/50'
+              : 'border-slate-800'
+          }`}
+        >
+          {/* Row 1: Identity + Status + Primary Actions */}
+          <div className="p-4 sm:px-5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                  !isRegistered
+                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/25'
+                    : isMonthLocked
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+                    : 'bg-sky-500/10 text-sky-400 border-sky-500/25'
                 }`}
               >
-                <div className="flex items-center justify-between w-full">
-                  <span className={`text-[10px] font-mono font-bold ${isSelected ? 'text-rose-400' : 'text-slate-500'}`}>
-                    {toPersianDigits(monthNum)}
+                {!isRegistered ? (
+                  <Clock className="h-5 w-5" />
+                ) : isMonthLocked ? (
+                  <Lock className="h-5 w-5" />
+                ) : (
+                  <Unlock className="h-5 w-5" />
+                )}
+              </div>
+
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h4 className="text-sm font-black text-white">
+                    وضعیت سند حقوق {curMonthName} {toPersianDigits(calcYear)}
+                  </h4>
+                  <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${statusBadgeClass}`}>
+                    {statusLabel}
                   </span>
-                  {registeredList ? (
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-xs shadow-emerald-500/50" title="ثبت شده"></span>
-                  ) : (
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-700"></span>
+                  {summaryMetrics.insOnlyCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-[10.5px] font-bold px-2 py-0.5 rounded-full border border-cyan-500/35 bg-cyan-500/10 text-cyan-300">
+                      {toPersianDigits(summaryMetrics.insOnlyCount)} نفر صرفاً بیمه
+                    </span>
                   )}
                 </div>
-
-                <div className="space-y-0.5">
-                  <div className={`text-xs font-black truncate ${isSelected ? 'text-white' : 'text-slate-200'}`}>
-                    {name}
-                  </div>
-
-                  {registeredList ? (
-                    <div className="text-[9.5px] text-emerald-400 font-bold truncate">
-                      ✓ {toPersianDigits(registeredList.totalEmployees || 0)} پرسنل
-                    </div>
+                <p className="text-[11px] text-slate-400 flex items-center gap-2 flex-wrap">
+                  {isRegistered && activeRegisteredPayrollPeriod?.registeredAt ? (
+                    <span>
+                      آخرین ثبت: <span className="font-mono text-slate-300">{toPersianDigits(new Date(activeRegisteredPayrollPeriod.registeredAt).toLocaleDateString('fa-IR'))}</span>
+                    </span>
                   ) : (
-                    <div className="text-[9.5px] text-slate-500 font-medium">
-                      پیش‌نویس
-                    </div>
+                    <span>پیش‌نویس محاسبه‌شده — هنوز در دوره ثبت نهایی نشده است</span>
                   )}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Selected Month Status & Action Banner */}
-        <div className={`rounded-3xl p-5 border transition-all shadow-lg ${
-          isRegistered
-            ? 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-500/40 border-r-4 border-r-emerald-600 dark:border-r-emerald-500'
-            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-        }`} dir="rtl">
-          <div className="space-y-4">
-            {/* Top Info Header */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800/80">
-              <div className="flex items-start sm:items-center gap-3.5">
-                <div className={`p-3 rounded-2xl shrink-0 mt-0.5 sm:mt-0 shadow-md ${
-                  isRegistered ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                }`}>
-                  {isRegistered ? <CheckCircle className="h-6 w-6" /> : <Clock className="h-6 w-6" />}
-                </div>
-
-                <div className="space-y-1.5 text-right">
-                  <div className="flex items-center gap-2.5 flex-wrap">
-                    <span className="text-sm font-black text-white tracking-wide">
-                      وضعیت حقوق ماه {curMonthName} {toPersianDigits(calcYear)}
-                    </span>
-                    <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                      isRegistered
-                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 font-black shadow-xs'
-                        : 'bg-amber-500/20 text-amber-300 border-amber-500/40 font-bold'
-                    }`}>
-                      {isRegistered ? '✓ ثبت شده و رسمی در سامانه دوره' : 'در حال محاسبه / پیش‌نویس'}
-                    </span>
-                    {isRegistered && activeRegisteredPayrollPeriod?.registeredAt && (
-                      <span className="text-[11px] text-slate-400 font-mono">
-                        (تاریخ ثبت: {toPersianDigits(new Date(activeRegisteredPayrollPeriod.registeredAt).toLocaleDateString('fa-IR'))})
+                  {isRegistered && (
+                    <>
+                      <span className="text-slate-600">•</span>
+                      <span>
+                        {isMonthLocked
+                          ? 'بازگشایی و قفل مجدد بدون بازمحاسبه انجام می‌شود'
+                          : 'می‌توانید سند را بدون تغییر قفل کنید یا تغییرات را ذخیره نمایید'}
                       </span>
-                    )}
-                  </div>
-
-                  {isRegistered ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-1.5 pt-1 text-xs text-slate-300 font-medium">
-                      <span>فیش‌های ثبت‌شده: <strong className="text-white font-mono">{toPersianDigits(activeRegisteredPayrollPeriod.totalEmployees || 0)} نفر</strong></span>
-                      <span>خالص پرداختی: <strong className="text-emerald-400 font-mono">{toPersianDigits(formatWithCommas(activeRegisteredPayrollPeriod.totalNetPayable || 0))} ریال</strong></span>
-                      <span>بیمه ۲۳٪ کارفرما: <strong className="text-blue-400 font-mono">{toPersianDigits(formatWithCommas(activeRegisteredPayrollPeriod.totalInsurance || 0))} ریال</strong></span>
-                      <span>جمع هزینه کل کارگاه: <strong className="text-rose-400 font-mono">{toPersianDigits(formatWithCommas(activeRegisteredPayrollPeriod.totalCost || 0))} ریال</strong></span>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-400">
-                      تعداد {toPersianDigits(attendancePayrollCalculations.rows.length)} پرسنل در این ماه محاسبه شده است. مجموع خالص تخمینی: <strong className="text-white font-mono">{toPersianDigits(formatWithCommas(activeHeaderNetSum))} ریال</strong>
-                    </p>
+                    </>
                   )}
-                </div>
+                </p>
               </div>
             </div>
 
-            {/* Bottom Actions Toolbar */}
-            <div className="bg-slate-950/80 border border-slate-800/90 p-4 rounded-2xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 shadow-inner w-full">
+            {/* Primary Actions */}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isRegistered && isMonthLocked && (
+                <button
+                  type="button"
+                  disabled={isPeriodLocked}
+                  onClick={handleUnlockDocumentOnly}
+                  title="بازگشایی قفل سند بدون محاسبه مجدد یا تغییر مقادیر"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer shadow-sm"
+                >
+                  <Unlock className="h-3.5 w-3.5 shrink-0" />
+                  <span>بازگشایی قفل سند</span>
+                </button>
+              )}
+
+              {isRegistered && !isMonthLocked && (
+                <button
+                  type="button"
+                  onClick={handleRelockDocumentOnly}
+                  title="قفل کردن مجدد سند بدون بازمحاسبه یا به‌روزرسانی"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 transition-colors cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                  <span>قفل کردن سند</span>
+                </button>
+              )}
+
+              {(!isRegistered || !isMonthLocked) && (
+                <button
+                  type="button"
+                  disabled={isPeriodLocked}
+                  onClick={() => handleRegisterMonthlyPayroll(calcMonth, calcYear)}
+                  title={isRegistered ? `ذخیره تغییرات و ثبت مجدد لیست حقوق ${curMonthName}` : `ثبت و نهایی‌سازی لیست حقوق ${curMonthName}`}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold text-white transition-colors cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed ${
+                    hasUnsavedChangesAfterUnlock
+                      ? 'bg-emerald-600 hover:bg-emerald-500 ring-2 ring-emerald-400/50'
+                      : 'bg-emerald-600 hover:bg-emerald-500'
+                  }`}
+                >
+                  <CheckCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {isRegistered
+                      ? hasUnsavedChangesAfterUnlock
+                        ? 'ذخیره تغییرات در لیست حقوق'
+                        : 'به‌روزرسانی و قفل سند'
+                      : `ثبت و نهایی‌سازی ${curMonthName}`}
+                  </span>
+                </button>
+              )}
+
               {isRegistered && (
                 <button
                   type="button"
@@ -14531,11 +14779,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     setSelectedPayslipEmpCode(undefined);
                     setIsPayslipModalOpen(true);
                   }}
-                  className="w-full px-4 py-3 bg-slate-900 hover:bg-slate-800 text-rose-300 hover:text-white border border-rose-900/40 hover:border-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 shadow-sm"
                   title={`مشاهده و چاپ رسمی فیش‌های حقوق ${curMonthName}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
                 >
-                  <FileText className="h-4 w-4 text-rose-400 shrink-0" />
-                  <span>فیش‌های حقوقی ماه ({toPersianDigits(payslipCount)})</span>
+                  <FileText className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                  <span>فیش‌های حقوقی</span>
                 </button>
               )}
 
@@ -14543,98 +14791,154 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 <button
                   type="button"
                   onClick={() => setIsPayrollGlModalOpen(true)}
-                  className="w-full px-4 py-3 bg-indigo-600/90 hover:bg-indigo-500 text-white border border-indigo-400/40 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center gap-2 shadow-md"
-                  title={`پیش‌نمایش و ثبت سند حسابداری تفکیکی حقوق ماه ${curMonthName} در دفترکل`}
+                  title={`پیش‌نمایش و ثبت سند حسابداری تفکیکی حقوق ماه ${curMonthName}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors cursor-pointer shadow-sm"
                 >
-                  <BookOpen className="h-4 w-4 shrink-0" />
-                  <span>ثبت سند حسابداری تفکیکی</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={handleReevaluateMonthlyShiftScheme}
-                disabled={isMonthLocked}
-                className={`w-full px-4 py-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
-                  isMonthLocked
-                    ? 'bg-slate-900/50 text-slate-600 cursor-not-allowed border border-slate-800'
-                    : 'bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white border border-slate-700 cursor-pointer shadow-sm'
-                }`}
-                title="بازنشانی شیفت‌بندی و محاسبه مجدد اطلاعات تردد بر اساس الگوی پایه"
-              >
-                <RotateCcw className="h-4 w-4 text-amber-400 shrink-0" />
-                <span>🔄 بازنشانی شیفت‌بندی و ترددها</span>
-              </button>
-
-              {isMonthLocked && (
-                <button
-                  type="button"
-                  onClick={handleUnlockDocumentOnly}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-500 text-white shadow-md transition-all cursor-pointer animate-pulse-subtle"
-                  title="بازگشایی قفل سند حقوق بدون تغییر مقادیر یا محاسبه مجدد"
-                >
-                  <Unlock className="h-4 w-4 shrink-0" />
-                  <span>🔓 بازگشایی سند حقوق</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={isMonthLocked}
-                onClick={handleRecalculatePayrollOnly}
-                className={`w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-bold transition-all ${
-                  isMonthLocked
-                    ? 'bg-slate-900/50 text-slate-600 border border-slate-800 cursor-not-allowed'
-                    : 'bg-rose-600 hover:bg-rose-700 text-white shadow-md cursor-pointer'
-                }`}
-                title={isMonthLocked ? 'سند حقوق این ماه قفل است؛ ابتدا قفل را بازگشایی کنید' : 'محاسبه مجدد کارکرد و حقوق و دستمزد بدون تغییر در شیفت‌بندی'}
-              >
-                <RefreshCcw className="h-4 w-4 shrink-0" />
-                <span>محاسبه مجدد کارکرد و حقوق</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isMonthLocked}
-                onClick={() => handleRegisterMonthlyPayroll(calcMonth, calcYear)}
-                className={`w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-extrabold transition-all shadow-md ${
-                  isMonthLocked
-                    ? 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
-                    : isRegistered
-                    ? 'bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer'
-                    : 'bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-400 text-white shadow-emerald-600/20 animate-pulse-subtle cursor-pointer'
-                }`}
-                title={isMonthLocked ? 'سند این ماه قفل شده است؛ برای ثبت مجدد ابتدا قفل را بازگشایی کنید' : `ثبت و نهایی‌سازی لیست حقوق ماه ${curMonthName}`}
-              >
-                <CheckCircle className="h-4 w-4 shrink-0" />
-                <span>
-                  {isMonthLocked
-                    ? `🔒 سند حقوق ${curMonthName} قفل است`
-                    : isRegistered
-                    ? `به‌روزرسانی و ثبت مجدد لیست حقوق ${curMonthName}`
-                    : `ثبت و نهایی‌سازی لیست حقوق ماه ${curMonthName} در دوره`}
-                </span>
-              </button>
-
-              {isRegistered && (
-                <button
-                  type="button"
-                  disabled={isMonthLocked}
-                  onClick={() => handleDeleteMonthlyPayroll(calcMonth, calcYear)}
-                  className={`w-full px-4 py-3 border rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
-                    isMonthLocked
-                      ? 'bg-slate-900/50 text-slate-600 border-slate-800 cursor-not-allowed'
-                      : 'bg-slate-950 hover:bg-rose-950/40 text-slate-400 hover:text-rose-400 border-slate-800 hover:border-rose-900 cursor-pointer'
-                  }`}
-                  title={isMonthLocked ? 'سند حقوق این ماه قفل است؛ ابتدا قفل را بازگشایی کنید' : 'حذف کامل اطلاعات حقوق و دستمزد این ماه'}
-                >
-                  <Trash2 className="h-4 w-4 text-rose-500 shrink-0" />
-                  <span>حذف ثبت این ماه</span>
+                  <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                  <span>سند تفکیکی</span>
                 </button>
               )}
             </div>
           </div>
+
+          {/* Unsaved Changes Warning Banner */}
+          {isRegistered && !isMonthLocked && hasUnsavedChangesAfterUnlock && (
+            <div className="px-4 sm:px-5 py-2.5 bg-amber-950/35 border-t border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                <span>تغییراتی پس از بازگشایی سند اعمال شده است که هنوز ذخیره نشده‌اند؛ برای ثبت نهایی روی «ذخیره تغییرات در لیست حقوق» کلیک کنید.</span>
+              </div>
+            </div>
+          )}
+
+          {/* Row 2: Redesigned Payroll & Insurance Financial Summary Cards */}
+          <div className="p-4 sm:px-5 border-t border-slate-800/80 bg-slate-900/30">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              {/* 1. Net Payable */}
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-emerald-300/90">
+                    {isRegistered ? 'خالص پرداختی پرسنل' : 'خالص پرداختی تخمینی'}
+                  </span>
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                </div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-base sm:text-lg font-black text-emerald-300 font-mono tabular-nums tracking-tight">
+                    {toPersianDigits(formatWithCommas(displayNetPayable))}
+                  </span>
+                  <span className="text-[10.5px] font-bold text-slate-400">ریال</span>
+                </div>
+              </div>
+
+              {/* 2. Total Insurance Payable (30%) */}
+              <div className="rounded-xl border border-sky-500/25 bg-sky-950/15 p-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-sky-300/90">جمع بیمه پرداختنی (۳۰٪)</span>
+                  <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+                </div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-base sm:text-lg font-black text-sky-300 font-mono tabular-nums tracking-tight">
+                    {toPersianDigits(formatWithCommas(displayTotalIns30))}
+                  </span>
+                  <span className="text-[10.5px] font-bold text-slate-400">ریال</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-1 border-t border-sky-500/15 text-[10px] text-slate-300 font-mono tabular-nums">
+                  <span>۷٪ کارگر: {toPersianDigits(formatWithCommas(summaryMetrics.workerIns7))}</span>
+                  <span>۲۳٪ کارفرما: {toPersianDigits(formatWithCommas(summaryMetrics.employerIns23))}</span>
+                </div>
+              </div>
+
+              {/* 3. Payroll Tax (and Insurance-Only Receivable if any) */}
+              <div className="rounded-xl border border-slate-700/80 bg-slate-900/70 p-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-300">مالیات حقوق</span>
+                  <span className="w-2 h-2 rounded-full bg-violet-400 shrink-0" />
+                </div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-base sm:text-lg font-black text-slate-100 font-mono tabular-nums tracking-tight">
+                    {toPersianDigits(formatWithCommas(summaryMetrics.payrollTax))}
+                  </span>
+                  <span className="text-[10.5px] font-bold text-slate-400">ریال</span>
+                </div>
+                {summaryMetrics.insOnlyReceivable > 0 && (
+                  <div className="pt-1 border-t border-slate-800 text-[10px] text-cyan-300 font-bold font-mono tabular-nums">
+                    بازیافتی صرفاً بیمه: {toPersianDigits(formatWithCommas(summaryMetrics.insOnlyReceivable))} ریال
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Total Employer Cost */}
+              <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-rose-300/90">جمع هزینه کل کارفرما</span>
+                  <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+                </div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-base sm:text-lg font-black text-rose-300 font-mono tabular-nums tracking-tight">
+                    {toPersianDigits(formatWithCommas(displayTotalCost))}
+                  </span>
+                  <span className="text-[10.5px] font-bold text-slate-400">ریال</span>
+                </div>
+                <div className="pt-1 border-t border-rose-500/15 text-[10px] text-slate-400">
+                  خالص + بیمه ۳۰٪ + مالیات (بدون صرفاً بیمه)
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 3: Compact Maintenance Utility Strip */}
+          <div className="px-4 sm:px-5 py-2.5 border-t border-slate-800/80 bg-slate-950 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-500 font-bold ml-1">عملیات تکمیلی:</span>
+              <button
+                type="button"
+                disabled={isMonthLocked || isPeriodLocked}
+                onClick={handleRecalculatePayrollOnly}
+                title={isMonthLocked ? 'ابتدا قفل سند ماه را باز کنید' : 'محاسبه مجدد کارکرد و حقوق بدون تغییر شیفت‌بندی'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white hover:bg-slate-800/90 border border-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <RefreshCcw className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                <span>محاسبه مجدد</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isMonthLocked || isPeriodLocked}
+                onClick={handleReevaluateMonthlyShiftScheme}
+                title={isMonthLocked ? 'ابتدا قفل سند ماه را باز کنید' : 'بازنشانی شیفت‌بندی و محاسبه مجدد تردد بر اساس الگوی پایه'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white hover:bg-slate-800/90 border border-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>بازنشانی شیفت و تردد</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isPeriodLocked}
+                onClick={handleRepairOpenMonthsEmployerCost}
+                title="فقط ماه‌های باز (پیش‌نویس یا بازگشایی‌شده) را اصلاح می‌کند و به ماه‌های قفل‌شده دست نمی‌زند"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-cyan-300 hover:text-cyan-200 hover:bg-cyan-950/50 border border-cyan-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                <span>اصلاح هزینه کارفرما (ماه‌های باز)</span>
+              </button>
+            </div>
+
+            {isRegistered && (
+              <button
+                type="button"
+                disabled={isMonthLocked || isPeriodLocked}
+                onClick={() => handleDeleteMonthlyPayroll(calcMonth, calcYear)}
+                title={isMonthLocked ? 'ابتدا قفل سند ماه را باز کنید' : 'حذف کامل اطلاعات حقوق ثبت‌شده این ماه'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 border border-transparent hover:border-rose-900/50 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>حذف ثبت ماه</span>
+              </button>
+            )}
+          </div>
         </div>
+
         <PayrollDetailedGlModal
           open={isPayrollGlModalOpen}
           onClose={() => setIsPayrollGlModalOpen(false)}
@@ -14764,8 +15068,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   ];
 
   return (
-    <div className="space-y-6 animate-fadeIn pb-12 text-right font-sans payroll-management-root-wrapper" dir="rtl">
-      <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+    <div className="space-y-4 animate-fadeIn pb-12 text-right font-sans payroll-management-root-wrapper" dir="rtl">
+      <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
         <ModuleHeader
           title="نظام حقوق و دستمزد و کنترل هزینه‌ها"
           subtitle="مدیریت پرسنل، شیفت‌ها، تردد، قراردادها، محاسبه هوشمند حقوق و تسویه حساب (ایزوله در دوره مالی)"
@@ -14789,11 +15093,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           constantsSubTab={constantsSubTab}
           curMonthName={curMonthName}
           calcYear={calcYear}
+          calcMonth={calcMonth}
+          onMonthChange={setCalcMonth}
           isMonthLocked={isMonthLocked}
+          isPeriodLocked={isPeriodLocked}
+          monthRecordsCount={monthAttendanceRecordsCount}
+          shiftMismatchCount={attendanceMismatchCount}
           perfIncompleteCount={perfIncompleteCount}
+          hasRegisteredPayroll={Boolean(activeRegisteredPayrollPeriod)}
           departmentsCount={categories.length}
           personnelCategoriesCount={listPersonnelCategories.length}
-          personnelCount={personnel.length}
+          personnelCount={activePeriodPersonnelCount}
+          totalPeriodPersonnelCount={personnel.length}
+          onUnlockDocument={handleUnlockDocumentOnly}
+          onOpenYearlySummary={() => setShowYearlySummaryModal(true)}
           onNavigate={(target) => {
             setActiveTab(target.activeTab);
             if (target.payrollSubTab) setPayrollSubTab(target.payrollSubTab);
@@ -14808,6 +15121,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
       {/* Main Content Card */}
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
+      {isPeriodLocked && (
+        <div className="bg-amber-950/35 border border-amber-500/50 rounded-2xl px-4 py-3 flex items-center gap-3 text-amber-200 text-xs font-bold shadow-md">
+          <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+          <span>این دوره مالی قفل شده و فقط-خواندنی است. امکان ثبت، ویرایش یا حذف اطلاعات حقوق، تردد، تنظیمات و تسویه‌حساب وجود ندارد.</span>
+        </div>
+      )}
 
 
       {/* ================= TAB 1: EMPLOYEES ROSTER & DEPT ALLOCATION ================= */}
@@ -16163,6 +16482,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                     سهم کارگر (۷٪)
                                   </label>
                                 </div>
+                                <label className={`mt-2 flex items-center gap-2 cursor-pointer select-none font-bold px-3 py-2.5 rounded-lg border text-[11px] transition-colors ${
+                                  isInsuranceOnly
+                                    ? 'bg-cyan-950/50 border-cyan-500/60 text-cyan-200'
+                                    : 'bg-slate-950/70 border-slate-800/80 text-slate-200 hover:border-cyan-500/40'
+                                }`}>
+                                  <input
+                                    type="checkbox"
+                                    checked={isInsuranceOnly}
+                                    onChange={(e) => setIsInsuranceOnly(e.target.checked)}
+                                    className="rounded accent-cyan-500 h-4 w-4 cursor-pointer"
+                                  />
+                                  <span>صرفاً بیمه (بدون کارکرد — بازیافتی از شخص)</span>
+                                </label>
                               </div>
                             </div>
                           ) : (
@@ -16752,35 +17084,26 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
           )}
 
-          {/* Unified Period Info Banner (Shown on monthly operations, hidden on Annual Report) */}
-          {payrollSubTab !== 'annual_personnel_report' && (
-            <div className="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 text-right flex flex-col md:flex-row gap-3 items-center justify-between font-sans" dir="rtl">
-              <div className="flex flex-row items-center gap-3 flex-wrap w-full md:w-auto text-xs text-slate-300">
-                <span>
-                  دوره مالی فعال:{' '}
-                  <strong className="text-emerald-400 font-extrabold">{activePeriod?.name || activePeriodId}</strong>
-                </span>
-                <span aria-hidden="true" className="text-slate-700">·</span>
-                <span className="inline-flex items-center gap-1.5 tabular-nums">
-                  <span>بازه زمانی:</span>
-                  <strong className="text-rose-400 font-mono font-extrabold">
-                    {activePeriod?.startDate ? toPersianDigits(activePeriod.startDate) : 'ثبت نشده'}
-                  </strong>
-                  <span>تا</span>
-                  <strong className="text-rose-400 font-mono font-extrabold">
-                    {activePeriod?.endDate ? toPersianDigits(activePeriod.endDate) : 'ثبت نشده'}
-                  </strong>
-                </span>
-              </div>
-
-              <div className="text-[11px] text-slate-400 leading-normal max-w-md text-justify">
-                ۱۲ لیست حقوق مستقل برای ماه‌های دوره مالی نگهداری می‌شود؛ با انتخاب ماه در نوار زیر می‌توانید هر ماه را به‌صورت مجزا مدیریت یا قفل کنید.
-              </div>
+          {payrollSubTab === 'import_attendance' && (
+            <div className="space-y-4">
+              <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری دریافت تردد پرسنل..." />}>
+                <AttendanceForm
+                  db={db}
+                  onUpdateDb={onUpdateDb}
+                  activePeriodId={activePeriodId}
+                  isMonthLocked={isMonthLocked}
+                  isPeriodLocked={isPeriodLocked}
+                  selectedYear={calcYear}
+                  selectedMonth={calcMonth}
+                  onYearChange={setCalcYear}
+                  onMonthChange={setCalcMonth}
+                  mode="import"
+                  onNavigateStep={(step) => setPayrollSubTab(step)}
+                  onMismatchCountChange={setAttendanceMismatchCount}
+                />
+              </Suspense>
             </div>
           )}
-
-          {/* 12-Month Payroll Selector & Registration Header (Accessible on top of monthly subtabs) */}
-          {payrollSubTab !== 'annual_personnel_report' && renderMonthlyPayrollSelectorHeader()}
 
           {payrollSubTab === 'shifts' && (
             <div className="space-y-6 animate-fade-in text-slate-100 font-sans" dir="rtl">
@@ -17225,6 +17548,17 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             onChange={handleImportCapabilityMatrixFromExcel}
                           />
                         </label>
+                        <select
+                          aria-label="فیلتر دپارتمان توانمندی"
+                          value={capabilityDeptFilter}
+                          onChange={(e) => setCapabilityDeptFilter(e.target.value)}
+                          className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:ring-1 focus:ring-rose-500 cursor-pointer"
+                        >
+                          <option value="">همه دپارتمان‌ها</option>
+                          {categories.map(dept => (
+                            <option key={dept.id} value={dept.id}>{dept.name}</option>
+                          ))}
+                        </select>
                         <div className="relative w-full sm:w-40">
                           <Search className="absolute right-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
                           <input
@@ -17238,93 +17572,130 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       </div>
                     </div>
 
-                    {personnel.length === 0 ? (
-                      <div className="text-center py-6 text-slate-500 text-xs">هیچ پرونده پرسنلی برای این دوره ثبت یا بارگذاری نشده است.</div>
-                    ) : (
-                      <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/20 overflow-x-auto">
-                        <table className="w-full text-right text-xs border-collapse">
-                          <thead>
-                            <tr className="bg-slate-950 border-b border-slate-800 font-bold text-slate-300">
-                              <th className="px-3 py-2 text-right">پرسنل کارگاه</th>
-                              {productionSectionsList.map(sec => (
-                                <th key={sec.id} className="px-3 py-2 text-center text-[10.5px]">
-                                  {sec.name}
-                                </th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800 bg-slate-950/10">
-                            {personnel
-                              .filter(p => {
-                                if (!isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth))) return false;
-                                if (!capabilitySearchQuery.trim()) return true;
-                                return matchPersianString(p.fullName, capabilitySearchQuery) || matchPersianString(p.employeeCode, capabilitySearchQuery);
-                              })
-                              .map(p => {
-                                return (
-                                  <tr 
-                                    key={p.id} 
-                                    onClick={() => setSelectedCapabilityRowEmpCode(p.employeeCode)}
-                                    className={`transition-all cursor-pointer ${
-                                      selectedCapabilityRowEmpCode === p.employeeCode
-                                        ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
-                                        : 'hover:bg-slate-900/60 transition-all'
-                                    }`}
-                                  >
-                                    <td className="px-3 py-2">
-                                      <div className="font-bold text-slate-200 flex items-center gap-1.5">
-                                        <span>{p.fullName}</span>
-                                        {p.departureDate && (
-                                          <span className="text-[8.5px] bg-rose-500/15 text-rose-300 border border-rose-500/25 px-1.5 py-0.5 rounded font-bold">
-                                            ترک کار: {toPersianDigits(p.departureDate)}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="text-[9.5px] text-slate-500 font-mono">کد: {p.employeeCode} | سمت: {p.role || 'کارگر رسمی'}</div>
-                                    </td>
-                                    {productionSectionsList.map(sec => {
-                                      const caps = p.capabilities || [];
-                                      const checked = caps.includes(sec.id);
-                                      const isPrimary = checked && caps[0] === sec.id;
-                                      const isAuxiliary = checked && !isPrimary;
-
-                                      return (
-                                        <td key={sec.id} className="px-3 py-2 text-center">
+                    {(() => {
+                      const visibleSections = capabilityDeptFilter
+                        ? productionSectionsList.filter(sec => sec.departmentCategoryId === capabilityDeptFilter)
+                        : productionSectionsList;
+                      const visibleSectionIds = visibleSections.map(s => s.id);
+                      if (personnel.length === 0) {
+                        return <div className="text-center py-6 text-slate-500 text-xs">هیچ پرونده پرسنلی برای این دوره ثبت یا بارگذاری نشده است.</div>;
+                      }
+                      return (
+                        <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/20 overflow-x-auto">
+                          <table className="w-full text-right text-xs border-collapse">
+                            <thead>
+                              <tr className="bg-slate-950 border-b border-slate-800 font-bold text-slate-300">
+                                <th className="sticky right-0 z-30 bg-slate-950 px-3 py-2 text-right border-l border-slate-800 min-w-[210px]">پرسنل کارگاه</th>
+                                {visibleSections.map(sec => (
+                                  <th key={sec.id} className="px-3 py-2 text-center text-[10.5px] whitespace-nowrap">
+                                    {sec.name}
+                                  </th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800 bg-slate-950/10">
+                              {personnel
+                                .filter(p => {
+                                  if (!isEmployeeEligibleForMonth(p, Number(calcYear), Number(calcMonth))) return false;
+                                  if (!capabilitySearchQuery.trim()) return true;
+                                  return matchPersianString(p.fullName, capabilitySearchQuery) || matchPersianString(p.employeeCode, capabilitySearchQuery);
+                                })
+                                .map(p => {
+                                  const caps = getEmployeeCapabilitiesList(p);
+                                  const allDeptSelected = visibleSectionIds.length > 0 && visibleSectionIds.every(id => caps.includes(id));
+                                  return (
+                                    <tr 
+                                      key={p.id} 
+                                      onClick={() => setSelectedCapabilityRowEmpCode(p.employeeCode)}
+                                      className={`transition-all cursor-pointer ${
+                                        selectedCapabilityRowEmpCode === p.employeeCode
+                                          ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
+                                          : 'hover:bg-slate-900/60 transition-all'
+                                      }`}
+                                    >
+                                      <td className="sticky right-0 z-20 bg-slate-950 px-3 py-2 border-l border-slate-800/80 min-w-[210px]">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <div className="font-bold text-slate-200 flex items-center gap-1.5 truncate">
+                                              <span className="truncate">{p.fullName}</span>
+                                              {p.departureDate && (
+                                                <span className="text-[8.5px] bg-rose-500/15 text-rose-300 border border-rose-500/25 px-1.5 py-0.5 rounded font-bold shrink-0">
+                                                  ترک کار: {toPersianDigits(p.departureDate)}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="text-[9.5px] text-slate-500 font-mono">کد: {toPersianDigits(p.employeeCode)} | {p.role || 'کارگر رسمی'}</div>
+                                          </div>
+                                          <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                            <button
+                                              type="button"
+                                              onClick={() => setCapabilityModalEmp(p)}
+                                              className="px-2 py-1 rounded-lg text-[10px] font-bold bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 cursor-pointer whitespace-nowrap"
+                                              title="مدیریت تکی توانمندی‌ها و کپی از همکار"
+                                            >
+                                              توانمندی‌ها
+                                            </button>
+                                          </div>
+                                        </div>
+                                        {capabilityDeptFilter && visibleSectionIds.length > 0 && (
                                           <button
                                             type="button"
-                                            onClick={() => handleToggleCapability(p.employeeCode, sec.id)}
-                                            className={`inline-flex flex-col items-center justify-center p-1 px-2 rounded-xl transition-all border cursor-pointer ${
-                                              isPrimary
-                                                ? 'bg-emerald-950/20 border-emerald-500/20 hover:bg-emerald-950/40'
-                                                : isAuxiliary
-                                                ? 'bg-indigo-950/20 border-indigo-500/20 hover:bg-indigo-950/40'
-                                                : 'border-transparent hover:bg-slate-800'
-                                            }`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleSelectAllDeptCapabilities(p.employeeCode, visibleSectionIds);
+                                            }}
+                                            className="mt-1 text-[9.5px] font-bold text-rose-400 hover:underline cursor-pointer"
                                           >
-                                            {isPrimary ? (
-                                              <div className="flex flex-col items-center gap-0.5">
-                                                <CheckSquare className="h-4 w-4 text-emerald-500" />
-                                                <span className="text-[8px] font-bold text-emerald-400">اصلی</span>
-                                              </div>
-                                            ) : isAuxiliary ? (
-                                              <div className="flex flex-col items-center gap-0.5">
-                                                <Sparkles className="h-4 w-4 text-indigo-400" />
-                                                <span className="text-[8px] font-bold text-indigo-400">کمکی</span>
-                                              </div>
-                                            ) : (
-                                              <Square className="h-4 w-4 text-slate-700" />
-                                            )}
+                                            {allDeptSelected ? 'حذف همه بخش‌های این دپارتمان' : 'انتخاب همه بخش‌های این دپارتمان'}
                                           </button>
-                                        </td>
-                                      );
-                                    })}
-                                  </tr>
-                                );
-                              })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                                        )}
+                                      </td>
+                                      {visibleSections.map(sec => {
+                                        const checked = caps.includes(sec.id);
+                                        const isPrimary = checked && caps[0] === sec.id;
+                                        const isAuxiliary = checked && !isPrimary;
+
+                                        return (
+                                          <td key={sec.id} className="px-3 py-2 text-center">
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleToggleCapability(p.employeeCode, sec.id);
+                                              }}
+                                              className={`inline-flex flex-col items-center justify-center p-1 px-2 rounded-xl transition-all border cursor-pointer ${
+                                                isPrimary
+                                                  ? 'bg-emerald-950/20 border-emerald-500/20 hover:bg-emerald-950/40'
+                                                  : isAuxiliary
+                                                  ? 'bg-indigo-950/20 border-indigo-500/20 hover:bg-indigo-950/40'
+                                                  : 'border-transparent hover:bg-slate-800'
+                                              }`}
+                                            >
+                                              {isPrimary ? (
+                                                <div className="flex flex-col items-center gap-0.5">
+                                                  <CheckSquare className="h-4 w-4 text-emerald-500" />
+                                                  <span className="text-[8px] font-bold text-emerald-400">اصلی</span>
+                                                </div>
+                                              ) : isAuxiliary ? (
+                                                <div className="flex flex-col items-center gap-0.5">
+                                                  <Sparkles className="h-4 w-4 text-indigo-400" />
+                                                  <span className="text-[8px] font-bold text-indigo-400">کمکی</span>
+                                                </div>
+                                              ) : (
+                                                <Square className="h-4 w-4 text-slate-700" />
+                                              )}
+                                            </button>
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  );
+                                })}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* WEEKLY PLANNING BOARD AND LIVE ASSIGNMENT BAR */}
@@ -17971,6 +18342,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   onUpdateDb={onUpdateDb}
                   activePeriodId={activePeriodId}
                   isMonthLocked={isMonthLocked}
+                  isPeriodLocked={isPeriodLocked}
                   selectedYear={calcYear}
                   selectedMonth={calcMonth}
                   onYearChange={setCalcYear}
@@ -17978,6 +18350,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   initialActiveTab={initialAttendanceTab}
                   initialMismatchEmployeeFilter={initialAttendanceMismatchFilter}
                   initialInspectEmployeeId={initialAttendanceInspectEmployeeId}
+                  mode="edit"
+                  onNavigateStep={(step) => setPayrollSubTab(step)}
+                  onMismatchCountChange={setAttendanceMismatchCount}
                   onClearInitialNavigation={() => {
                     setInitialAttendanceTab(undefined);
                     setInitialAttendanceMismatchFilter(undefined);
@@ -18130,65 +18505,27 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           )}
 
           {payrollSubTab === 'calc_attendance' && (
-            <div className="space-y-6" dir="rtl">
-              {/* High-contrast Dark Surface Context Bar (Step 3 / Step 4) */}
-              <div className="bg-slate-950/90 border border-slate-800 rounded-2xl px-4 py-3 flex flex-col md:flex-row gap-3 items-center justify-between">
-                <div className="flex items-center gap-3 flex-wrap text-xs text-slate-300 tabular-nums">
-                  <span className="font-black text-slate-100">
-                    {calcSubSection === 'attendance_perf'
-                      ? 'گام ۳: بررسی عملکرد حضور و غیاب'
-                      : 'گام ۴: محاسبه حقوق، فیش و قفل ماه'}
-                  </span>
-                  <span aria-hidden="true" className="text-slate-700">·</span>
-                  <span>
-                    دوره فعال:{' '}
-                    <strong className="font-mono text-emerald-400">
-                      {toPersianDigits(calcYear)}/{(['فروردین','اردیبهشت','خرداد','تیر','مرداد','شهریور','مهر','آبان','آذر','دی','بهمن','اسفند'])[calcMonth - 1]}
-                    </strong>
-                  </span>
-                  <span aria-hidden="true" className="text-slate-700">·</span>
-                  <span>پرسنل فعال: <strong className="text-slate-100">{toPersianDigits(activeAttendancePerfRows.length)} نفر</strong></span>
-                  {perfIncompleteCount > 0 && (
-                    <>
-                      <span aria-hidden="true" className="text-slate-700">·</span>
-                      <span className="text-amber-300 font-bold">
-                        {toPersianDigits(perfIncompleteCount)} پرسنل با تردد ناقص
-                      </span>
-                    </>
-                  )}
-                </div>
+            <div className="space-y-5" dir="rtl">
+              {calcSubSection === 'payroll_calc' && renderMonthlyPayrollStatusPanel()}
 
-                <div className="flex items-center gap-2 shrink-0">
-                  {calcSubSection === 'attendance_perf' ? (
-                    <button
-                      type="button"
-                      onClick={() => setCalcSubSection('payroll_calc')}
-                      className="px-3.5 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      ادامه به گام ۴: محاسبه حقوق و دستمزد
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setCalcSubSection('attendance_perf')}
-                      className="px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      بازگشت به گام ۳: بررسی کارکرد
-                    </button>
-                  )}
-                </div>
-              </div>
-
-
-              {isMonthLocked && (
-                <div className="bg-amber-950/30 border border-amber-500/40 rounded-3xl p-4 flex items-center justify-between gap-3 text-amber-200 text-xs text-right" dir="rtl">
+              {isMonthLocked && calcSubSection === 'attendance_perf' && (
+                <div className="bg-amber-950/30 border border-amber-500/40 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-amber-200 text-xs text-right" dir="rtl">
                   <div className="flex items-center gap-2.5">
-                    <span className="text-lg">🔒</span>
+                    <Lock className="h-5 w-5 text-amber-400 shrink-0" />
                     <div className="space-y-0.5">
                       <p className="font-black text-amber-300">سند حقوق و عملکرد ماه «{curMonthName} {toPersianDigits(calcYear)}» قفل و نهایی شده است</p>
-                      <p className="text-[11px] text-amber-200/80">تمامی اطلاعات کارنامه عملکرد حضور و غیاب، محاسبه حقوق، شیفت‌بندی و تنظیمات بدون تغییر تثبیت شده‌اند. برای تغییر یا اصلاح ابتدا قفل ماه را از پنل وضعیت حقوق باز کنید.</p>
+                      <p className="text-[11px] text-amber-200/80">تمامی اطلاعات کارنامه عملکرد حضور و غیاب، محاسبه حقوق و شیفت‌بندی بدون تغییر تثبیت شده‌اند.</p>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    disabled={isPeriodLocked}
+                    onClick={handleUnlockDocumentOnly}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors cursor-pointer shrink-0"
+                  >
+                    <Unlock className="h-3.5 w-3.5 shrink-0" />
+                    <span>بازگشایی قفل سند</span>
+                  </button>
                 </div>
               )}
 
@@ -18612,19 +18949,6 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       >
                         <Download className="h-4 w-4 text-slate-400" /> دانلود CSV
                       </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedPayslipEmpCode(undefined);
-                          setIsPayslipModalOpen(true);
-                        }}
-                        className="text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 p-2.5 px-4 rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
-                        title="مشاهده، کنترل و چاپ فیش‌های رسمی حقوق کادر طبق استاندارد اداره کار و تامین اجتماعی"
-                      >
-                        <FileText className="h-4 w-4 text-rose-400" />
-                        <span>مشاهده و چاپ رسمی فیش‌های حقوقی ({toPersianDigits(payslipCount)})</span>
-                      </button>
                     </div>
                   </div>
 
@@ -18781,6 +19105,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                     }`}
                                   >
                                     {emp.lastName}
+                                    {item.isInsuranceOnly && (
+                                      <span
+                                        className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-900 border border-cyan-300 text-[9px] font-black"
+                                        title={`طلب بیمه ۳۰٪ بازیافتی از شخص: ${formatWithCommas(item.insuranceReceivableFromEmployee || item.totalInsurance30 || 0)} ریال`}
+                                      >
+                                        صرفاً بیمه
+                                      </span>
+                                    )}
                                     {depInfo.isDeparted && (
                                       <span
                                         className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
@@ -18847,7 +19179,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   <td className="px-2 py-3 text-center font-mono border-l">{formatWithCommas(item.supplementaryInsurance || 0)}</td>
 
                                   {/* Deductions */}
-                                  <td className="px-2 py-3 text-center font-mono border-l text-rose-700 font-bold bg-rose-50/10">{formatWithCommas(item.deductionsAmount || 0)}</td>
+                                  <td className="px-2 py-3 text-center font-mono border-l text-rose-700 font-bold bg-rose-50/10">
+                                    <div>{formatWithCommas(item.deductionsAmount || 0)}</div>
+                                    {(item.extraInsuranceDeduction || 0) > 0 && (
+                                      <div className="text-[9px] font-bold text-amber-700 mt-0.5 whitespace-nowrap">
+                                        مابه‌التفاوت بیمه ({toPersianDigits(item.extraInsuranceDays || 0)} روز): {formatWithCommas(item.extraInsuranceDeduction || 0)}
+                                      </div>
+                                    )}
+                                  </td>
 
                                   {/* Net payable */}
                                   <td className="px-2 py-3 bg-emerald-600 text-white font-mono font-black text-left text-[12px] border-l border-slate-300">
@@ -18984,6 +19323,36 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                     >
                                       ترک کار{depInfo.departureDate ? `: ${toPersianDigits(depInfo.departureDate)}` : ''}
                                     </span>
+                                  );
+                                })()}
+                                {(() => {
+                                  const rowWorkDays = Number(row.userWorkDaysCount !== undefined ? row.userWorkDaysCount : row.daysWorkedCount) || 0;
+                                  const rowInsDays = Number(row.userInsuranceDaysCount !== undefined ? row.userInsuranceDaysCount : row.daysWorkedCount) || 0;
+                                  const isEligibleForInsOnly = rowInsDays > 0 && rowWorkDays <= 0;
+                                  if (!isEligibleForInsOnly && !row.isInsuranceOnly) return null;
+                                  const canToggleInsOnly = !isMonthLocked && !isPeriodLocked;
+                                  return (
+                                    <label
+                                      onClick={(e) => e.stopPropagation()}
+                                      className={`mt-1 flex items-center gap-1 text-[9.5px] font-bold px-1.5 py-0.5 rounded border select-none w-fit ${
+                                        row.isInsuranceOnly
+                                          ? 'bg-cyan-100 border-cyan-400 text-cyan-900'
+                                          : 'bg-amber-50 border-amber-400 text-amber-900 hover:border-cyan-400'
+                                      } ${canToggleInsOnly ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
+                                      title="صرفاً بیمه (بدون کارکرد — بازیافتی ۳۰٪ از شخص)"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(row.isInsuranceOnly)}
+                                        disabled={!canToggleInsOnly}
+                                        onChange={(e) => {
+                                          if (!canToggleInsOnly) return;
+                                          handleToggleEmployeeInsuranceOnly(row.employee, e.target.checked);
+                                        }}
+                                        className="accent-cyan-600 h-3 w-3 cursor-pointer disabled:cursor-not-allowed"
+                                      />
+                                      <span>صرفاً بیمه</span>
+                                    </label>
                                   );
                                 })()}
                               </td>
@@ -19131,10 +19500,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <td className="px-2 py-3 text-center text-slate-600 font-mono border-l">{formatWithCommas(row.calSupplementaryPremium)}</td>
                               
                               {/* جمع کسورات */}
-                              <td className="px-2 py-3 text-center bg-rose-100/50 text-rose-950 font-mono font-black border-l">{(row.totalDeductionsUser > 0) ? `-${formatWithCommas(row.totalDeductionsUser)}` : '۰'}</td>
+                              <td className="px-2 py-3 text-center bg-rose-100/50 text-rose-950 font-mono font-black border-l">
+                                <div>{(row.totalDeductionsUser > 0) ? `-${formatWithCommas(row.totalDeductionsUser)}` : '۰'}</div>
+                                {(row.extraInsuranceDeduction || 0) > 0 && (
+                                  <div className="text-[9px] font-bold text-amber-800 mt-0.5 whitespace-nowrap">
+                                    مابه‌التفاوت بیمه ({toPersianDigits(row.extraInsuranceDays || 0)} روز): -{formatWithCommas(row.extraInsuranceDeduction || 0)}
+                                  </div>
+                                )}
+                              </td>
                               
                               {/* خالص پرداختی */}
-                              <td className="px-2 py-3 bg-emerald-600 text-white font-mono font-black text-left text-[12px] border-l border-slate-300">{formatWithCommas(row.netPayableUser)} <span className="text-[9px] text-emerald-100 font-bold">ریال</span></td>
+                              <td className={`px-2 py-3 font-mono font-black text-left text-[12px] border-l border-slate-300 ${row.isInsuranceOnly ? 'bg-cyan-700 text-white' : 'bg-emerald-600 text-white'}`}>
+                                <div>{formatWithCommas(row.netPayableUser)} <span className="text-[9px] text-emerald-100 font-bold">ریال</span></div>
+                                {row.isInsuranceOnly && (
+                                  <div className="text-[9px] font-bold text-cyan-100 mt-0.5">
+                                    طلب از شخص: {formatWithCommas(row.insuranceReceivableFromEmployee || row.totalInsurance30 || 0)}
+                                  </div>
+                                )}
+                              </td>
 
                               {/* عملیات و فیش رسمی */}
                               <td className="px-2 py-2 text-right bg-slate-50 whitespace-nowrap">
@@ -19352,33 +19735,6 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     </div>
                     );
                   })()}
-
-                  {/* Bottom Action Bar for Print & Export */}
-                  {(attendancePayrollCalculations.rows.length > 0 || monthlyRegisteredPayrollItems.length > 0) && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/80 p-3 px-4 rounded-2xl border border-slate-800">
-                      <span className="text-xs font-bold text-slate-300">عملیات خروجی و چاپ جدول محاسبه تفصیلی:</span>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={handlePrintDetailedSalaryTable}
-                          className="text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white p-2 px-3.5 rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
-                          title="چاپ رسمی جدول محاسبه تفصیلی حقوق و دستمزد (A4 افقی با سربرگ و امضا)"
-                        >
-                          <Printer className="h-4 w-4" />
-                          <span>چاپ جدول تفصیلی حقوق و دستمزد (A4)</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={exportSalaryCalculationsXLSX}
-                          className="text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white p-2 px-3.5 rounded-xl flex items-center gap-1.5 shadow-md shadow-emerald-950/20 cursor-pointer transition-all"
-                          title="دانلود فایل اکسل (.xlsx) تفصیلی محاسبات"
-                        >
-                          <FileSpreadsheet className="h-4 w-4" />
-                          <span>دانلود فایل Excel محاسبات (.xlsx)</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
 
                 </div>
               )}
@@ -23040,47 +23396,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             if (isKeyTaxable('baseYearsRate')) taxBase26 += seniorityBaseCalc;
                             if (isKeyTaxable('jobAllowance')) taxBase26 += candidateJ;
 
-                            let taxVal = 0;
-                            if (isTaxCalculationEnabled && taxBase26 > monthlyExemption) {
-                              if (yearBrackets.length > 0) {
-                                let taxSum = 0;
-                                yearBrackets.forEach(b => {
-                                  const from = Number(b.fromAmount);
-                                  const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-                                  const rate = Number(b.taxRate) / 100;
-                                  if (taxBase26 > from) {
-                                    const portion = Math.min(taxBase26, to) - from;
-                                    if (portion > 0) taxSum += portion * rate;
-                                  }
-                                });
-                                taxVal = Math.round(taxSum);
-                              } else {
-                                let remaining = taxBase26;
-                                let taxSum = 0;
-                                const limit1 = monthlyExemption;
-                                const limit2 = Math.round(monthlyExemption * 1.375);
-                                const limit3 = Math.round(monthlyExemption * 2.25);
-                                const limit4 = Math.round(monthlyExemption * 3.3333);
-
-                                if (remaining > limit1) {
-                                  const b1 = Math.min(remaining, limit2) - limit1;
-                                  if (b1 > 0) taxSum += b1 * 0.10;
-                                }
-                                if (remaining > limit2) {
-                                  const b2 = Math.min(remaining, limit3) - limit2;
-                                  if (b2 > 0) taxSum += b2 * 0.15;
-                                }
-                                if (remaining > limit3) {
-                                  const b3 = Math.min(remaining, limit4) - limit3;
-                                  if (b3 > 0) taxSum += b3 * 0.20;
-                                }
-                                if (remaining > limit4) {
-                                  const b4 = remaining - limit4;
-                                  if (b4 > 0) taxSum += b4 * 0.30;
-                                }
-                                taxVal = Math.round(taxSum);
-                              }
-                            }
+                            const taxVal = isTaxCalculationEnabled
+                              ? calculateProgressivePayrollTax(taxBase26, monthlyExemption, yearBrackets)
+                              : 0;
 
                             const supplementary = calSupplementaryPremium;
                             const netVal = Math.max(0, grossCalculated - bimeh7 - taxVal - supplementary);
@@ -23573,51 +23891,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     .sort((a, b) => a.fromAmount - b.fromAmount);
 
                   const isTaxCalculationEnabled = periodPayrollRules?.calculatePayrollTax || false;
-                  let calculatedTax = 0;
-
-                  if (isTaxCalculationEnabled && computedTaxBase > monthlyExemption) {
-                    if (yearBrackets.length > 0) {
-                      let tax = 0;
-                      yearBrackets.forEach(b => {
-                        const from = Number(b.fromAmount);
-                        const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-                        const rate = Number(b.taxRate) / 100;
-                        
-                        if (computedTaxBase > from) {
-                          const portion = Math.min(computedTaxBase, to) - from;
-                          if (portion > 0) {
-                            tax += portion * rate;
-                          }
-                        }
-                      });
-                      calculatedTax = Math.round(tax);
-                    } else {
-                      let remaining = computedTaxBase;
-                      let tax = 0;
-                      const limit1 = monthlyExemption;
-                      const limit2 = Math.round(monthlyExemption * 1.375);
-                      const limit3 = Math.round(monthlyExemption * 2.25);
-                      const limit4 = Math.round(monthlyExemption * 3.3333);
-
-                      if (remaining > limit1) {
-                        const b1 = Math.min(remaining, limit2) - limit1;
-                        if (b1 > 0) tax += b1 * 0.10;
-                      }
-                      if (remaining > limit2) {
-                        const b2 = Math.min(remaining, limit3) - limit2;
-                        if (b2 > 0) tax += b2 * 0.15;
-                      }
-                      if (remaining > limit3) {
-                        const b3 = Math.min(remaining, limit4) - limit3;
-                        if (b3 > 0) tax += b3 * 0.20;
-                      }
-                      if (remaining > limit4) {
-                        const b4 = remaining - limit4;
-                        if (b4 > 0) tax += b4 * 0.30;
-                      }
-                      calculatedTax = Math.round(tax);
-                    }
-                  }
+                  const calculatedTax = isTaxCalculationEnabled
+                    ? calculateProgressivePayrollTax(computedTaxBase, monthlyExemption, yearBrackets)
+                    : 0;
 
                   const grossWithoutAccruals = dispBaseSalary + calHousingAllowance + calFoodAllowance + calChildAllowance + calMarriageAllowance + calJobAllowance + calSeniorityBase;
                   const grossWithAccruals = grossWithoutAccruals + calMonthlyYears + calMonthlyEidi;
@@ -24650,19 +24926,33 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             <p className="text-zinc-300 text-xs leading-relaxed mb-6">
               {confirmModal.message}
             </p>
-            <div className="flex gap-2.5 justify-end">
+            <div className="flex flex-wrap gap-2 justify-end">
               <button
                 type="button"
                 onClick={() => setConfirmModal(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-zinc-300 text-xs rounded-xl font-bold cursor-pointer transition-all border border-slate-700"
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-zinc-300 text-xs rounded-xl font-bold cursor-pointer transition-all border border-slate-700"
               >
-                انصراف / بازگشت
+                انصراف
               </button>
+              {confirmModal.onSecondary && confirmModal.secondaryLabel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sec = confirmModal.onSecondary;
+                    setConfirmModal(null);
+                    sec?.();
+                  }}
+                  className="px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs rounded-xl font-bold cursor-pointer transition-all shadow-sm"
+                >
+                  {confirmModal.secondaryLabel}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  confirmModal.onConfirm();
+                  const fn = confirmModal.onConfirm;
                   setConfirmModal(null);
+                  fn();
                 }}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs rounded-xl font-bold cursor-pointer transition-all shadow-md"
               >
@@ -24871,49 +25161,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 .sort((a, b) => a.fromAmount - b.fromAmount);
 
               const isTaxCalculationEnabled = periodPayrollRules?.calculatePayrollTax || false;
-              if (!isTaxCalculationEnabled || computedTaxBase30 <= monthlyExemption) return 0;
-
-              if (yearBrackets.length > 0) {
-                let tax = 0;
-                yearBrackets.forEach(b => {
-                  const from = Number(b.fromAmount);
-                  const to = b.toAmount !== null && b.toAmount !== undefined && Number(b.toAmount) > 0 ? Number(b.toAmount) : Infinity;
-                  const rate = Number(b.taxRate) / 100;
-                  
-                  if (computedTaxBase30 > from) {
-                    const portion = Math.min(computedTaxBase30, to) - from;
-                    if (portion > 0) {
-                      tax += portion * rate;
-                    }
-                  }
-                });
-                return Math.round(tax);
-              } else {
-                let remaining = computedTaxBase30;
-                let tax = 0;
-                const limit1 = monthlyExemption;
-                const limit2 = Math.round(monthlyExemption * 1.375);
-                const limit3 = Math.round(monthlyExemption * 2.25);
-                const limit4 = Math.round(monthlyExemption * 3.3333);
-
-                if (remaining > limit1) {
-                  const b1 = Math.min(remaining, limit2) - limit1;
-                  if (b1 > 0) tax += b1 * 0.10;
-                }
-                if (remaining > limit2) {
-                  const b2 = Math.min(remaining, limit3) - limit2;
-                  if (b2 > 0) tax += b2 * 0.15;
-                }
-                if (remaining > limit3) {
-                  const b3 = Math.min(remaining, limit4) - limit3;
-                  if (b3 > 0) tax += b3 * 0.20;
-                }
-                if (remaining > limit4) {
-                  const b4 = remaining - limit4;
-                  if (b4 > 0) tax += b4 * 0.30;
-                }
-                return Math.round(tax);
-              }
+              if (!isTaxCalculationEnabled) return 0;
+              return calculateProgressivePayrollTax(computedTaxBase30, monthlyExemption, yearBrackets);
             })();
 
         // Calculated totals
@@ -25538,7 +25787,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         <OrgChartView
           db={db}
           activePeriodId={activePeriodId}
-          isPeriodLocked={Boolean((db.periods || []).find((p) => p.id === activePeriodId)?.isLocked)}
+          isPeriodLocked={isPeriodLocked}
           onUpdateDb={onUpdateDb}
           onOpenCopyModal={() => setShowCopyModal(true)}
         />
@@ -25548,7 +25797,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         <PersonnelAllocationBoard
           db={db}
           activePeriodId={activePeriodId}
-          isPeriodLocked={Boolean((db.periods || []).find((p) => p.id === activePeriodId)?.isLocked)}
+          isPeriodLocked={isPeriodLocked}
           onUpdateDb={onUpdateDb}
         />
       )}
@@ -25559,6 +25808,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             db={db}
             onUpdateDb={onUpdateDb}
             activePeriodId={activePeriodId}
+            isPeriodLocked={isPeriodLocked}
           />
         </Suspense>
       )}
@@ -25569,6 +25819,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             db={db}
             onUpdateDb={onUpdateDb}
             activePeriodId={activePeriodId}
+            isPeriodLocked={isPeriodLocked}
             initialEmployeeCode={settlementPreselectEmpCode}
             initialContext={settlementPreselectContext}
             unlockedMonthsMap={recalculatedMonths}
@@ -25955,6 +26206,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           />
         </Suspense>
       )}
+
+      <PersonnelCapabilityModal
+        open={Boolean(capabilityModalEmp)}
+        employee={capabilityModalEmp}
+        allEmployees={personnel}
+        departments={(db.departments || []).filter((d) => d.periodId === activePeriodId)}
+        sections={productionSectionsList}
+        capabilities={capabilityModalEmp ? getEmployeeCapabilitiesList(capabilityModalEmp) : []}
+        getEmployeeCapabilities={getEmployeeCapabilitiesList}
+        onToggleSection={handleToggleCapability}
+        onSelectAllInDept={handleSelectAllDeptCapabilities}
+        onCopyFromColleague={handleCopyCapabilitiesFromColleague}
+        onClose={() => setCapabilityModalEmp(null)}
+      />
 
     </div>
   );

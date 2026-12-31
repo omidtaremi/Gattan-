@@ -10,6 +10,8 @@ import {
   ArrowUpCircle,
   Boxes,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Plus,
   Receipt,
   Send,
@@ -34,6 +36,7 @@ import {
   approveMaintenancePurchaseByManager,
   getLowStockSpareParts,
   getPeriodMaintenanceSlice,
+  getPurchaseRequestLines,
   recordDirectMaintenancePurchase,
   submitMaintenancePurchaseForAccounting,
 } from '../../utils/maintenanceEngine';
@@ -79,6 +82,24 @@ const PR_STATUS_TONE: Record<MaintenancePurchaseRequestStatus, StatusTone> = {
   cancelled: 'neutral',
 };
 
+interface DirectPurchaseDraftLine {
+  key: string;
+  sparePartId: string;
+  quantity: string;
+  totalCost: number;
+  consumeImmediately: boolean;
+  workOrderId: string; // empty = inherit header workOrderId
+}
+
+const makeDraftLine = (key: string, sparePartId = '', consumeImmediately = false): DirectPurchaseDraftLine => ({
+  key,
+  sparePartId,
+  quantity: '1',
+  totalCost: 0,
+  consumeImmediately,
+  workOrderId: '',
+});
+
 export const SparePartsView: React.FC<SparePartsViewProps> = ({
   db,
   periodId,
@@ -120,21 +141,21 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
   const [reqUrgency, setReqUrgency] = useState<MaintenanceUrgency>('urgent');
   const [reqReason, setReqReason] = useState('');
 
-  // Direct technician purchase modal (strictly separate from Procurement_Orders)
+  // Direct technician purchase modal (Header + Lines[], strictly separate from Procurement_Orders)
   const [showDirectPurchase, setShowDirectPurchase] = useState(false);
-  const [dpPartId, setDpPartId] = useState('');
-  const [dpQty, setDpQty] = useState('1');
+  const [dpLines, setDpLines] = useState<DirectPurchaseDraftLine[]>([makeDraftLine('ln-1')]);
+  const [dpExtraAmount, setDpExtraAmount] = useState(0); // کرایه حمل / مالیات / سایر اضافات
+  const [dpDiscountAmount, setDpDiscountAmount] = useState(0); // تخفیف کل فاکتور
   const [dpSource, setDpSource] = useState<MaintenancePurchaseSource>('petty_cash');
   const [dpVendorName, setDpVendorName] = useState('');
   const [dpInvoiceNo, setDpInvoiceNo] = useState('');
   const [dpInvoiceDate, setDpInvoiceDate] = useState(getTodayJalali());
-  const [dpActualAmount, setDpActualAmount] = useState(0);
   const [dpInvoiceImageUrl, setDpInvoiceImageUrl] = useState('');
   const [dpPartPhotoUrl, setDpPartPhotoUrl] = useState('');
   const [dpWorkOrderId, setDpWorkOrderId] = useState('');
-  const [dpConsumeNow, setDpConsumeNow] = useState(false);
   const [dpSubmitForAccounting, setDpSubmitForAccounting] = useState(true);
   const [dpNotes, setDpNotes] = useState('');
+  const [expandedPrId, setExpandedPrId] = useState<string | null>(null);
 
   // Submit existing purchase for accounting modal
   const [submitAccPr, setSubmitAccPr] = useState<MaintenancePurchaseRequest | null>(null);
@@ -189,9 +210,13 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
   const filteredPRs = useMemo(() => {
     const rev = [...slice.purchaseRequests].reverse();
     if (!search.trim()) return rev;
-    return rev.filter((pr) =>
-      matchPersianString(`${pr.partName} ${pr.vendorName || ''} ${pr.invoiceNo || ''} ${pr.reason || ''}`, search)
-    );
+    return rev.filter((pr) => {
+      const linesHay = (pr.items || []).map((l) => `${l.partName} ${l.partCode || ''}`).join(' ');
+      return matchPersianString(
+        `${pr.partName} ${linesHay} ${pr.vendorName || ''} ${pr.invoiceNo || ''} ${pr.reason || ''}`,
+        search
+      );
+    });
   }, [slice.purchaseRequests, search]);
 
   const readFileAsDataUrl = (file: File | null, onDone: (url: string) => void) => {
@@ -325,34 +350,56 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
   };
 
   const openDirectPurchaseModal = (presetPartId?: string) => {
-    setDpPartId(presetPartId || slice.spareParts[0]?.id || '');
-    setDpQty('1');
+    setDpLines([makeDraftLine(`ln-${Date.now()}`, presetPartId || slice.spareParts[0]?.id || '', false)]);
+    setDpExtraAmount(0);
+    setDpDiscountAmount(0);
     setDpSource('petty_cash');
     setDpVendorName('');
     setDpInvoiceNo('');
     setDpInvoiceDate(getTodayJalali());
-    setDpActualAmount(0);
     setDpInvoiceImageUrl('');
     setDpPartPhotoUrl('');
     setDpWorkOrderId('');
-    setDpConsumeNow(false);
     setDpSubmitForAccounting(true);
     setDpNotes('');
     setShowDirectPurchase(true);
   };
 
+  const addDpLine = () => {
+    const usedIds = new Set(dpLines.map((l) => l.sparePartId));
+    const suggested = slice.spareParts.find((p) => !usedIds.has(p.id))?.id || '';
+    setDpLines((prev) => [
+      ...prev,
+      makeDraftLine(`ln-${Date.now()}-${prev.length}`, suggested, Boolean(dpWorkOrderId)),
+    ]);
+  };
+
+  const updateDpLine = (key: string, patch: Partial<DirectPurchaseDraftLine>) => {
+    setDpLines((prev) => prev.map((line) => (line.key === key ? { ...line, ...patch } : line)));
+  };
+
+  const removeDpLine = (key: string) => {
+    setDpLines((prev) => (prev.length <= 1 ? prev : prev.filter((line) => line.key !== key)));
+  };
+
   const handleSaveDirectPurchase = () => {
     if (isPeriodLocked) return;
-    if (!dpPartId) {
-      toast.warning('انتخاب قطعه یدکی الزامی است.');
+    if (dpLines.length === 0 || dpLines.some((l) => !l.sparePartId)) {
+      toast.warning('انتخاب قطعه یدکی برای تمام ردیف‌های فاکتور الزامی است.');
       return;
     }
     try {
+      const adjustmentAmount = Math.round(dpExtraAmount || 0) - Math.round(dpDiscountAmount || 0);
       const result = recordDirectMaintenancePurchase(db, {
         periodId,
-        sparePartId: dpPartId,
-        quantity: Number(dpQty),
-        actualAmount: dpActualAmount,
+        items: dpLines.map((l) => ({
+          sparePartId: l.sparePartId,
+          quantity: Number(l.quantity),
+          totalCost: Math.round(l.totalCost || 0),
+          workOrderId: l.workOrderId || undefined,
+          consumeImmediately: Boolean(l.consumeImmediately && (l.workOrderId || dpWorkOrderId)),
+        })),
+        adjustmentAmount,
         purchaseSource: dpSource,
         vendorName: dpVendorName,
         invoiceNo: dpInvoiceNo,
@@ -360,20 +407,22 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
         invoiceImageUrl: dpInvoiceImageUrl,
         partPhotoUrl: dpPartPhotoUrl,
         workOrderId: dpWorkOrderId || undefined,
-        consumeImmediately: Boolean(dpConsumeNow && dpWorkOrderId),
         submitForAccounting: dpSubmitForAccounting,
+        notes: dpNotes,
         requestedBy: actorName,
         preApprovedByManager: false,
       });
       onUpdateDatabase(result.updatedDb);
       if (result.requiresManagerApproval) {
-        toast.warning('مبلغ خرید از سقف مجاز خرید اضطراری بیشتر است و برای تأیید مدیر ارسال شد.');
-      } else if (result.outboundMovement) {
-        toast.success('خرید مستقیم ثبت شد و به‌صورت اتمیک ورود و مصرف در دستور کار انجام گرفت.');
+        toast.warning('جمع کل فاکتور از سقف مجاز خرید اضطراری بیشتر است و برای تأیید مدیر ارسال شد.');
+      } else if (result.outboundMovements.length > 0) {
+        toast.success(
+          `فاکتور خرید مستقیم (${toPersianDigits(result.inboundMovements.length)} ردیف) ثبت و مصرف فوری ردیف‌های مرتبط اعمال شد.`
+        );
       } else if (result.purchaseRequest.status === 'pending_accounting') {
         toast.success('خرید مستقیم ثبت شد و در صف بررسی مالی حسابداری قرار گرفت (بدون صدور سند خودکار).');
       } else {
-        toast.success('خرید مستقیم قطعه ثبت و موجودی انبار نت به‌روز شد.');
+        toast.success('خرید مستقیم ثبت و موجودی قطعات در انبار نت به‌روز شد.');
       }
       setShowDirectPurchase(false);
       setSubView('purchase_requests');
@@ -436,8 +485,11 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
   };
 
   const partName = (id: string) => slice.spareParts.find((p) => p.id === id)?.name || id;
+  const dpSubtotal = dpLines.reduce((sum, l) => sum + Math.max(0, Math.round(l.totalCost || 0)), 0);
+  const dpAdjustment = Math.round(dpExtraAmount || 0) - Math.round(dpDiscountAmount || 0);
+  const dpGrandTotal = Math.max(0, dpSubtotal + dpAdjustment);
   const exceedsLimit =
-    dpSource !== 'company_procurement' && dpActualAmount > DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL;
+    dpSource !== 'company_procurement' && dpGrandTotal > DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL;
 
   return (
     <div className="space-y-4">
@@ -650,79 +702,151 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
                   <tr><td colSpan={6} className="py-10 text-center text-slate-500">خرید مستقیم یا درخواست خرید قطعه‌ای ثبت نشده است.</td></tr>
                 ) : filteredPRs.map((pr) => {
                   const wo = slice.workOrders.find((w) => w.id === pr.workOrderId);
+                  const lines = getPurchaseRequestLines(pr);
+                  const isMultiLine = lines.length > 1;
+                  const isExpanded = expandedPrId === pr.id;
                   const amount = pr.actualAmount ?? Math.round((pr.requestedQty || 0) * (pr.estimatedUnitCost || 0));
                   return (
-                    <tr key={pr.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                      <td className="py-2.5 px-3 tabular-nums">
-                        <div>{toPersianDigits((pr.invoiceDate || pr.requestedAt || '').slice(0, 10))}</div>
-                        <div className="text-[10.5px] text-slate-500">{pr.requestedBy || '—'}</div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-bold text-slate-900 dark:text-slate-100">
-                          {pr.partName} <span className="font-normal text-slate-500">({toPersianDigits(pr.requestedQty)} {pr.unit || ''})</span>
-                        </div>
-                        <div className="text-[10.5px] text-slate-500 tabular-nums">
-                          {wo && onOpenWorkOrder ? (
-                            <button
-                              type="button"
-                              onClick={() => onOpenWorkOrder(wo.id)}
-                              className="text-rose-600 dark:text-rose-400 hover:underline font-bold cursor-pointer"
-                            >
-                              {toPersianDigits(wo.workOrderNumber || wo.id)}
-                            </button>
-                          ) : pr.reason || '—'}
-                          {pr.consumeImmediately && <span className="mr-1.5 text-cyan-700 dark:text-cyan-400 font-bold">· مصرف فوری</span>}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-bold">{pr.purchaseSource ? PURCHASE_SOURCE_LABELS[pr.purchaseSource] : 'درخواست ساده'}</div>
-                        <div className="text-[10.5px] text-slate-500 tabular-nums">
-                          {pr.vendorName || '—'} {pr.invoiceNo ? `· ف: ${toPersianDigits(pr.invoiceNo)}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 tabular-nums font-bold">{formatWithCommas(amount)}</td>
-                      <td className="py-2.5 px-3">
-                        <StatusText tone={PR_STATUS_TONE[pr.status] || 'neutral'}>
-                          {PURCHASE_STATUS_LABELS[pr.status] || pr.status}
-                        </StatusText>
-                        {pr.rejectionReason && (
-                          <div className="text-[10.5px] text-rose-600 dark:text-rose-400 mt-0.5">
-                            علت: {pr.rejectionReason}
+                    <React.Fragment key={pr.id}>
+                      <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                        <td className="py-2.5 px-3 tabular-nums">
+                          <div>{toPersianDigits((pr.invoiceDate || pr.requestedAt || '').slice(0, 10))}</div>
+                          <div className="text-[10.5px] text-slate-500">{pr.requestedBy || '—'}</div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                            <span>{pr.partName}</span>
+                            {isMultiLine ? (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedPrId(isExpanded ? null : pr.id)}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10.5px] font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer tabular-nums"
+                              >
+                                {toPersianDigits(lines.length)} قلم
+                                {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                              </button>
+                            ) : (
+                              <span className="font-normal text-slate-500 tabular-nums">
+                                ({toPersianDigits(pr.requestedQty)} {pr.unit || ''})
+                              </span>
+                            )}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-left">
-                        <div className="inline-flex items-center gap-1.5">
-                          {!isPeriodLocked && pr.status === 'pending_manager_approval' && canApproveManager && (
-                            <ErpButton
-                              variant="primary"
-                              size="sm"
-                              icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                              onClick={() => handleQuickManagerApprove(pr)}
-                            >
-                              تأیید مدیر
-                            </ErpButton>
+                          <div className="text-[10.5px] text-slate-500 tabular-nums">
+                            {wo && onOpenWorkOrder ? (
+                              <button
+                                type="button"
+                                onClick={() => onOpenWorkOrder(wo.id)}
+                                className="text-rose-600 dark:text-rose-400 hover:underline font-bold cursor-pointer"
+                              >
+                                {toPersianDigits(wo.workOrderNumber || wo.id)}
+                              </button>
+                            ) : pr.reason || '—'}
+                            {pr.consumeImmediately && <span className="mr-1.5 text-cyan-700 dark:text-cyan-400 font-bold">· مصرف فوری</span>}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold">{pr.purchaseSource ? PURCHASE_SOURCE_LABELS[pr.purchaseSource] : 'درخواست ساده'}</div>
+                          <div className="text-[10.5px] text-slate-500 tabular-nums">
+                            {pr.vendorName || '—'} {pr.invoiceNo ? `· ف: ${toPersianDigits(pr.invoiceNo)}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 tabular-nums font-bold">
+                          <div>{formatWithCommas(amount)}</div>
+                          {Boolean(pr.adjustmentAmount) && (
+                            <div className="text-[10px] font-normal text-slate-500">
+                              {pr.adjustmentAmount! > 0 ? `+${formatWithCommas(pr.adjustmentAmount!)} اضافات` : `${formatWithCommas(pr.adjustmentAmount!)} تخفیف`}
+                            </div>
                           )}
-                          {!isPeriodLocked && (pr.status === 'purchased' || pr.status === 'rejected') && (
-                            <ErpButton
-                              variant="secondary"
-                              size="sm"
-                              icon={<Send className="w-3.5 h-3.5" />}
-                              onClick={() => {
-                                setSubmitAccPr(pr);
-                                setAccInvoiceImg(pr.invoiceImageUrl || '');
-                                setAccPartImg(pr.partPhotoUrl || '');
-                                setAccInvoiceNo(pr.invoiceNo || '');
-                                setAccActualAmount(pr.actualAmount || 0);
-                                setAccVendorName(pr.vendorName || '');
-                              }}
-                            >
-                              ارسال به حسابداری
-                            </ErpButton>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <StatusText tone={PR_STATUS_TONE[pr.status] || 'neutral'}>
+                            {PURCHASE_STATUS_LABELS[pr.status] || pr.status}
+                          </StatusText>
+                          {pr.rejectionReason && (
+                            <div className="text-[10.5px] text-rose-600 dark:text-rose-400 mt-0.5">
+                              علت: {pr.rejectionReason}
+                            </div>
                           )}
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+                        <td className="py-2.5 px-3 text-left">
+                          <div className="inline-flex items-center gap-1.5">
+                            {!isPeriodLocked && pr.status === 'pending_manager_approval' && canApproveManager && (
+                              <ErpButton
+                                variant="primary"
+                                size="sm"
+                                icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                                onClick={() => handleQuickManagerApprove(pr)}
+                              >
+                                تأیید مدیر
+                              </ErpButton>
+                            )}
+                            {!isPeriodLocked && (pr.status === 'purchased' || pr.status === 'rejected') && (
+                              <ErpButton
+                                variant="secondary"
+                                size="sm"
+                                icon={<Send className="w-3.5 h-3.5" />}
+                                onClick={() => {
+                                  setSubmitAccPr(pr);
+                                  setAccInvoiceImg(pr.invoiceImageUrl || '');
+                                  setAccPartImg(pr.partPhotoUrl || '');
+                                  setAccInvoiceNo(pr.invoiceNo || '');
+                                  setAccActualAmount(pr.actualAmount || 0);
+                                  setAccVendorName(pr.vendorName || '');
+                                }}
+                              >
+                                ارسال به حسابداری
+                              </ErpButton>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isMultiLine && isExpanded && (
+                        <tr className="bg-slate-50/90 dark:bg-slate-950/60">
+                          <td colSpan={6} className="px-4 py-2.5">
+                            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-900">
+                              <table className="w-full text-[11px] text-right">
+                                <thead>
+                                  <tr className="bg-slate-100/80 dark:bg-slate-800/60 text-slate-600 dark:text-slate-400">
+                                    <th className="py-1.5 px-2.5 font-bold">#</th>
+                                    <th className="py-1.5 px-2.5 font-bold">قطعه یدکی</th>
+                                    <th className="py-1.5 px-2.5 font-bold">تعداد</th>
+                                    <th className="py-1.5 px-2.5 font-bold">فی واحد (ریال)</th>
+                                    <th className="py-1.5 px-2.5 font-bold">مبلغ کل ردیف (ریال)</th>
+                                    <th className="py-1.5 px-2.5 font-bold">مسیر مصرف</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                                  {lines.map((ln, idx) => {
+                                    const lnWo = slice.workOrders.find((w) => w.id === (ln.workOrderId || pr.workOrderId));
+                                    return (
+                                      <tr key={ln.id}>
+                                        <td className="py-1.5 px-2.5 text-slate-400">{toPersianDigits(idx + 1)}</td>
+                                        <td className="py-1.5 px-2.5 font-bold text-slate-800 dark:text-slate-200">
+                                          {ln.partName}
+                                          {ln.partCode && <span className="text-[10px] text-slate-400 mr-1 font-normal">({ln.partCode})</span>}
+                                        </td>
+                                        <td className="py-1.5 px-2.5">{toPersianDigits(ln.quantity)} {ln.unit || ''}</td>
+                                        <td className="py-1.5 px-2.5">{formatWithCommas(ln.unitCost)}</td>
+                                        <td className="py-1.5 px-2.5 font-bold">{formatWithCommas(ln.totalCost)}</td>
+                                        <td className="py-1.5 px-2.5">
+                                          {ln.consumeImmediately && lnWo ? (
+                                            <span className="text-cyan-700 dark:text-cyan-400 font-bold">
+                                              مصرف فوری ({toPersianDigits(lnWo.workOrderNumber || lnWo.id)})
+                                            </span>
+                                          ) : (
+                                            <span className="text-slate-500">ورود به انبار نت</span>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
@@ -845,38 +969,29 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
         </div>
       </UnifiedModal>
 
-      {/* Direct Technician Purchase Modal */}
+      {/* Direct Technician Purchase Modal (Header + Multi-Line Items) */}
       <UnifiedModal
         open={showDirectPurchase}
         onClose={() => setShowDirectPurchase(false)}
         title="ثبت خرید مستقیم فنی‌کار (جدا از سفارش کالای تدارکات)"
-        subtitle={`سقف خرید اضطراری بدون تأیید قبلی مدیر: ${formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال`}
+        subtitle={`یک فاکتور با یک یا چند ردیف قطعه · سقف خرید اضطراری: ${formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال`}
         icon={Receipt}
-        maxWidth="2xl"
+        maxWidth="3xl"
         onSave={handleSaveDirectPurchase}
-        saveLabel={exceedsLimit ? 'ثبت و ارسال برای تأیید مدیر' : 'ثبت خرید مستقیم'}
+        saveLabel={exceedsLimit ? 'ثبت و ارسال برای تأیید مدیر' : 'ثبت فاکتور خرید مستقیم'}
       >
-        <div className="space-y-3.5 text-xs">
+        <div className="space-y-4 text-xs">
           {exceedsLimit && (
             <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                مبلغ فاکتور از سقف مجاز خرید اضطراری ({formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال) بیشتر است؛ وضعیت به‌صورت خودکار «در انتظار تأیید مدیر» ثبت می‌شود و پس از تأیید، گردش انبار اعمال خواهد شد.
+                جمع کل فاکتور ({formatWithCommas(dpGrandTotal)} ریال) از سقف مجاز خرید اضطراری ({formatWithCommas(DEFAULT_EMERGENCY_PURCHASE_LIMIT_RIAL)} ریال) بیشتر است؛ حتی اگر هر ردیف جداگانه زیر سقف باشد، کل فاکتور به‌صورت «در انتظار تأیید مدیر» ثبت می‌شود و پس از تأیید، گردش انبار اعمال خواهد شد.
               </span>
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-bold mb-1">قطعه یدکی *</label>
-              <SearchableSelect
-                options={partOptions}
-                value={dpPartId}
-                onChange={setDpPartId}
-                placeholder="انتخاب قطعه یدکی..."
-                searchPlaceholder="جستجوی نام یا کد قطعه..."
-              />
-            </div>
+          {/* Invoice Header */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
             <div>
               <label className="block font-bold mb-1">منبع پرداخت *</label>
               <select
@@ -890,26 +1005,6 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
               </select>
             </div>
             <div>
-              <label className="block font-bold mb-1">تعداد / مقدار *</label>
-              <input
-                type="number"
-                min="0.1"
-                step="any"
-                value={dpQty}
-                onChange={(e) => setDpQty(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block font-bold mb-1">مبلغ کل واقعی فاکتور (ریال) *</label>
-              <RialInput
-                value={dpActualAmount}
-                onValueChange={(num) => setDpActualAmount(num)}
-                placeholder="مثلاً 4,500,000"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums font-bold"
-              />
-            </div>
-            <div>
               <label className="block font-bold mb-1">نام فروشگاه / تأمین‌کننده</label>
               <input
                 value={dpVendorName}
@@ -918,32 +1013,34 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block font-bold mb-1">شماره فاکتور</label>
-                <input
-                  value={dpInvoiceNo}
-                  onChange={(e) => setDpInvoiceNo(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-bold mb-1">تاریخ خرید</label>
-                <input
-                  value={dpInvoiceDate}
-                  onChange={(e) => setDpInvoiceDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
-                />
-              </div>
+            <div>
+              <label className="block font-bold mb-1">شماره فاکتور</label>
+              <input
+                value={dpInvoiceNo}
+                onChange={(e) => setDpInvoiceNo(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+              />
             </div>
-            <div className="sm:col-span-2">
-              <label className="block font-bold mb-1">دستور کار مرتبط (اختیاری)</label>
+            <div>
+              <label className="block font-bold mb-1">تاریخ خرید</label>
+              <input
+                value={dpInvoiceDate}
+                onChange={(e) => setDpInvoiceDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4">
+              <label className="block font-bold mb-1">دستور کار پیش‌فرض فاکتور (اختیاری)</label>
               <SearchableSelect
                 options={workOrderOptions}
                 value={dpWorkOrderId}
                 onChange={(val) => {
                   setDpWorkOrderId(val);
-                  if (!val) setDpConsumeNow(false);
+                  if (!val) {
+                    setDpLines((prev) =>
+                      prev.map((l) => (l.workOrderId ? l : { ...l, consumeImmediately: false }))
+                    );
+                  }
                 }}
                 placeholder="انتخاب دستور کار مرتبط..."
                 searchPlaceholder="جستجوی شماره یا عنوان دستور کار..."
@@ -951,19 +1048,163 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
             </div>
           </div>
 
-          <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 space-y-2">
-            <label className="flex items-center gap-2 cursor-pointer font-bold">
-              <input
-                type="checkbox"
-                disabled={!dpWorkOrderId}
-                checked={dpConsumeNow && Boolean(dpWorkOrderId)}
-                onChange={(e) => setDpConsumeNow(e.target.checked)}
-                className="accent-rose-600"
-              />
-              <span className={!dpWorkOrderId ? 'opacity-50' : ''}>
-                خرید و مصرف فوری در همین دستور کار (ثبت همزمان ورود + خروج در گردش انبار نت)
+          {/* Dynamic Invoice Lines */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-black text-slate-800 dark:text-slate-100">
+                ردیف‌های قطعات فاکتور ({toPersianDigits(dpLines.length)} قلم)
               </span>
-            </label>
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Plus className="w-3.5 h-3.5" />}
+                onClick={addDpLine}
+              >
+                افزودن ردیف قطعه
+              </ErpButton>
+            </div>
+
+            <div className="space-y-2">
+              {dpLines.map((line, idx) => {
+                const qtyNum = Number(line.quantity || 0);
+                const unitCostEst = qtyNum > 0 && line.totalCost > 0 ? Math.round(line.totalCost / qtyNum) : 0;
+                const effectiveWoId = line.workOrderId || dpWorkOrderId;
+                const selectedPart = slice.spareParts.find((p) => p.id === line.sparePartId);
+                return (
+                  <div
+                    key={line.key}
+                    className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2"
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+                      <div className="md:col-span-5">
+                        <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                          ردیف {toPersianDigits(idx + 1)} — قطعه یدکی *
+                        </label>
+                        <SearchableSelect
+                          options={partOptions}
+                          value={line.sparePartId}
+                          onChange={(val) => updateDpLine(line.key, { sparePartId: val })}
+                          placeholder="انتخاب قطعه یدکی..."
+                          searchPlaceholder="جستجوی نام یا کد قطعه..."
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                          تعداد {selectedPart?.unit ? `(${selectedPart.unit})` : ''} *
+                        </label>
+                        <input
+                          type="number"
+                          min="0.1"
+                          step="any"
+                          value={line.quantity}
+                          onChange={(e) => updateDpLine(line.key, { quantity: e.target.value })}
+                          className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                        />
+                      </div>
+                      <div className="md:col-span-4">
+                        <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                          مبلغ کل ردیف (ریال) *
+                        </label>
+                        <RialInput
+                          value={line.totalCost}
+                          onValueChange={(num) => updateDpLine(line.key, { totalCost: num })}
+                          placeholder="مثلاً 1,500,000"
+                          className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums font-bold"
+                        />
+                      </div>
+                      <div className="md:col-span-1 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={dpLines.length <= 1}
+                          onClick={() => removeDpLine(line.key)}
+                          title="حذف ردیف"
+                          className="w-9 h-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/70">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] font-bold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!effectiveWoId}
+                            checked={line.consumeImmediately && Boolean(effectiveWoId)}
+                            onChange={(e) => updateDpLine(line.key, { consumeImmediately: e.target.checked })}
+                            className="accent-rose-600"
+                          />
+                          <span className={!effectiveWoId ? 'opacity-45' : 'text-cyan-700 dark:text-cyan-400'}>
+                            مصرف فوری در دستور کار
+                          </span>
+                        </label>
+                        {slice.workOrders.some((w) => w.status !== 'cancelled') && (
+                          <select
+                            value={line.workOrderId}
+                            onChange={(e) =>
+                              updateDpLine(line.key, {
+                                workOrderId: e.target.value,
+                                consumeImmediately: e.target.value ? line.consumeImmediately : Boolean(dpWorkOrderId) && line.consumeImmediately,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[10.5px]"
+                          >
+                            <option value="">
+                              {dpWorkOrderId ? 'ارث‌بری از دستور کار سربرگ' : 'بدون دستور کار اختصاصی'}
+                            </option>
+                            {slice.workOrders
+                              .filter((w) => w.status !== 'cancelled')
+                              .map((w) => (
+                                <option key={w.id} value={w.id}>
+                                  {toPersianDigits(w.workOrderNumber || w.id)} — {w.title}
+                                </option>
+                              ))}
+                          </select>
+                        )}
+                      </div>
+                      <span className="text-[10.5px] text-slate-500 tabular-nums">
+                        {unitCostEst > 0 ? `نرخ واحد: ${formatWithCommas(unitCostEst)} ریال` : '—'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Adjustments & Grand Total Summary */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 tabular-nums">
+            <div>
+              <label className="block text-[10.5px] font-bold text-slate-500 mb-1">کرایه حمل / مالیات / اضافات (ریال)</label>
+              <RialInput
+                value={dpExtraAmount}
+                onValueChange={(num) => setDpExtraAmount(num)}
+                placeholder="۰"
+                className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="block text-[10.5px] font-bold text-slate-500 mb-1">تخفیف فاکتور (ریال)</label>
+              <RialInput
+                value={dpDiscountAmount}
+                onValueChange={(num) => setDpDiscountAmount(num)}
+                placeholder="۰"
+                className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div className={`rounded-xl border p-2.5 flex flex-col justify-center ${exceedsLimit ? 'border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'}`}>
+              <div className="flex items-center justify-between text-[10.5px] text-slate-500">
+                <span>جمع کل فاکتور</span>
+                <span>ردیف‌ها: {formatWithCommas(dpSubtotal)}</span>
+              </div>
+              <div className={`text-sm font-black mt-0.5 ${exceedsLimit ? 'text-amber-700 dark:text-amber-300' : 'text-rose-600 dark:text-rose-400'}`}>
+                {formatWithCommas(dpGrandTotal)} ریال
+              </div>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 space-y-2">
             <label className="flex items-center gap-2 cursor-pointer font-bold">
               <input
                 type="checkbox"
@@ -971,13 +1212,13 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
                 onChange={(e) => setDpSubmitForAccounting(e.target.checked)}
                 className="accent-rose-600"
               />
-              <span>ارسال همزمان برای صف بررسی مالی حسابداری (تصویر فاکتور الزامی است)</span>
+              <span>ارسال همزمان کل فاکتور به صف بررسی مالی حسابداری (تصویر فاکتور الزامی است)</span>
             </label>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2">
-              <div className="font-bold">تصویر فاکتور {dpSubmitForAccounting && !exceedsLimit ? '*' : ''}</div>
+              <div className="font-bold">تصویر فاکتور (یک‌بار برای کل فاکتور) {dpSubmitForAccounting && !exceedsLimit ? '*' : ''}</div>
               <input
                 type="file"
                 accept="image/*"
@@ -1003,7 +1244,7 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
           </div>
 
           <div>
-            <label className="block font-bold mb-1">یادداشت</label>
+            <label className="block font-bold mb-1">یادداشت فاکتور</label>
             <input
               value={dpNotes}
               onChange={(e) => setDpNotes(e.target.value)}
