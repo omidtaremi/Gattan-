@@ -16,7 +16,7 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$SdaPath,
 
-  [ValidateSet('test', 'export', 'export-ledger')]
+  [ValidateSet('test', 'export', 'export-ledger', 'export-ledger-category')]
   [string]$Mode = 'test',
 
   [string]$LastRadifSerial = '',
@@ -28,6 +28,8 @@ param(
   [string]$SyncStartDate = '',
 
   [string]$SyncEndDate = '',
+
+  [string]$CategoryFilterFile = '',
 
   [switch]$IncludeReferenceTables,
 
@@ -901,6 +903,175 @@ try {
       sanad = $ledgerSanadRows.ToArray()
       radif = $ledgerRadifRows.ToArray()
       refReadErrors = $refReadErrors
+    }
+    exit 0
+  }
+
+  if ($Mode -eq 'export-ledger-category') {
+    if (-not $CategoryFilterFile -or -not (Test-Path -LiteralPath $CategoryFilterFile)) {
+      Write-JsonResult @{
+        ok = $false
+        errorCode = 'MISSING_CATEGORY_FILTER'
+        error = 'فایل فیلتر نوع سند (CategoryFilterFile) یافت نشد.'
+      }
+      exit 0
+    }
+
+    $filterRaw = Get-Content -LiteralPath $CategoryFilterFile -Raw -Encoding UTF8
+    $filterObj = $filterRaw | ConvertFrom-Json
+    $targetCategory = [string]$filterObj.category
+    $includeEmpty = [bool]$filterObj.includeEmpty
+    $includeSet = @{}
+    $excludeSet = @{}
+    if ($filterObj.patternKeys) {
+      foreach ($pk in $filterObj.patternKeys) {
+        $pks = ([string]$pk).Trim()
+        if ($pks) { $includeSet[$pks] = $true }
+      }
+    }
+    if ($filterObj.excludePatternKeys) {
+      foreach ($pk in $filterObj.excludePatternKeys) {
+        $pks = ([string]$pk).Trim()
+        if ($pks) { $excludeSet[$pks] = $true }
+      }
+    }
+
+    $start8 = Parse-JalaliDigits8 ([string]$SyncStartDate)
+    $end8 = Parse-JalaliDigits8 ([string]$SyncEndDate)
+
+    function Normalize-RefTextLocal([string]$raw) {
+      if (-not $raw) { return '' }
+      $t = Convert-ToAsciiDigits $raw
+      $t = $t.Replace([char]0x064A, [char]0x06CC).Replace([char]0x0649, [char]0x06CC).Replace([char]0x0643, [char]0x06A9).Replace([char]0x0629, [char]0x0647)
+      $t = $t -replace '[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]', ''
+      return $t.Trim()
+    }
+
+    function Extract-RefPatternKeyLocal([string]$raw) {
+      $c = Normalize-RefTextLocal $raw
+      if (-not $c) { return '__EMPTY__' }
+      $d = $c -replace '[‐‑–—−]', '-'
+      $d = $d -replace '\s*-\s*', '-'
+      $d = $d -replace '\s*_\s*', '_'
+      $d = $d -replace '\s+', ' '
+      $d = ($d -replace '\d+', '#').Trim()
+      if (-not $d) { return '__EMPTY__' }
+      return $d
+    }
+
+    function Resolve-BuiltinRefCategoryLocal([string]$cleaned) {
+      $dash = '[-‐‑–—−ـ_/]'
+      if ($cleaned -match "(?:^|\s|$dash)ب\s*خ\s*$dash\s*(\d+)" -or $cleaned -match "(\d+)\s*$dash\s*ب\s*خ(?:$|\s|$dash)") { return 'purchase_return' }
+      if ($cleaned -match "(?:^|\s|$dash)ب\s*ف\s*$dash\s*(\d+)" -or $cleaned -match "(\d+)\s*$dash\s*ب\s*ف(?:$|\s|$dash)") { return 'sale_return' }
+      if ($cleaned -match '(?:^|\s|_)پ\s*_\s*(\d+)' -or $cleaned -match '(\d+)\s*_\s*پ(?:$|\s|_)') { return 'payroll' }
+      if ($cleaned -match "(?:$dash\s*ف\s*$dash?|ف\s*$dash)\s*(\d+)" -or $cleaned -match "(\d+)\s*$dash\s*ف(?:$|\s|$dash)") { return 'sale' }
+      if ($cleaned -match "(?:$dash\s*خ\s*$dash?|خ\s*$dash)\s*(\d+)" -or $cleaned -match "(\d+)\s*$dash\s*خ(?:$|\s|$dash)") { return 'purchase' }
+      return 'general'
+    }
+
+    $sanadScanSql = Build-WhitelistedSelect $conn 'sanad' $sanadCols '' '' 0
+    $allSanadRows = if ($sanadScanSql) { Read-QueryRows $conn $sanadScanSql } else { @() }
+
+    $matchedSanadMap = @{}
+    $matchedSanadList = New-Object 'System.Collections.Generic.List[object]'
+    $matchedCodes = New-Object 'System.Collections.Generic.List[string]'
+
+    foreach ($sr in $allSanadRows) {
+      $ns = Normalize-SanadRow $sr
+      $sCode = [string]$ns['Code']
+      if (-not $sCode) { continue }
+
+      $displayRef = ''
+      foreach ($rv in @($ns['ref'], $ns['ref2'], $ns['ref3'])) {
+        $rvNorm = Normalize-RefTextLocal ([string]$rv)
+        if ($rvNorm) { $displayRef = $rvNorm; break }
+      }
+
+      $matchedCat = $false
+      if (-not $displayRef) {
+        $matchedCat = $includeEmpty
+      } else {
+        $pk = Extract-RefPatternKeyLocal $displayRef
+        if ($includeSet.ContainsKey($pk)) {
+          $matchedCat = $true
+        } elseif ($excludeSet.ContainsKey($pk)) {
+          $matchedCat = $false
+        } else {
+          $bCat = Resolve-BuiltinRefCategoryLocal $displayRef
+          $matchedCat = ($bCat -eq $targetCategory)
+        }
+      }
+
+      if ($matchedCat -and -not $matchedSanadMap.ContainsKey($sCode)) {
+        $matchedSanadMap[$sCode] = $ns
+        $matchedCodes.Add($sCode)
+      }
+    }
+
+    $catRadifList = New-Object 'System.Collections.Generic.List[object]'
+    $finalSanadCodeSet = @{}
+    $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
+
+    for ($offset = 0; $offset -lt $matchedCodes.Count; $offset += 100) {
+      $endIdx = [Math]::Min($offset + 99, $matchedCodes.Count - 1)
+      $slice = $matchedCodes[$offset..$endIdx]
+      $radifInList = Build-InList $radifCodeIsText $slice
+      if (-not $radifInList) { continue }
+      $rSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($radifInList)" "$serialExpr ASC" 0
+      if (-not $rSql) { continue }
+      $rowsForChunk = Read-QueryRows $conn $rSql
+
+      # Group by sanad.Code so date-range check keeps 100% of sibling rows for balanced vouchers
+      $groupedByCode = @{}
+      foreach ($rr in $rowsForChunk) {
+        $nr = Normalize-RadifRow $rr
+        $sc = [string]$nr['Code']
+        if (-not $sc) { continue }
+        if (-not $groupedByCode.ContainsKey($sc)) {
+          $groupedByCode[$sc] = New-Object 'System.Collections.Generic.List[object]'
+        }
+        $groupedByCode[$sc].Add($nr)
+      }
+
+      foreach ($sc in $groupedByCode.Keys) {
+        $grp = $groupedByCode[$sc]
+        $inRange = $true
+        if ($start8 -or $end8) {
+          $foundDated = $false
+          $anyMatch = $false
+          foreach ($item in $grp) {
+            $d8 = Parse-JalaliDigits8 ([string]$item['Date'])
+            if ($d8) {
+              $foundDated = $true
+              $okMin = (-not $start8) -or ($d8 -ge $start8)
+              $okMax = (-not $end8) -or ($d8 -le $end8)
+              if ($okMin -and $okMax) { $anyMatch = $true; break }
+            }
+          }
+          if ($foundDated -and -not $anyMatch) { $inRange = $false }
+        }
+        if ($inRange) {
+          $finalSanadCodeSet[$sc] = $true
+          foreach ($item in $grp) { $catRadifList.Add($item) }
+        }
+      }
+    }
+
+    foreach ($sc in $finalSanadCodeSet.Keys) {
+      if ($matchedSanadMap.ContainsKey($sc)) {
+        $matchedSanadList.Add($matchedSanadMap[$sc])
+      }
+    }
+
+    Write-JsonResult @{
+      ok = $true
+      mode = 'export-ledger-category'
+      category = $targetCategory
+      bitness = $bitness
+      provider = $usedProvider
+      matchedSanadCount = $matchedSanadList.Count
+      sanad = $matchedSanadList.ToArray()
+      radif = $catRadifList.ToArray()
     }
     exit 0
   }

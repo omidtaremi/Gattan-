@@ -42,6 +42,7 @@ import {
   getSamanLedgerPriceWorkspace,
   getSamanMonthlyCogsPrices,
   getSamanOverview,
+  getSamanPayrollLedgerSummary,
   getSamanRefMappings,
   getSamanTransferReadinessPreview,
   getSamanUnifiedReport,
@@ -65,6 +66,7 @@ import {
   recordSamanAgentSyncError,
   rematchSamanLedgerMappings,
   rematchSamanStagingRecords,
+  requestSamanResyncByCategory,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
   saveSamanKolGroupMapping,
@@ -270,6 +272,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           syncIntervalSec: updated.syncIntervalSec,
           isPaused: updated.isPaused,
           pendingCommand: updated.pendingCommand,
+          pendingCommandPayload: updated.pendingCommandPayload || null,
           autoUpdateEnabled: updated.autoUpdateEnabled,
           forceUpdateRequestedAt: updated.forceUpdateRequestedAt,
         },
@@ -1664,6 +1667,84 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: 'خطا در محاسبه میانگین وزنی قیمت ماهانه Saman.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/payroll-summary',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const includeAllPeriods = String(req.query.includeAllPeriods || '').toLowerCase() === 'true';
+        const periodId = includeAllPeriods ? undefined : String(req.query.periodId || '').trim() || undefined;
+        const year = Number(req.query.year);
+        const month = Number(req.query.month);
+        if (
+          !Number.isFinite(year) ||
+          year < 1300 ||
+          year > 1500 ||
+          !Number.isFinite(month) ||
+          month < 1 ||
+          month > 12
+        ) {
+          res.status(400).json({ ok: false, error: 'سال و ماه شمسی انتخاب‌شده معتبر نیست.' });
+          return;
+        }
+        const summary = await getSamanPayrollLedgerSummary({
+          branchId,
+          periodId,
+          includeAllPeriods,
+          year: Math.round(year),
+          month: Math.round(month),
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...summary });
+      } catch (err: any) {
+        res.status(500).json({
+          ok: false,
+          error: err?.message || 'خطا در دریافت خلاصه اسناد حقوق و دستمزد سامان.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/ledger/resync-category',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const rawCategory = String(body.category || '').trim() as SamanRefCategory;
+        if (!SAMAN_REF_CATEGORIES.includes(rawCategory)) {
+          res.status(400).json({ ok: false, error: 'نوع سند انتخاب‌شده برای بازخوانی مجدد نامعتبر است.' });
+          return;
+        }
+        const includeAllPeriods = Boolean(body.includeAllPeriods);
+        const periodId = includeAllPeriods ? undefined : String(body.periodId || '').trim() || undefined;
+        const installationId =
+          typeof body.installationId === 'string' && body.installationId.trim()
+            ? body.installationId.trim()
+            : undefined;
+        const result = await requestSamanResyncByCategory({
+          branchId,
+          periodId,
+          includeAllPeriods,
+          installationId,
+          category: rawCategory,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          error: err?.message || 'خطا در ثبت فرمان فراخوانی مجدد اسناد بر اساس نوع سند.',
+        });
       }
     }
   );

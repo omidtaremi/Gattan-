@@ -36,6 +36,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Scale,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -62,6 +63,7 @@ import { SamanPricingPanel } from './saman/SamanPricingPanel';
 import { SamanAccountTreePanel } from './saman/SamanAccountTreePanel';
 import { SamanPersonnelReportPanel } from './saman/SamanPersonnelReportPanel';
 import { SamanPurchaseDraftsPanel } from './saman/SamanPurchaseDraftsPanel';
+import { SamanPayrollComparePanel } from './saman/SamanPayrollComparePanel';
 import {
   configureSamanAgentBindingApi,
   createSamanAgentApi,
@@ -85,6 +87,7 @@ type SamanSubTab =
   | 'documents'
   | 'mappings'
   | 'reports'
+  | 'compare_payroll'
   | 'pricing'
   | 'purchase_drafts'
   | 'reference'
@@ -457,6 +460,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   const tabs: TabOption<SamanSubTab>[] = [
     { id: 'documents', label: 'اسناد حسابداری دائم', icon: FileText },
     { id: 'reports', label: 'گزارش‌های مالی', icon: BarChart3 },
+    { id: 'compare_payroll', label: 'مقایسه حقوق ERP و سامان', icon: Scale },
     { id: 'pricing', label: 'قیمت‌گذاری و تطبیق کالا', icon: TrendingUp },
     { id: 'purchase_drafts', label: 'انتقال پیش‌نویس خرید به ERP', icon: DownloadCloud },
     { id: 'mappings', label: 'تنظیمات نگاشت', icon: SlidersHorizontal },
@@ -528,6 +532,16 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       {/* ==================== TAB 2: 7 UNIFIED FINANCIAL REPORTS ==================== */}
       {subTab === 'reports' && (
         <SamanUnifiedReportsPanel
+          activeBranchId={activeBranchId}
+          activePeriodId={activePeriodId}
+          onOpenMappingSettings={() => setSubTab('mappings')}
+        />
+      )}
+
+      {/* ==================== TAB 2B: ERP VS SAMAN PAYROLL COMPARISON ==================== */}
+      {subTab === 'compare_payroll' && (
+        <SamanPayrollComparePanel
+          db={db}
           activeBranchId={activeBranchId}
           activePeriodId={activePeriodId}
           onOpenMappingSettings={() => setSubTab('mappings')}

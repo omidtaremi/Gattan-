@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.4.3';
+const AGENT_VERSION = '1.4.4';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -193,6 +193,9 @@ function invokeSdaReader(cfg, mode, lastSerial = '', extra = {}) {
   }
   if (extra.onlyReferenceTables) {
     args.push('-OnlyReferenceTables');
+  }
+  if (extra.categoryFilterFile) {
+    args.push('-CategoryFilterFile', String(extra.categoryFilterFile));
   }
   if (extra.maxRadifRows) {
     const idx = args.indexOf('-MaxRadifRows');
@@ -631,6 +634,119 @@ async function runSyncCycle(cfg, apiKey) {
   }
 }
 
+async function runCategoryResyncCycle(cfg, apiKey, serverAgent) {
+  const payload = serverAgent.pendingCommandPayload || {};
+  const category = String(payload.category || '').trim();
+  if (!category) {
+    await sendHeartbeat(cfg, apiKey, {
+      lastError: 'نوع سند برای بازخوانی انتخابی مشخص نشده است.',
+      ackCommand: true,
+    }).catch(() => {});
+    return { ok: false, retryable: false };
+  }
+
+  const syncStartDate = serverAgent.syncStartDate || serverAgent.periodStartDate || '';
+  const syncEndDate = serverAgent.periodEndDate || '';
+  const tmpFilterPath = path.join(os.tmpdir(), `saman-cat-filter-${Date.now()}.json`);
+  try {
+    fs.writeFileSync(
+      tmpFilterPath,
+      JSON.stringify({
+        category,
+        patternKeys: Array.isArray(payload.patternKeys) ? payload.patternKeys : [],
+        excludePatternKeys: Array.isArray(payload.excludePatternKeys) ? payload.excludePatternKeys : [],
+        includeEmpty: Boolean(payload.includeEmpty),
+      }),
+      'utf8'
+    );
+
+    const catRes = invokeSdaReader(cfg, 'export-ledger-category', '', {
+      syncStartDate,
+      syncEndDate,
+      categoryFilterFile: tmpFilterPath,
+    });
+    if (!catRes.ok) {
+      writeLog('WARN', `خطا در بازخوانی انتخابی دسته ${category}: ${catRes.error}`);
+      await sendHeartbeat(cfg, apiKey, {
+        lastError: catRes.error,
+        ackCommand: catRes.errorCode !== 'FILE_LOCKED',
+      }).catch(() => {});
+      return { ok: false, retryable: catRes.errorCode === 'FILE_LOCKED' };
+    }
+
+    const sanadArr = Array.isArray(catRes.sanad) ? catRes.sanad : [];
+    const radifArr = Array.isArray(catRes.radif) ? catRes.radif : [];
+    let batchesSent = 0;
+
+    if (sanadArr.length > 0 || radifArr.length > 0) {
+      const radifBySanad = new Map();
+      for (const r of radifArr) {
+        const sc = String(r.Code || '');
+        if (!radifBySanad.has(sc)) radifBySanad.set(sc, []);
+        radifBySanad.get(sc).push(r);
+      }
+      const chunks = [];
+      let curSanad = [];
+      let curRadif = [];
+      for (const s of sanadArr) {
+        const sc = String(s.Code || '');
+        const lines = radifBySanad.get(sc) || [];
+        if (curSanad.length > 0 && (curSanad.length >= 1200 || curRadif.length + lines.length > 3500)) {
+          chunks.push({ sanad: curSanad, radif: curRadif });
+          curSanad = [];
+          curRadif = [];
+        }
+        curSanad.push(s);
+        curRadif.push(...lines);
+      }
+      if (curSanad.length > 0 || curRadif.length > 0) {
+        chunks.push({ sanad: curSanad, radif: curRadif });
+      }
+
+      for (let i = 0; i < chunks.length; i++) {
+        const ch = chunks[i];
+        const batchId = `smn-cat-${category}-${Date.now()}-${i + 1}`;
+        await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest-ledger', {
+          batchId,
+          dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
+          syncStartDate: syncStartDate || null,
+          syncEndDate: syncEndDate || null,
+          kol: [],
+          moin: [],
+          tafsili: [],
+          personel: [],
+          sanad: ch.sanad,
+          radif: ch.radif,
+          preserveCheckpoints: true,
+        });
+        batchesSent++;
+      }
+    }
+
+    writeLog(
+      'INFO',
+      `بازخوانی انتخابی دسته «${payload.categoryLabelFa || category}» انجام شد (${sanadArr.length} سند، ${radifArr.length} ردیف در ${batchesSent} بسته).`
+    );
+    await sendHeartbeat(cfg, apiKey, {
+      driverInfo: `${catRes.provider || ''} (${catRes.bitness || ''})`.trim(),
+      lastError: null,
+      ackCommand: true,
+    }).catch(() => {});
+    return { ok: true, batchesSent, sanadCount: sanadArr.length, radifCount: radifArr.length };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    writeLog('ERROR', `خطای بازخوانی انتخابی دسته ${category}: ${errMsg}`);
+    await sendHeartbeat(cfg, apiKey, { lastError: errMsg, ackCommand: true }).catch(() => {});
+    return { ok: false, retryable: false };
+  } finally {
+    try {
+      if (fs.existsSync(tmpFilterPath)) fs.unlinkSync(tmpFilterPath);
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
+}
+
 function acquireInstanceLock() {
   ensureDir(path.dirname(LOCK_PATH));
   try {
@@ -807,6 +923,21 @@ async function main() {
           ackCommand: true,
         });
         writeLog('INFO', t.ok ? 'آزمایش اتصال درخواستی ERP موفق بود.' : `آزمایش اتصال خطا داد: ${t.error}`);
+      } else if (pendingCmd === 'resync_by_category') {
+        if (acquireInstanceLock()) {
+          try {
+            const catSyncRes = await runCategoryResyncCycle(cfg, apiKey, serverAgent);
+            if (catSyncRes.ok) {
+              retryDelayMs = 15000;
+            } else if (catSyncRes.retryable) {
+              writeLog('WARN', `فایل .sda قفل است؛ تلاش مجدد بازخوانی دسته پس از ${Math.round(retryDelayMs / 1000)} ثانیه.`);
+              await new Promise((r) => setTimeout(r, retryDelayMs));
+              retryDelayMs = Math.min(300000, retryDelayMs * 2);
+            }
+          } finally {
+            releaseInstanceLock();
+          }
+        }
       } else if (pendingCmd === 'sync_now' || dueForSync) {
         if (acquireInstanceLock()) {
           try {

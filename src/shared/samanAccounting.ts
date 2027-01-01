@@ -600,7 +600,15 @@ export interface SamanAgentRecord {
   isActive: boolean;
   isPaused: boolean;
   online?: boolean;
-  pendingCommand: 'sync_now' | 'test_connection' | 'pause' | 'resume' | 'self_update' | null;
+  pendingCommand:
+    | 'sync_now'
+    | 'test_connection'
+    | 'pause'
+    | 'resume'
+    | 'self_update'
+    | 'resync_by_category'
+    | null;
+  pendingCommandPayload?: Record<string, unknown> | null;
   pendingCommandAt: string | null;
   apiKeyPrefix: string;
   apiKeyRotatedAt: string | null;
@@ -1206,6 +1214,7 @@ export interface SamanLedgerIngestPayload {
     lastSanadCode?: string;
     lastRadifSerial?: string;
   };
+  preserveCheckpoints?: boolean;
 }
 
 export interface SamanLedgerIngestSummary {

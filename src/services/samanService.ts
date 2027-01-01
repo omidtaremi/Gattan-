@@ -1050,3 +1050,52 @@ export async function rematchSamanLedgerMappingsApi(
     branchId
   );
 }
+
+export async function fetchSamanPayrollLedgerSummary(
+  params: {
+    periodId?: string;
+    includeAllPeriods?: boolean;
+    year: number;
+    month: number;
+  },
+  branchId?: string
+): Promise<import('../shared/samanPayrollCompare').SamanPayrollLedgerSummaryResponse> {
+  const qs = new URLSearchParams();
+  if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
+  if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
+  qs.set('year', String(params.year));
+  qs.set('month', String(params.month));
+  return samanFetch<
+    import('../shared/samanPayrollCompare').SamanPayrollLedgerSummaryResponse & { ok: boolean }
+  >(`/api/saman/admin/ledger/payroll-summary?${qs.toString()}`, {}, branchId);
+}
+
+export async function resyncSamanCategoryApi(
+  payload: {
+    category: SamanRefCategory;
+    periodId?: string;
+    includeAllPeriods?: boolean;
+    installationId?: string;
+  },
+  branchId?: string
+): Promise<{
+  ok: boolean;
+  category: SamanRefCategory;
+  categoryLabelFa: string;
+  deletedSanadCount: number;
+  deletedRadifCount: number;
+  queuedAgentsCount: number;
+  patternKeys: string[];
+  excludePatternKeys: string[];
+  includeEmpty: boolean;
+}> {
+  return samanFetch(
+    '/api/saman/admin/ledger/resync-category',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    branchId
+  );
+}
+

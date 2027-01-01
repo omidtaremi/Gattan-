@@ -26,6 +26,7 @@ import { toPersianDigits } from '../../utils/persianUtils';
 import {
   fetchSamanLedgerDocumentDetail,
   fetchSamanLedgerDocuments,
+  resyncSamanCategoryApi,
   setSamanDocumentDisabledApi,
 } from '../../services/samanService';
 import {
@@ -118,6 +119,10 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [toggleTarget, setToggleTarget] = useState<{ sanadCode: string; nextDisabled: boolean } | null>(null);
   const [toggleReason, setToggleReason] = useState('');
   const [togglingStatus, setTogglingStatus] = useState(false);
+
+  const [resyncModalOpen, setResyncModalOpen] = useState(false);
+  const [resyncTargetCategory, setResyncTargetCategory] = useState<SamanRefCategory>('payroll');
+  const [resyncingCategory, setResyncingCategory] = useState(false);
 
   // Reset to page 1 whenever filters or scope change
   useEffect(() => {
@@ -371,6 +376,19 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                 همه دوره‌های شعبه
               </button>
             </div>
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setResyncTargetCategory(refCategory !== 'all' ? refCategory : 'payroll');
+                setResyncModalOpen(true);
+              }}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {refCategory !== 'all'
+                ? `فراخوانی مجدد ${SAMAN_REF_CATEGORY_META[refCategory].shortFa}`
+                : 'فراخوانی مجدد بر اساس نوع سند'}
+            </ErpButton>
             <ErpButton variant="secondary" size="sm" onClick={handleExportCsv}>
               <Download className="w-3.5 h-3.5" />
               خروجی CSV
@@ -986,6 +1004,89 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
           )}
           <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300">
             وضعیت غیرفعال در جدول جداگانه ذخیره می‌شود و با همگام‌سازی‌های بعدی سرویس ویندوزی پاک یا بازنویسی نخواهد شد.
+          </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Selective Re-fetch by Document Category Modal */}
+      <UnifiedModal
+        open={resyncModalOpen}
+        onClose={() => !resyncingCategory && setResyncModalOpen(false)}
+        title="فراخوانی مجدد اسناد بر اساس نوع سند"
+        subtitle="پاکسازی و دریافت مجدد فقط دسته انتخاب‌شده بدون تغییر سایر اسناد"
+        icon={<RotateCcw className="w-5 h-5" />}
+        maxWidthClass="max-w-lg"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              disabled={resyncingCategory}
+              onClick={() => setResyncModalOpen(false)}
+            >
+              انصراف
+            </ErpButton>
+            <ErpButton
+              variant="primary"
+              size="sm"
+              disabled={resyncingCategory}
+              onClick={async () => {
+                setResyncingCategory(true);
+                try {
+                  const res = await resyncSamanCategoryApi(
+                    {
+                      category: resyncTargetCategory,
+                      periodId: activePeriodId,
+                      includeAllPeriods,
+                    },
+                    activeBranchId
+                  );
+                  setResyncModalOpen(false);
+                  if (res.queuedAgentsCount > 0) {
+                    feedback.success(
+                      `دسته «${res.categoryLabelFa}»: ${toPersianDigits(String(res.deletedSanadCount))} سند قبلی پاکسازی و فرمان بازخوانی روی ${toPersianDigits(String(res.queuedAgentsCount))} سرویس ویندوزی ثبت شد.`
+                    );
+                  } else {
+                    feedback.warning(
+                      `دسته «${res.categoryLabelFa}»: ${toPersianDigits(String(res.deletedSanadCount))} سند قبلی پاکسازی شد، اما سرویس ویندوزی فعال و تأییدشده‌ای برای این دوره یافت نشد.`
+                    );
+                  }
+                  await loadDocuments();
+                } catch (err: any) {
+                  feedback.error(err?.message || 'خطا در ثبت فرمان فراخوانی مجدد نوع سند.');
+                } finally {
+                  setResyncingCategory(false);
+                }
+              }}
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${resyncingCategory ? 'animate-spin' : ''}`} />
+              {resyncingCategory ? 'در حال ثبت فرمان...' : 'تأیید و فراخوانی مجدد'}
+            </ErpButton>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs leading-6">
+          <div className="space-y-1.5">
+            <label className="block font-bold text-slate-700 dark:text-slate-200">
+              نوع سند موردنظر برای فراخوانی مجدد از سامان
+            </label>
+            <select
+              value={resyncTargetCategory}
+              onChange={(e) => setResyncTargetCategory(e.target.value as SamanRefCategory)}
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
+            >
+              {REF_CATEGORIES.filter((c) => c.id !== 'all').map((cat) => {
+                const cVal = counts?.byCategory?.[cat.id as SamanRefCategory] ?? 0;
+                return (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.label} ({toPersianDigits(String(cVal))} سند فعلی)
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 text-[11px]">
+            با تأیید این عملیات، فقط اسناد دسته <strong>«{SAMAN_REF_CATEGORY_META[resyncTargetCategory].labelFa}»</strong> پاکسازی و مجدداً از فایل سامان دریافت می‌شوند. سایر دسته‌ها، نگاشت‌ها، وضعیت اسناد غیرفعال، تاریخچه قیمت‌ها و نقطه همگام‌سازی افزایشی دست‌نخورده باقی می‌مانند.
           </div>
         </div>
       </UnifiedModal>

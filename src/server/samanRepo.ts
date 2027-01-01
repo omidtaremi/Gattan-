@@ -95,6 +95,12 @@ import {
   type SamanUnifiedReportType,
 } from '../shared/samanAccounting.ts';
 import type { Item, Product, ProductCategory, Supplier } from '../types.ts';
+import type {
+  SamanPayrollDocSummary,
+  SamanPayrollLedgerSummaryResponse,
+  SamanPayrollPersonRef,
+  SamanPayrollVoucherLineSummary,
+} from '../shared/samanPayrollCompare.ts';
 import { resolveProductSupplyType } from '../shared/itemSpecs.ts';
 import {
   listAccounts,
@@ -371,6 +377,7 @@ async function ensurePrimarySamanSchema(primaryPool: Pool): Promise<void> {
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS sync_start_date TEXT;
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_synced_agent_version TEXT;
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_synced_agent_hash TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS pending_command_payload TEXT;
     CREATE INDEX IF NOT EXISTS idx_saman_agents_branch ON saman_agents (branch_id);
   `);
   primarySchemaInitialized.ready = true;
@@ -962,6 +969,18 @@ function mapAgentRow(row: any): SamanAgentRecord {
     isPaused: Boolean(row.is_paused),
     online,
     pendingCommand: row.pending_command ? (String(row.pending_command) as SamanAgentRecord['pendingCommand']) : null,
+    pendingCommandPayload: (() => {
+      if (!row.pending_command_payload) return null;
+      if (typeof row.pending_command_payload === 'object') {
+        return row.pending_command_payload as Record<string, unknown>;
+      }
+      try {
+        const parsed = JSON.parse(String(row.pending_command_payload));
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    })(),
     pendingCommandAt: row.pending_command_at ? new Date(row.pending_command_at).toISOString() : null,
     apiKeyPrefix: String(row.api_key_prefix || ''),
     apiKeyRotatedAt: row.api_key_rotated_at ? new Date(row.api_key_rotated_at).toISOString() : null,
@@ -1197,6 +1216,7 @@ export async function createSamanAgent(params: {
       isPaused: false,
       online: false,
       pendingCommand: null,
+      pendingCommandPayload: null,
       pendingCommandAt: null,
       apiKeyHash: keyHash,
       apiKeyPrefix: keyPrefix,
@@ -1650,12 +1670,14 @@ export async function recordSamanAgentHeartbeat(params: {
     }
     if (params.ackCommand) {
       found.pendingCommand = null;
+      found.pendingCommandPayload = null;
       found.pendingCommandAt = null;
       found.forceUpdateRequestedAt = null;
     } else if (isAtServerBuild) {
       found.forceUpdateRequestedAt = null;
       if (found.pendingCommand === 'self_update') {
         found.pendingCommand = null;
+        found.pendingCommandPayload = null;
         found.pendingCommandAt = null;
       }
     }
@@ -1669,6 +1691,7 @@ export async function recordSamanAgentHeartbeat(params: {
       });
       if (found.branchConfirmed) {
         found.pendingCommand = 'sync_now';
+        found.pendingCommandPayload = null;
         found.pendingCommandAt = nowIso;
       }
     }
@@ -1754,6 +1777,12 @@ export async function recordSamanAgentHeartbeat(params: {
            WHEN $11::boolean THEN NULL
            WHEN $15::boolean AND pending_command = 'self_update' THEN NULL
            ELSE pending_command
+         END,
+         pending_command_payload = CASE
+           WHEN $14::boolean AND branch_confirmed THEN NULL
+           WHEN $11::boolean THEN NULL
+           WHEN $15::boolean AND pending_command = 'self_update' THEN NULL
+           ELSE pending_command_payload
          END,
          pending_command_at = CASE
            WHEN $14::boolean AND branch_confirmed THEN NOW()
@@ -6595,7 +6624,7 @@ export async function ingestSamanLedgerBatch(
         12
       );
 
-      if (cpSerial || cpSanad) {
+      if (!payload.preserveCheckpoints && (cpSerial || cpSanad)) {
         await client.query(
           `INSERT INTO saman_sync_checkpoints
              (source, installation_id, branch_id, period_id, entity_type, last_sanad_code, last_radif_serial, last_batch_id, rows_processed, updated_at)
@@ -6753,7 +6782,7 @@ export async function ingestSamanLedgerBatch(
       if (idx >= 0) localStore.rawSanad[idx] = rec;
       else localStore.rawSanad.push(rec);
     }
-    if (cpSerial || cpSanad) {
+    if (!payload.preserveCheckpoints && (cpSerial || cpSanad)) {
       const idx = localStore.checkpoints.findIndex(
         (c) =>
           c.installationId === installationId &&
@@ -10321,6 +10350,379 @@ export async function approveSamanLedgerPrices(params: {
 
   return { approvedCount, historyRecordedCount, erpPricesUpdated, skipped };
 }
+
+function getJalaliMonthDaysCount(year: number, month: number): number {
+  if (month <= 6) return 31;
+  if (month <= 11) return 30;
+  // Approximate standard Esfand leap year check (matches Jalali 33-year cycle)
+  const mod = year % 33;
+  const isLeap = [1, 5, 9, 13, 17, 22, 26, 30].includes(mod);
+  return isLeap ? 30 : 29;
+}
+
+/**
+ * Returns permanent Saman payroll vouchers, `expense_payroll` lines, and Saman personnel directory
+ * for the requested Jalali year/month so the ERP can run both monthly aggregate and per-person comparisons.
+ */
+export async function getSamanPayrollLedgerSummary(params: {
+  branchId: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+  year: number;
+  month: number;
+}): Promise<SamanPayrollLedgerSummaryResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const effectivePeriodId = params.includeAllPeriods ? '' : String(params.periodId || '').trim();
+  const yr = Math.round(Number(params.year));
+  const mo = Math.round(Number(params.month));
+  const padMo = String(mo).padStart(2, '0');
+  const maxDay = getJalaliMonthDaysCount(yr, mo);
+  const dateFrom = `${yr}/${padMo}/01`;
+  const dateTo = `${yr}/${padMo}/${String(maxDay).padStart(2, '0')}`;
+
+  const [ledger, personelResp] = await Promise.all([
+    loadPermanentLedgerContext(ctx, effectivePeriodId),
+    listSamanPersonelReport({ branchId: ctx.resolvedBranchId }),
+  ]);
+
+  const expensePayrollKolSet = ledger.kolRoleSets.expense_payroll;
+  const configuredExpensePayrollKols = Array.from(expensePayrollKolSet).sort();
+
+  const vouchers: SamanPayrollDocSummary[] = [];
+  const lines: SamanPayrollVoucherLineSummary[] = [];
+
+  let debitTotal = 0;
+  let creditTotal = 0;
+  let expensePayrollDebitTotal = 0;
+  let expensePayrollCreditTotal = 0;
+  let payrollDocsOtherMonthsCount = 0;
+  let anyPayrollRefDocs = false;
+
+  for (const v of ledger.vouchers) {
+    const isPayrollRefDoc = v.refCategory === 'payroll';
+    const hasExpensePayrollLine = v.lines.some((l) => Boolean(l.kolCode && expensePayrollKolSet.has(l.kolCode)));
+    if (!isPayrollRefDoc && !hasExpensePayrollLine) continue;
+
+    if (isPayrollRefDoc) anyPayrollRefDocs = true;
+
+    let inMonth = false;
+    if (v.docDateJalali) {
+      const cmpFrom = compareJalaliDates(v.docDateJalali, dateFrom);
+      const cmpTo = compareJalaliDates(v.docDateJalali, dateTo);
+      if (cmpFrom !== null && cmpTo !== null) {
+        inMonth = cmpFrom >= 0 && cmpTo <= 0;
+      }
+    }
+    if (!inMonth) {
+      // Also check individual line dates
+      inMonth = v.lines.some((l) => {
+        if (!l.dateJalali) return false;
+        const c1 = compareJalaliDates(l.dateJalali, dateFrom);
+        const c2 = compareJalaliDates(l.dateJalali, dateTo);
+        return c1 !== null && c2 !== null && c1 >= 0 && c2 <= 0;
+      });
+    }
+
+    if (!inMonth) {
+      payrollDocsOtherMonthsCount++;
+      continue;
+    }
+
+    let docDebit = 0;
+    let docCredit = 0;
+    let docExpDebit = 0;
+    let docExpCredit = 0;
+
+    for (const l of v.lines) {
+      const isExpKol = Boolean(l.kolCode && expensePayrollKolSet.has(l.kolCode));
+      docDebit += l.debitRial;
+      docCredit += l.creditRial;
+      if (isExpKol) {
+        docExpDebit += l.debitRial;
+        docExpCredit += l.creditRial;
+      }
+
+      lines.push({
+        radifSerial: l.radifSerial,
+        sanadCode: v.sanadCode,
+        sanadNumber: v.sanadNumber,
+        dateJalali: l.dateJalali || v.docDateJalali,
+        refRaw: v.refRaw,
+        refCategory: v.refCategory,
+        kolCode: l.kolCode,
+        moinCode: l.moinCode,
+        tafsiliId: l.radifId,
+        tafsiliCode: l.tafsiliCode,
+        accountTitle: l.accountTitle,
+        isExpensePayrollKol: isExpKol,
+        isPayrollRefDoc,
+        debitRial: l.debitRial,
+        creditRial: l.creditRial,
+        sharh: l.sharh,
+      });
+    }
+
+    debitTotal += docDebit;
+    creditTotal += docCredit;
+    expensePayrollDebitTotal += docExpDebit;
+    expensePayrollCreditTotal += docExpCredit;
+
+    vouchers.push({
+      sanadCode: v.sanadCode,
+      sanadNumber: v.sanadNumber,
+      dateJalali: v.docDateJalali,
+      refRaw: v.refRaw,
+      refCategory: v.refCategory,
+      refCategoryLabelFa: v.refCategoryLabelFa,
+      linesCount: v.lines.length,
+      debitTotal: docDebit,
+      creditTotal: docCredit,
+      expensePayrollDebitTotal: docExpDebit,
+      expensePayrollCreditTotal: docExpCredit,
+      isBalanced: Math.abs(docDebit - docCredit) < 1,
+    });
+  }
+
+  vouchers.sort((a, b) => (a.dateJalali || '').localeCompare(b.dateJalali || ''));
+
+  const personel: SamanPayrollPersonRef[] = (personelResp.records || []).map((p) => ({
+    personelId: p.personelId,
+    personelCode: p.personelCode || null,
+    fullName: p.fullName,
+    nationalCode: p.nationalCode || null,
+    mobile: p.mobile || null,
+  }));
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId,
+    includeAllPeriods: Boolean(params.includeAllPeriods),
+    year: yr,
+    month: mo,
+    dateFrom,
+    dateTo,
+    configuredExpensePayrollKols,
+    vouchers,
+    lines,
+    personel,
+    totals: {
+      vouchersCount: vouchers.length,
+      payrollLinesCount: lines.length,
+      debitTotal: Math.round(debitTotal),
+      creditTotal: Math.round(creditTotal),
+      expensePayrollDebitTotal: Math.round(expensePayrollDebitTotal),
+      expensePayrollCreditTotal: Math.round(expensePayrollCreditTotal),
+      expensePayrollNetTotal: Math.round(expensePayrollDebitTotal - expensePayrollCreditTotal),
+      personelCount: personel.length,
+    },
+    diagnostics: {
+      hasPayrollRefDocs: anyPayrollRefDocs,
+      hasExpensePayrollKolMapping: configuredExpensePayrollKols.length > 0,
+      hasSamanPersonelTable: personel.length > 0,
+      payrollDocsOtherMonthsCount,
+    },
+  };
+}
+
+/**
+ * Deletes raw vouchers (`saman_raw_sanad` / `saman_raw_radif`) belonging strictly to one document category
+ * and queues a targeted `resync_by_category` command on the confirmed Windows agent(s) without resetting
+ * incremental checkpoints, mappings, disabled flags, price history, or any other document categories.
+ */
+export async function requestSamanResyncByCategory(params: {
+  branchId: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+  installationId?: string;
+  category: SamanRefCategory;
+  actor: AuthUserLike;
+}): Promise<{
+  category: SamanRefCategory;
+  categoryLabelFa: string;
+  deletedSanadCount: number;
+  deletedRadifCount: number;
+  queuedAgentsCount: number;
+  patternKeys: string[];
+  excludePatternKeys: string[];
+  includeEmpty: boolean;
+}> {
+  if (!SAMAN_REF_CATEGORIES.includes(params.category)) {
+    throw new Error('نوع سند انتخاب‌شده نامعتبر است.');
+  }
+
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const effectivePeriodId = params.includeAllPeriods ? '' : String(params.periodId || '').trim();
+  const refRuleMap = await loadSamanRefRuleMap(ctx, ctx.resolvedBranchId);
+
+  const patternKeysSet = new Set<string>();
+  const excludePatternKeysSet = new Set<string>();
+  for (const [patternKey, mappedCat] of refRuleMap.entries()) {
+    if (patternKey === SAMAN_EMPTY_REF_PATTERN_KEY) continue;
+    if (mappedCat === params.category) patternKeysSet.add(patternKey);
+    else excludePatternKeysSet.add(patternKey);
+  }
+  const includeEmpty =
+    params.category === 'general'
+      ? !refRuleMap.has(SAMAN_EMPTY_REF_PATTERN_KEY) || refRuleMap.get(SAMAN_EMPTY_REF_PATTERN_KEY) === 'general'
+      : refRuleMap.get(SAMAN_EMPTY_REF_PATTERN_KEY) === params.category;
+
+  const patternKeys = Array.from(patternKeysSet);
+  const excludePatternKeys = Array.from(excludePatternKeysSet);
+  const categoryLabelFa = SAMAN_REF_CATEGORY_META[params.category].labelFa;
+
+  let deletedSanadCount = 0;
+  let deletedRadifCount = 0;
+  const nowIso = new Date().toISOString();
+
+  if (ctx.pg && ctx.branchPool) {
+    const sRes = await ctx.branchPool.query(
+      `SELECT sanad_code, period_id, ref, ref2, ref3
+       FROM saman_raw_sanad
+       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)`,
+      [ctx.resolvedBranchId, effectivePeriodId]
+    );
+    const byPeriod = new Map<string, string[]>();
+    for (const row of sRes.rows) {
+      const { refInfo } = classifySanadRefFields(row.ref, row.ref2, row.ref3, refRuleMap);
+      if (refInfo.category !== params.category) continue;
+      const pid = String(row.period_id || '');
+      const list = byPeriod.get(pid) || [];
+      list.push(String(row.sanad_code));
+      byPeriod.set(pid, list);
+    }
+
+    const client = await ctx.branchPool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const [pid, codes] of byPeriod.entries()) {
+        for (let i = 0; i < codes.length; i += 500) {
+          const chunk = codes.slice(i, i + 500);
+          const delR = await client.query(
+            `DELETE FROM saman_raw_radif
+             WHERE branch_id = $1 AND period_id = $2 AND sanad_code = ANY($3::text[])`,
+            [ctx.resolvedBranchId, pid, chunk]
+          );
+          deletedRadifCount += delR.rowCount || 0;
+          const delS = await client.query(
+            `DELETE FROM saman_raw_sanad
+             WHERE branch_id = $1 AND period_id = $2 AND sanad_code = ANY($3::text[])`,
+            [ctx.resolvedBranchId, pid, chunk]
+          );
+          deletedSanadCount += delS.rowCount || 0;
+        }
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    const targetKeys = new Set<string>();
+    for (const s of localStore.rawSanad) {
+      if (s.branchId !== ctx.resolvedBranchId) continue;
+      if (effectivePeriodId && s.periodId !== effectivePeriodId) continue;
+      const { refInfo } = classifySanadRefFields(s.ref, s.ref2, s.ref3, refRuleMap);
+      if (refInfo.category === params.category) {
+        targetKeys.add(`${s.periodId}::${s.sanadCode}`);
+      }
+    }
+    const beforeRadif = localStore.rawRadif.length;
+    localStore.rawRadif = localStore.rawRadif.filter(
+      (r) => !(r.branchId === ctx.resolvedBranchId && targetKeys.has(`${r.periodId}::${r.sanadCode}`))
+    );
+    deletedRadifCount = beforeRadif - localStore.rawRadif.length;
+    const beforeSanad = localStore.rawSanad.length;
+    localStore.rawSanad = localStore.rawSanad.filter(
+      (s) => !(s.branchId === ctx.resolvedBranchId && targetKeys.has(`${s.periodId}::${s.sanadCode}`))
+    );
+    deletedSanadCount = beforeSanad - localStore.rawSanad.length;
+  }
+
+  const commandPayload = {
+    category: params.category,
+    categoryLabelFa,
+    patternKeys,
+    excludePatternKeys,
+    includeEmpty,
+    periodId: effectivePeriodId || null,
+    requestedAt: nowIso,
+  };
+  const payloadJson = JSON.stringify(commandPayload);
+  let queuedAgentsCount = 0;
+
+  if (ctx.pg && ctx.primaryPool) {
+    if (params.installationId) {
+      const qRes = await ctx.primaryPool.query(
+        `UPDATE saman_agents
+         SET pending_command = 'resync_by_category',
+             pending_command_payload = $1,
+             pending_command_at = NOW(),
+             updated_at = NOW()
+         WHERE installation_id = $2 AND branch_id = $3 AND branch_confirmed = TRUE AND is_active = TRUE`,
+        [payloadJson, params.installationId, ctx.resolvedBranchId]
+      );
+      queuedAgentsCount = qRes.rowCount || 0;
+    } else {
+      const qRes = await ctx.primaryPool.query(
+        `UPDATE saman_agents
+         SET pending_command = 'resync_by_category',
+             pending_command_payload = $1,
+             pending_command_at = NOW(),
+             updated_at = NOW()
+         WHERE branch_id = $2
+           AND branch_confirmed = TRUE
+           AND is_active = TRUE
+           AND ($3 = '' OR period_id = $3)`,
+        [payloadJson, ctx.resolvedBranchId, effectivePeriodId]
+      );
+      queuedAgentsCount = qRes.rowCount || 0;
+    }
+  } else {
+    for (const ag of localStore.agents) {
+      if (ag.branchId !== ctx.resolvedBranchId || !ag.branchConfirmed || !ag.isActive) continue;
+      if (params.installationId && ag.installationId !== params.installationId) continue;
+      if (!params.installationId && effectivePeriodId && ag.periodId !== effectivePeriodId) continue;
+      ag.pendingCommand = 'resync_by_category';
+      ag.pendingCommandPayload = commandPayload;
+      ag.pendingCommandAt = nowIso;
+      ag.updatedAt = nowIso;
+      queuedAgentsCount++;
+    }
+  }
+
+  await logSamanAudit({
+    installationId: params.installationId || null,
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId || null,
+    action: 'agent_resync_by_category',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: params.actor.fullName || params.actor.name || null,
+    status: queuedAgentsCount > 0 ? 'success' : 'warning',
+    message: `بازخوانی انتخابی دسته «${categoryLabelFa}»: ${deletedSanadCount} سند و ${deletedRadifCount} ردیف پاکسازی و فرمان دریافت مجدد روی ${queuedAgentsCount} عامل ویندوزی ثبت شد.`,
+    details: {
+      category: params.category,
+      deletedSanadCount,
+      deletedRadifCount,
+      queuedAgentsCount,
+      patternKeys,
+      includeEmpty,
+    },
+  });
+
+  return {
+    category: params.category,
+    categoryLabelFa,
+    deletedSanadCount,
+    deletedRadifCount,
+    queuedAgentsCount,
+    patternKeys,
+    excludePatternKeys,
+    includeEmpty,
+  };
+}
+
 
 
 
