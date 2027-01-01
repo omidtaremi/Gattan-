@@ -12,6 +12,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   Eye,
   RefreshCw,
@@ -152,7 +154,9 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
   const [selectedMonth, setSelectedMonth] = useState<number>(defaultYearMonth.month);
   const [includeAllPeriods, setIncludeAllPeriods] = useState(false);
   const [viewMode, setViewMode] = useState<'both' | 'aggregate' | 'per_person'>('both');
-  const [personFilter, setPersonFilter] = useState<'all' | 'variance' | 'matched' | 'erp_only' | 'saman_only'>('all');
+  const [personFilter, setPersonFilter] = useState<'all' | 'variance' | 'insurance_variance' | 'matched' | 'erp_only' | 'saman_only'>('all');
+  const [toleranceRial, setToleranceRial] = useState<number>(1000);
+  const [showExpenseBreakdown, setShowExpenseBreakdown] = useState(false);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [samanData, setSamanData] = useState<SamanPayrollLedgerSummaryResponse | null>(null);
@@ -234,6 +238,31 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
           ? 0
           : payable + totalIns30 + tax;
 
+      const baseSalary = Number(item.baseSalary ?? 0);
+      const housingAllowance = Number(item.housingAllowance ?? 0);
+      const foodAllowance = Number(item.foodAllowance ?? 0);
+      const childAllowance = Number(item.childAllowance ?? 0);
+      const marriageAllowance = Number(item.marriageAllowance ?? 0);
+      const seniorityBase = Number(item.seniorityBase ?? 0);
+      const overtimePay = Number(item.overtimePay ?? item.overtimeHoursAmount ?? 0);
+      const holidayWorkPay = Number(item.holidayWorkPay ?? 0);
+      const fridayWorkPay = Number(item.fridayWorkPay ?? 0);
+      const jobAllowance = Number(item.jobAllowance ?? 0);
+      const monthlyEidi = Number(item.monthlyEidi ?? 0);
+      const monthlyYearsBenefit = Number(item.monthlyYearsBenefit ?? 0);
+      const knownGrossSum =
+        baseSalary +
+        housingAllowance +
+        foodAllowance +
+        childAllowance +
+        marriageAllowance +
+        seniorityBase +
+        overtimePay +
+        holidayWorkPay +
+        fridayWorkPay +
+        jobAllowance;
+      const otherBenefits = Math.max(0, jobAllowance + Math.max(0, gross - knownGrossSum));
+
       return {
         employeeCode: String(item.employeeCode || ''),
         nationalCode: emp?.nationalId || null,
@@ -249,19 +278,34 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
         totalPayrollCost: totalCost,
         isInsuranceOnly: Boolean(item.isInsuranceOnly),
         isDailyWage: Boolean(emp?.isDailyWage),
+        baseSalary,
+        overtimePay,
+        holidayWorkPay,
+        fridayWorkPay,
+        housingAllowance,
+        foodAllowance,
+        childAllowance,
+        marriageAllowance,
+        seniorityBase,
+        monthlyEidi,
+        monthlyYearsBenefit,
+        otherBenefits,
+        extraInsuranceDeduction: Number(item.extraInsuranceDeduction ?? 0),
+        insuranceReceivableFromEmployee: Number(item.insuranceReceivableFromEmployee ?? 0),
       };
     });
   }, [db.payrollItems, db.personnel, activePeriodId, selectedYear, selectedMonth]);
 
   const comparison = useMemo(
-    () => compareErpAndSamanPayroll(erpRows, samanData),
-    [erpRows, samanData]
+    () => compareErpAndSamanPayroll(erpRows, samanData, toleranceRial),
+    [erpRows, samanData, toleranceRial]
   );
 
   const filteredPersonRows = useMemo<PayrollComparePersonRow[]>(() => {
     const q = search.trim().toLowerCase();
     return comparison.perPersonRows.filter((row) => {
       if (personFilter === 'variance' && !row.hasVariance) return false;
+      if (personFilter === 'insurance_variance' && !row.insuranceHasVariance) return false;
       if (personFilter === 'matched' && row.matchStatus !== 'matched') return false;
       if (personFilter === 'erp_only' && row.matchStatus !== 'erp_only') return false;
       if (personFilter === 'saman_only' && row.matchStatus !== 'saman_only') return false;
@@ -342,12 +386,26 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
         'کد پرسنلی ERP',
         'کد ملی',
         'نام و نام خانوادگی',
-        'خالص پرداختنی ERP (ریال)',
-        'هزینه کل ERP (ریال)',
-        'بستانکار سامان (ریال)',
-        'بدهکار سامان (ریال)',
-        'اختلاف پرداختنی با بستانکار سامان',
-        'اختلاف هزینه با بدهکار سامان',
+        'خالص پرداختی ERP',
+        'خالص پرداختی سامان (123/101)',
+        'اصلی سامان',
+        'اضافات/متفرقه سامان',
+        'بدهکار پرسنل سامان',
+        'اختلاف خالص پرداختی',
+        'بیمه کارگر ۷٪ ERP',
+        'بیمه کارگر ۷٪ سامان',
+        'اختلاف بیمه ۷٪',
+        'بیمه کارفرما ۲۰٪ ERP',
+        'بیمه کارفرما ۲۰٪ سامان',
+        'اختلاف بیمه ۲۰٪',
+        'بیمه بیکاری ۳٪ ERP',
+        'بیمه بیکاری ۳٪ سامان',
+        'اختلاف بیمه ۳٪',
+        'جمع کل بیمه ۳۰٪ ERP',
+        'جمع کل بیمه ۳۰٪ سامان',
+        'اختلاف کل بیمه ۳۰٪',
+        'مابه‌تفاوت بیمه سامان (173/100)',
+        'نام حساب در سامان',
         'شماره اسناد سامان',
       ],
       filteredPersonRows.map((r) => [
@@ -363,15 +421,29 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
         r.nationalCode || '',
         r.fullName,
         r.erp?.payableAmount ?? 0,
-        r.erp?.totalPayrollCost ?? 0,
-        r.saman?.creditTotal ?? 0,
-        r.saman?.debitTotal ?? 0,
-        r.diffPayableVsCredit,
-        r.diffCostVsDebit,
+        r.saman?.netPayable ?? 0,
+        r.saman?.basePayableCredit ?? 0,
+        r.saman?.extraPayableCredit ?? 0,
+        r.saman?.personnelDebit ?? 0,
+        r.diffNetPayable,
+        r.erp?.workerInsurance7 ?? 0,
+        r.saman?.workerInsurance7 ?? 0,
+        r.diffWorkerInsurance7,
+        r.erp?.employerInsurance20 ?? 0,
+        r.saman?.employerInsurance20 ?? 0,
+        r.diffEmployerInsurance20,
+        r.erp?.unemploymentInsurance3 ?? 0,
+        r.saman?.unemploymentInsurance3 ?? 0,
+        r.diffUnemploymentInsurance3,
+        r.erp?.totalInsurance30 ?? 0,
+        r.saman?.totalInsurance30 ?? 0,
+        r.diffTotalInsurance30,
+        r.saman?.insuranceDiffReversal ?? 0,
+        r.saman?.accountTitle ?? '',
         (r.saman?.sampleSanadCodes || []).join(' | '),
       ])
     );
-    feedback.success(`فایل مقایسه حقوق ${monthLabel} ${toPersianDigits(String(selectedYear))} دانلود شد.`);
+    feedback.success(`فایل مقایسه کامل حقوق ${monthLabel} ${toPersianDigits(String(selectedYear))} دانلود شد.`);
   };
 
   const yearOptions = useMemo(() => {
@@ -381,8 +453,119 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
   }, [availableErpMonths, selectedYear]);
 
   const monthName = PERSIAN_MONTHS[selectedMonth - 1] || String(selectedMonth);
-  const diffCost = comparison.differences.costVsSamanExpense;
-  const diffPayable = comparison.differences.payableVsSamanCredit;
+  const diff = comparison.differences;
+  const eb = comparison.erpBreakdown;
+  const sb = comparison.samanBreakdown;
+  const isOk = (v: number) => Math.abs(v) <= toleranceRial;
+
+  const voucherSummaryRows: Array<{
+    key: string;
+    label: string;
+    hint?: string;
+    erpVal: number;
+    samanVal: number;
+    diffVal: number;
+    emphasis?: boolean;
+    tone?: 'indigo' | 'violet' | 'default';
+  }> = [
+    {
+      key: 'w7',
+      label: 'بیمه سهم کارگر (۷٪)',
+      hint: 'تفکیک از حساب پرداختنی بیمه تامین اجتماعی (۱۲۹/۱۰۲)',
+      erpVal: eb.workerInsurance7,
+      samanVal: sb.workerInsurance7,
+      diffVal: diff.workerInsurance7Diff,
+    },
+    {
+      key: 'e20',
+      label: 'بیمه سهم کارفرما (۲۰٪)',
+      hint: 'تفکیک از ۱۲۹/۱۰۲ (تأییدشده با هزینه بیمه ۱۵۲/۱۰۹)',
+      erpVal: eb.employerInsurance20,
+      samanVal: sb.employerInsurance20,
+      diffVal: diff.employerInsurance20Diff,
+    },
+    {
+      key: 'u3',
+      label: 'بیمه بیکاری (۳٪)',
+      hint: 'تفکیک از ۱۲۹/۱۰۲ (تأییدشده با هزینه بیمه ۱۵۲/۱۰۹)',
+      erpVal: eb.unemploymentInsurance3,
+      samanVal: sb.unemploymentInsurance3,
+      diffVal: diff.unemploymentInsurance3Diff,
+    },
+    {
+      key: 'ins30',
+      label: 'جمع کل بیمه (۳۰٪)',
+      hint: 'جمع بستانکار حساب بیمه تامین اجتماعی سامان',
+      erpVal: eb.totalInsurance30,
+      samanVal: sb.totalInsurance30,
+      diffVal: diff.totalInsurance30Diff,
+      emphasis: true,
+      tone: 'indigo',
+    },
+    {
+      key: 'insDiff',
+      label: 'برگشت از هزینه / مابه‌تفاوت بیمه',
+      hint: 'سامان: ۱۷۳/۱۰۰ · ERP: کسر مازاد بیمه + ۲۳٪ پرسنل صرفاً بیمه',
+      erpVal: eb.insuranceDiffReversal,
+      samanVal: sb.insuranceDiffReversal,
+      diffVal: diff.insuranceDiffReversalDiff,
+    },
+    {
+      key: 'tax',
+      label: 'مالیات حقوق',
+      hint: 'کسورات مالیات حقوق در ERP و سامان',
+      erpVal: eb.payrollTax,
+      samanVal: sb.payrollTax,
+      diffVal: diff.payrollTaxDiff,
+    },
+    {
+      key: 'netPayable',
+      label: 'جمع خالص پرداختی پرسنل',
+      hint: `سامان ۱۲۳/۱۰۱: اصلی (${fmtRial(sb.basePayableCreditTotal)}) + اضافات/متفرقه (${fmtRial(sb.extraPayableCreditTotal)}) − بدهکار بیمه (${fmtRial(sb.personnelDebitTotal)})`,
+      erpVal: eb.netPayableTotal,
+      samanVal: sb.netPayableTotal,
+      diffVal: diff.netPayableDiff,
+      emphasis: true,
+      tone: 'violet',
+    },
+    {
+      key: 'totalCost',
+      label: 'جمع کل هزینه حقوق و بیمه (خالص)',
+      hint: 'سامان: جمع هزینه‌های کل ۱۵۲ منهای برگشت هزینه مابه‌تفاوت بیمه (۱۷۳/۱۰۰)',
+      erpVal: eb.totalPayrollCost,
+      samanVal: sb.netExpenseTotal,
+      diffVal: eb.totalPayrollCost - sb.netExpenseTotal,
+    },
+    {
+      key: 'voucherTotal',
+      label: 'جمع کل سند حقوق',
+      hint: sb.isAllVouchersBalanced
+        ? `وضعیت سند سامان: تراز (بدهکار = بستانکار = ${fmtRial(sb.voucherCreditTotal)})`
+        : `هشدار: سند سامان نامتراز است (بستانکار: ${fmtRial(sb.voucherCreditTotal)})`,
+      erpVal: eb.voucherDebitEquivalent,
+      samanVal: sb.voucherDebitTotal,
+      diffVal: diff.voucherTotalDiff,
+      emphasis: true,
+      tone: 'violet',
+    },
+  ];
+
+  const expenseBreakdownRows: Array<{ label: string; samanCode: string; erpVal: number; samanVal: number }> = [
+    { label: 'حقوق پایه', samanCode: '152/100', erpVal: eb.expenseItems.baseSalary, samanVal: sb.expenseItems.baseSalary },
+    { label: 'اضافه‌کاری', samanCode: '152/101', erpVal: eb.expenseItems.overtime, samanVal: sb.expenseItems.overtime },
+    { label: 'تعطیل‌کاری', samanCode: '152/120', erpVal: eb.expenseItems.holidayWork, samanVal: sb.expenseItems.holidayWork },
+    { label: 'جمعه‌کاری', samanCode: '152/119', erpVal: eb.expenseItems.fridayWork, samanVal: sb.expenseItems.fridayWork },
+    { label: 'حق مسکن و خواربار', samanCode: '152/105', erpVal: eb.expenseItems.housingGrocery, samanVal: sb.expenseItems.housingGrocery },
+    { label: 'حق بن', samanCode: '152/116', erpVal: eb.expenseItems.bon, samanVal: sb.expenseItems.bon },
+    { label: 'حق اولاد', samanCode: '152/106', erpVal: eb.expenseItems.childAllowance, samanVal: sb.expenseItems.childAllowance },
+    { label: 'حق تاهل', samanCode: '152/118', erpVal: eb.expenseItems.maritalAllowance, samanVal: sb.expenseItems.maritalAllowance },
+    { label: 'پایه سنوات', samanCode: '152/117', erpVal: eb.expenseItems.baseYears, samanVal: sb.expenseItems.baseYears },
+    { label: 'سنوات پرسنل (ماهانه)', samanCode: '152/110', erpVal: eb.expenseItems.yearsBenefit, samanVal: sb.expenseItems.yearsBenefit },
+    { label: 'عیدی و پاداش (ماهانه)', samanCode: '152/107', erpVal: eb.expenseItems.eidi, samanVal: sb.expenseItems.eidi },
+    { label: 'حقوق و مزایای متفرقه', samanCode: '152/115', erpVal: eb.expenseItems.otherBenefits, samanVal: sb.expenseItems.otherBenefits },
+    { label: 'حق بیمه سهم کارفرما + بیکاری (۲۳٪)', samanCode: '152/109', erpVal: eb.expenseItems.employerInsurance23, samanVal: sb.expenseItems.employerInsurance23 },
+    { label: 'سایر سرفصل‌های هزینه حقوق', samanCode: '152/*', erpVal: eb.expenseItems.otherExpense, samanVal: sb.expenseItems.otherExpense },
+  ].filter((row) => row.erpVal !== 0 || row.samanVal !== 0);
 
   return (
     <div className="space-y-4">
@@ -390,27 +573,27 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
       <KpiStrip
         items={[
           {
-            label: 'هزینه کل حقوق در ERP',
-            value: `${fmtRial(comparison.erpTotals.totalPayrollCost)} ریال`,
-            sublabel: `${toPersianDigits(String(comparison.erpTotals.count))} نفر ثبت‌شده`,
-            tone: 'info',
+            label: 'جمع کل سند حقوق (سامان / معادل ERP)',
+            value: `${fmtRial(sb.voucherDebitTotal)} ریال`,
+            sublabel: `معادل ERP: ${fmtRial(eb.voucherDebitEquivalent)} · اختلاف: ${fmtRial(diff.voucherTotalDiff)}`,
+            tone: isOk(diff.voucherTotalDiff) ? 'success' : 'danger',
           },
           {
-            label: 'هزینه حقوق در سامان (خالص کل‌های حقوق)',
-            value: `${fmtRial(comparison.samanTotals.expensePayrollNetTotal)} ریال`,
-            sublabel: `${toPersianDigits(String(comparison.samanTotals.vouchersCount))} سند حقوق در ماه`,
-            tone: 'default',
+            label: 'جمع کل بیمه ۳۰٪ (سامان ۱۲۹/۱۰۲)',
+            value: `${fmtRial(sb.totalInsurance30)} ریال`,
+            sublabel: `ERP: ${fmtRial(eb.totalInsurance30)} · اختلاف: ${fmtRial(diff.totalInsurance30Diff)}`,
+            tone: isOk(diff.totalInsurance30Diff) ? 'success' : 'danger',
           },
           {
-            label: 'اختلاف هزینه کل (ERP − سامان)',
-            value: `${fmtRial(diffCost)} ریال`,
-            sublabel: Math.abs(diffCost) <= 1000 ? 'تطبیق تجمیعی کامل' : 'نیازمند بررسی اختلاف',
-            tone: Math.abs(diffCost) <= 1000 ? 'success' : 'danger',
+            label: 'جمع خالص پرداختی پرسنل (۱۲۳/۱۰۱)',
+            value: `${fmtRial(sb.netPayableTotal)} ریال`,
+            sublabel: `ERP: ${fmtRial(eb.netPayableTotal)} · اختلاف: ${fmtRial(diff.netPayableDiff)}`,
+            tone: isOk(diff.netPayableDiff) ? 'success' : 'danger',
           },
           {
-            label: 'تطبیق نفر‌به‌نفر',
-            value: `${toPersianDigits(String(comparison.summary.matchedCount))} تطبیق`,
-            sublabel: `${toPersianDigits(String(comparison.summary.matchedWithVarianceCount))} اختلاف · ${toPersianDigits(String(comparison.summary.erpOnlyCount))} فقط ERP · ${toPersianDigits(String(comparison.summary.samanOnlyCount))} فقط سامان`,
+            label: 'تطبیق نفر‌به‌نفر (خالص و بیمه)',
+            value: `${toPersianDigits(String(comparison.summary.matchedExactCount))} مطابق از ${toPersianDigits(String(comparison.summary.totalRows))}`,
+            sublabel: `${toPersianDigits(String(comparison.summary.matchedWithVarianceCount))} اختلاف (${toPersianDigits(String(comparison.summary.insuranceVarianceCount))} بیمه) · ${toPersianDigits(String(comparison.summary.erpOnlyCount))} فقط ERP · ${toPersianDigits(String(comparison.summary.samanOnlyCount))} فقط سامان`,
             tone:
               comparison.summary.matchedWithVarianceCount === 0 &&
               comparison.summary.erpOnlyCount === 0 &&
@@ -484,6 +667,17 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
                 همه دوره‌های شعبه
               </button>
             </div>
+            <select
+              value={toleranceRial}
+              onChange={(e) => setToleranceRial(Number(e.target.value))}
+              className="px-2.5 py-1.5 text-xs font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              title="حداکثر اختلاف قابل چشم‌پوشی (تلرانس گردکردن)"
+            >
+              <option value={0}>تلرانس: ۰ ریال</option>
+              <option value={1000}>تلرانس: ۱٬۰۰۰ ریال</option>
+              <option value={10000}>تلرانس: ۱۰٬۰۰۰ ریال</option>
+              <option value={100000}>تلرانس: ۱۰۰٬۰۰۰ ریال</option>
+            </select>
             <ErpButton variant="secondary" size="sm" onClick={() => setConfirmResyncOpen(true)}>
               <RotateCcw className="w-3.5 h-3.5" />
               دریافت مجدد اسناد حقوق
@@ -591,80 +785,72 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
         )}
       </div>
 
-      {/* SECTION 1: AGGREGATE COMPARISON */}
+      {/* SECTION 1: VOUCHER ITEMS & AGGREGATE COMPARISON */}
       {(viewMode === 'both' || viewMode === 'aggregate') && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 font-black text-xs text-slate-800 dark:text-slate-100">
-              جدول مقایسه تجمیعی ماهانه (مبالغ به ریال)
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-black text-xs text-slate-800 dark:text-slate-100">
+                  مقایسه آیتم‌های سند حقوق سامان با محاسبات حقوق ERP (مبالغ به ریال)
+                </span>
+                {sb.estimatedInsuranceSplitCount > 0 && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200">
+                    {toPersianDigits(String(sb.estimatedInsuranceSplitCount))} مورد تفکیک نسبتی بیمه
+                  </span>
+                )}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <th className="py-2 px-3 text-right font-bold">آیتم سند / محاسبه</th>
+                      <th className="py-2 px-3 text-left font-bold">محاسبات ERP</th>
+                      <th className="py-2 px-3 text-left font-bold">سند سامان</th>
+                      <th className="py-2 px-3 text-left font-bold">اختلاف (ERP − سامان)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {voucherSummaryRows.map((row) => {
+                      const ok = isOk(row.diffVal);
+                      const rowBg =
+                        row.tone === 'indigo'
+                          ? 'bg-indigo-50/50 dark:bg-indigo-950/25'
+                          : row.tone === 'violet'
+                          ? 'bg-violet-50/50 dark:bg-violet-950/25'
+                          : '';
+                      return (
+                        <tr key={row.key} className={rowBg}>
+                          <td className="py-2.5 px-3">
+                            <div className={`${row.emphasis ? 'font-black' : 'font-bold'} text-slate-900 dark:text-slate-100`}>
+                              {row.label}
+                            </div>
+                            {row.hint && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                {row.hint}
+                              </div>
+                            )}
+                          </td>
+                          <td className={`py-2.5 px-3 text-left font-mono ${row.emphasis ? 'font-black' : 'font-semibold'}`}>
+                            {fmtRial(row.erpVal)}
+                          </td>
+                          <td className={`py-2.5 px-3 text-left font-mono ${row.emphasis ? 'font-black text-violet-800 dark:text-violet-200' : ''}`}>
+                            {fmtRial(row.samanVal)}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-left font-mono font-black ${
+                              ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {ok && row.diffVal === 0 ? 'مطابق (۰)' : fmtRial(row.diffVal)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                    <th className="py-2 px-3 text-right font-bold">سرفصل مقایسه</th>
-                    <th className="py-2 px-3 text-left font-bold">مبلغ در ERP</th>
-                    <th className="py-2 px-3 text-left font-bold">مبلغ در سامان</th>
-                    <th className="py-2 px-3 text-left font-bold">اختلاف (ERP − سامان)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  <tr>
-                    <td className="py-2.5 px-3 font-bold">جمع کل هزینه حقوق و بیمه</td>
-                    <td className="py-2.5 px-3 text-left font-mono font-bold">{fmtRial(comparison.erpTotals.totalPayrollCost)}</td>
-                    <td className="py-2.5 px-3 text-left font-mono">{fmtRial(comparison.samanTotals.expensePayrollNetTotal)}</td>
-                    <td className={`py-2.5 px-3 text-left font-mono font-black ${Math.abs(diffCost) <= 1000 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                      {fmtRial(diffCost)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-bold">جمع حقوق ناخالص ERP در برابر هزینه حقوق سامان</td>
-                    <td className="py-2.5 px-3 text-left font-mono">{fmtRial(comparison.erpTotals.grossSalary)}</td>
-                    <td className="py-2.5 px-3 text-left font-mono">{fmtRial(comparison.samanTotals.expensePayrollNetTotal)}</td>
-                    <td className={`py-2.5 px-3 text-left font-mono font-bold ${Math.abs(comparison.differences.grossVsSamanExpense) <= 1000 ? 'text-emerald-600' : 'text-amber-600'}`}>
-                      {fmtRial(comparison.differences.grossVsSamanExpense)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-bold">خالص پرداختنی در برابر بستانکار پرسنل در سامان</td>
-                    <td className="py-2.5 px-3 text-left font-mono font-bold">{fmtRial(comparison.erpTotals.payableAmount)}</td>
-                    <td className="py-2.5 px-3 text-left font-mono">{fmtRial(comparison.samanTotals.payableLinesCreditTotal)}</td>
-                    <td className={`py-2.5 px-3 text-left font-mono font-black ${Math.abs(diffPayable) <= 1000 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                      {fmtRial(diffPayable)}
-                    </td>
-                  </tr>
-                  <tr className="bg-slate-50/60 dark:bg-slate-800/30">
-                    <td className="py-2 px-3 text-slate-600 dark:text-slate-300">بیمه سهم کارگر (۷٪) در ERP</td>
-                    <td className="py-2 px-3 text-left font-mono">{fmtRial(comparison.erpTotals.workerInsurance7)}</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                  </tr>
-                  <tr className="bg-slate-50/60 dark:bg-slate-800/30">
-                    <td className="py-2 px-3 text-slate-600 dark:text-slate-300">بیمه کل (۳۰٪) در ERP</td>
-                    <td className="py-2 px-3 text-left font-mono">{fmtRial(comparison.erpTotals.totalInsurance30)}</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                  </tr>
-                  <tr className="bg-slate-50/60 dark:bg-slate-800/30">
-                    <td className="py-2 px-3 text-slate-600 dark:text-slate-300">مالیات حقوق در ERP</td>
-                    <td className="py-2 px-3 text-left font-mono">{fmtRial(comparison.erpTotals.payrollTax)}</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                  </tr>
-                  <tr className="bg-violet-50/50 dark:bg-violet-950/20">
-                    <td className="py-2 px-3 font-bold text-violet-900 dark:text-violet-200">جمع گردش اسناد حقوق سامان (بدهکار / بستانکار)</td>
-                    <td className="py-2 px-3 text-left text-slate-400">—</td>
-                    <td className="py-2 px-3 text-left font-mono font-bold text-violet-900 dark:text-violet-200">
-                      {fmtRial(comparison.samanTotals.debitTotal)}
-                    </td>
-                    <td className="py-2 px-3 text-left font-mono text-[11px] text-slate-500">
-                      {fmtRial(comparison.samanTotals.creditTotal)} بستانکار
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
 
           {/* Matched Saman Payroll Documents */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -727,6 +913,57 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
               )}
             </div>
           </div>
+          </div>
+
+          {/* Collapsible 152/1xx Expense Line Breakdown */}
+          {expenseBreakdownRows.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowExpenseBreakdown((v) => !v)}
+                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-xs font-black text-slate-800 dark:text-slate-100 cursor-pointer"
+              >
+                <span>
+                  ریز مقایسه سرفصل‌های هزینه حقوق (کدهای ۱۵۲/۱۰۰ تا ۱۵۲/۱۲۰ در سامان) — {toPersianDigits(String(expenseBreakdownRows.length))} سرفصل
+                </span>
+                {showExpenseBreakdown ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+              </button>
+              {showExpenseBreakdown && (
+                <div className="overflow-x-auto border-t border-slate-200 dark:border-slate-800">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <th className="py-2 px-3 text-right font-bold">سرفصل هزینه</th>
+                        <th className="py-2 px-2 text-center font-bold">کد سامان</th>
+                        <th className="py-2 px-3 text-left font-bold">مبلغ ERP</th>
+                        <th className="py-2 px-3 text-left font-bold">مبلغ سامان</th>
+                        <th className="py-2 px-3 text-left font-bold">اختلاف (ERP − سامان)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {expenseBreakdownRows.map((er) => {
+                        const d = er.erpVal - er.samanVal;
+                        const ok = isOk(d);
+                        return (
+                          <tr key={er.samanCode}>
+                            <td className="py-2 px-3 font-bold">{er.label}</td>
+                            <td className="py-2 px-2 text-center font-mono text-[11px] text-slate-500">
+                              {toPersianDigits(er.samanCode)}
+                            </td>
+                            <td className="py-2 px-3 text-left font-mono">{fmtRial(er.erpVal)}</td>
+                            <td className="py-2 px-3 text-left font-mono">{fmtRial(er.samanVal)}</td>
+                            <td className={`py-2 px-3 text-left font-mono font-bold ${ok ? 'text-emerald-600' : 'text-rose-600'}`}>
+                              {ok && d === 0 ? 'مطابق (۰)' : fmtRial(d)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -755,6 +992,7 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
                   [
                     { id: 'all', label: `همه (${comparison.summary.totalRows})` },
                     { id: 'variance', label: `اختلاف (${comparison.summary.matchedWithVarianceCount + comparison.summary.erpOnlyCount + comparison.summary.samanOnlyCount})` },
+                    { id: 'insurance_variance', label: `اختلاف بیمه (${comparison.summary.insuranceVarianceCount})` },
                     { id: 'matched', label: `تطبیق‌شده (${comparison.summary.matchedCount})` },
                     { id: 'erp_only', label: `فقط ERP (${comparison.summary.erpOnlyCount})` },
                     { id: 'saman_only', label: `فقط سامان (${comparison.summary.samanOnlyCount})` },
@@ -778,31 +1016,32 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-xs">
+            <table className="w-full text-[11px]">
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
-                  <th className="py-2.5 px-3 text-center font-black">#</th>
-                  <th className="py-2.5 px-3 text-right font-black">وضعیت</th>
-                  <th className="py-2.5 px-3 text-right font-black">کد / کد ملی</th>
-                  <th className="py-2.5 px-3 text-right font-black">نام پرسنل</th>
-                  <th className="py-2.5 px-3 text-left font-black">خالص پرداختنی ERP</th>
-                  <th className="py-2.5 px-3 text-left font-black">هزینه کل ERP</th>
-                  <th className="py-2.5 px-3 text-left font-black">بستانکار سامان</th>
-                  <th className="py-2.5 px-3 text-left font-black">بدهکار سامان</th>
-                  <th className="py-2.5 px-3 text-left font-black">اختلاف (پرداختنی − بستانکار)</th>
-                  <th className="py-2.5 px-3 text-right font-black">اسناد سامان</th>
+                  <th className="py-2.5 px-2 text-center font-black">#</th>
+                  <th className="py-2.5 px-2 text-right font-black">وضعیت</th>
+                  <th className="py-2.5 px-2 text-right font-black">نام پرسنل</th>
+                  <th className="py-2.5 px-2 text-left font-black">خالص ERP</th>
+                  <th className="py-2.5 px-2 text-left font-black">خالص سامان (۱۲۳/۱۰۱)</th>
+                  <th className="py-2.5 px-2 text-left font-black">اختلاف خالص</th>
+                  <th className="py-2.5 px-2 text-left font-black">کارگر ۷٪ (ERP / سامان)</th>
+                  <th className="py-2.5 px-2 text-left font-black">کارفرما ۲۰٪ (ERP / سامان)</th>
+                  <th className="py-2.5 px-2 text-left font-black">بیکاری ۳٪ (ERP / سامان)</th>
+                  <th className="py-2.5 px-2 text-left font-black">کل بیمه ۳۰٪ (اختلاف)</th>
+                  <th className="py-2.5 px-2 text-right font-black">سند</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {loading && filteredPersonRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="py-10 text-center text-slate-400">
+                    <td colSpan={11} className="py-10 text-center text-slate-400">
                       در حال بارگذاری و تطبیق داده‌های حقوق...
                     </td>
                   </tr>
                 ) : filteredPersonRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="py-10 text-center text-slate-400">
+                    <td colSpan={11} className="py-10 text-center text-slate-400">
                       موردی مطابق فیلتر انتخاب‌شده یافت نشد.
                     </td>
                   </tr>
@@ -818,76 +1057,112 @@ export const SamanPayrollComparePanel: React.FC<SamanPayrollComparePanelProps> =
                           : ''
                       }
                     >
-                      <td className="py-2.5 px-3 text-center font-mono text-slate-400">
+                      <td className="py-2.5 px-2 text-center font-mono text-slate-400">
                         {toPersianDigits(String(idx + 1))}
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
                         {row.matchStatus === 'matched' ? (
                           row.hasVariance ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
                               <AlertTriangle className="w-3 h-3" /> اختلاف · {MATCH_METHOD_LABEL[row.matchMethod]}
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
                               <CheckCircle2 className="w-3 h-3" /> مطابق · {MATCH_METHOD_LABEL[row.matchMethod]}
                             </span>
                           )
                         ) : row.matchStatus === 'erp_only' ? (
-                          <span className="inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+                          <span className="inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
                             فقط ERP
                           </span>
                         ) : (
-                          <span className="inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                          <span className="inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
                             فقط سامان
                           </span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px]">
-                        <div className="font-bold text-slate-800 dark:text-slate-200">
-                          {row.employeeCode ? toPersianDigits(row.employeeCode) : '—'}
-                        </div>
-                        {row.nationalCode && (
-                          <div className="text-[10px] text-slate-400">{toPersianDigits(row.nationalCode)}</div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3">
+                      <td className="py-2.5 px-2">
                         <div className="font-black text-slate-900 dark:text-slate-100">{row.fullName}</div>
-                        <div className="flex flex-wrap gap-1 mt-0.5">
+                        <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                          {row.employeeCode && (
+                            <span className="font-mono text-[9px] text-slate-400">#{toPersianDigits(row.employeeCode)}</span>
+                          )}
                           {row.isDailyWage && (
-                            <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                            <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
                               روزمزد
                             </span>
                           )}
                           {row.isInsuranceOnly && (
-                            <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-sky-100 text-sky-800 border border-sky-300">
+                            <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-sky-100 text-sky-800 border border-sky-300">
                               صرفاً بیمه
                             </span>
                           )}
                           {row.saman && row.saman.accountTitle !== row.fullName && (
-                            <span className="text-[10px] text-slate-400">سامان: {row.saman.accountTitle}</span>
+                            <span className="text-[9px] text-slate-400">سامان: {row.saman.accountTitle}</span>
                           )}
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 text-left font-mono font-bold">
+                      <td className="py-2.5 px-2 text-left font-mono font-bold whitespace-nowrap">
                         {row.erp ? fmtRial(row.erp.payableAmount) : '—'}
                       </td>
-                      <td className="py-2.5 px-3 text-left font-mono text-slate-600 dark:text-slate-300">
-                        {row.erp ? fmtRial(row.erp.totalPayrollCost) : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-left font-mono font-bold text-violet-700 dark:text-violet-300">
-                        {row.saman ? fmtRial(row.saman.creditTotal) : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-left font-mono text-slate-600 dark:text-slate-300">
-                        {row.saman ? fmtRial(row.saman.debitTotal) : '—'}
+                      <td className="py-2.5 px-2 text-left font-mono whitespace-nowrap">
+                        {row.saman ? (
+                          <div>
+                            <div className={`font-bold ${row.saman.netPayable < 0 ? 'text-rose-600' : 'text-violet-700 dark:text-violet-300'}`}>
+                              {fmtRial(row.saman.netPayable)}
+                            </div>
+                            {(row.saman.extraPayableCredit > 0 || row.saman.personnelDebit > 0) && (
+                              <div className="text-[9px] text-slate-400">
+                                {row.saman.basePayableCredit > 0 ? `اصلی ${fmtRial(row.saman.basePayableCredit)}` : ''}
+                                {row.saman.extraPayableCredit > 0 ? ` + متفرقه ${fmtRial(row.saman.extraPayableCredit)}` : ''}
+                                {row.saman.personnelDebit > 0 ? ` − بدهکار ${fmtRial(row.saman.personnelDebit)}` : ''}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td
-                        className={`py-2.5 px-3 text-left font-mono font-black ${
-                          !row.hasVariance ? 'text-emerald-600' : 'text-rose-600'
+                        className={`py-2.5 px-2 text-left font-mono font-black whitespace-nowrap ${
+                          isOk(row.diffNetPayable) ? 'text-emerald-600' : 'text-rose-600'
                         }`}
                       >
-                        {fmtRial(row.diffPayableVsCredit)}
+                        {fmtRial(row.diffNetPayable)}
                       </td>
-                      <td className="py-2.5 px-3 text-right">
+                      <td className="py-2.5 px-2 text-left font-mono whitespace-nowrap">
+                        <div>{row.erp ? fmtRial(row.erp.workerInsurance7) : '—'}</div>
+                        <div className={`text-[10px] ${!isOk(row.diffWorkerInsurance7) && row.saman ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
+                          {row.saman ? fmtRial(row.saman.workerInsurance7) : '—'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-left font-mono whitespace-nowrap">
+                        <div>{row.erp ? fmtRial(row.erp.employerInsurance20) : '—'}</div>
+                        <div className={`text-[10px] ${!isOk(row.diffEmployerInsurance20) && row.saman ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
+                          {row.saman ? fmtRial(row.saman.employerInsurance20) : '—'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-left font-mono whitespace-nowrap">
+                        <div>{row.erp ? fmtRial(row.erp.unemploymentInsurance3) : '—'}</div>
+                        <div className={`text-[10px] ${!isOk(row.diffUnemploymentInsurance3) && row.saman ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
+                          {row.saman ? fmtRial(row.saman.unemploymentInsurance3) : '—'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-left font-mono whitespace-nowrap">
+                        <div>
+                          <span className="font-bold">{row.erp ? fmtRial(row.erp.totalInsurance30) : '—'}</span>
+                          <span className="text-slate-400 mx-1">/</span>
+                          <span className="text-violet-700 dark:text-violet-300 font-bold">
+                            {row.saman ? fmtRial(row.saman.totalInsurance30) : '—'}
+                          </span>
+                        </div>
+                        <div className={`text-[10px] font-black ${isOk(row.diffTotalInsurance30) ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {isOk(row.diffTotalInsurance30) && row.diffTotalInsurance30 === 0
+                            ? 'مطابق'
+                            : `اختلاف: ${fmtRial(row.diffTotalInsurance30)}`}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-right">
                         {row.saman?.sampleSanadCodes.length ? (
                           <div className="flex flex-wrap gap-1">
                             {row.saman.sampleSanadCodes.map((sc) => (
