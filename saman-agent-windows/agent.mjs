@@ -22,12 +22,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.4.4';
+const AGENT_VERSION = '1.4.5';
+const MAX_REF_CHUNK_BYTES = 750 * 1024;
+const MAX_LEDGER_CHUNK_BYTES = 900 * 1024;
+const GZIP_MIN_BYTES = 4 * 1024;
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -227,49 +231,289 @@ function invokeSdaReader(cfg, mode, lastSerial = '', extra = {}) {
   }
 }
 
-async function apiRequest(cfg, apiKey, method, route, body = null) {
-  const url = `${cfg.erpBaseUrl}${route}`;
-  const headers = {
-    Accept: 'application/json',
-    'X-Saman-Installation-Id': cfg.installationId,
-    Authorization: `Bearer ${apiKey}`,
-    'Content-Type': 'application/json',
-    'User-Agent': `GatanSamanAgent/${AGENT_VERSION}`,
-  };
-  let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(120000),
-    });
-  } catch (err) {
-    const reason = err?.name === 'TimeoutError' ? 'پاسخ سرور بیش از ۱۲۰ ثانیه طول کشید (Timeout).' : err?.message || String(err);
-    throw new Error(`خطای ارتباط با سرور ERP در ${route}: ${reason}`);
+function formatFetchError(err) {
+  if (!err) return 'خطای نامشخص شبکه';
+  if (err?.name === 'TimeoutError') {
+    return 'پاسخ سرور بیش از ۱۲۰ ثانیه طول کشید (Timeout).';
   }
-  const text = await res.text();
-  let json = {};
-  try {
-    json = JSON.parse(text);
-  } catch {
-    const looksHtml = /<!doctype\s+html|<html[\s>]/i.test(text);
-    json = {
-      ok: false,
-      error: looksHtml
-        ? `سرور به جای JSON صفحه HTML برگرداند (HTTP ${res.status}). بررسی کنید آدرس erpBaseUrl بدون /erp باشد.`
-        : text.slice(0, 260),
-    };
-  }
-  if (!res.ok || json.ok === false) {
-    if (res.status === 401) {
-      throw new Error(
-        `${json.error || 'شناسه نصب یا کلید API عامل Saman نامعتبر است.'} [Installation: ${cfg.installationId} | KeyPrefix: ${apiKey.slice(0, 10)}...] — لطفاً setup-wizard.bat را اجرا کرده و کلید جدید (چرخش کلید در ERP) را ثبت کنید.`
-      );
+  const parts = [];
+  const baseMsg = err?.message || String(err);
+  if (baseMsg) parts.push(baseMsg);
+
+  const cause = err?.cause;
+  if (cause) {
+    const causeDetails = [];
+    if (cause.code) causeDetails.push(String(cause.code));
+    if (cause.errno && String(cause.errno) !== String(cause.code)) causeDetails.push(`errno=${cause.errno}`);
+    if (Array.isArray(cause.errors) && cause.errors.length > 0) {
+      const subCodes = [...new Set(cause.errors.map((e) => e?.code || e?.message).filter(Boolean))];
+      if (subCodes.length > 0) causeDetails.push(subCodes.slice(0, 3).join(', '));
+    } else if (cause.message && cause.message !== baseMsg) {
+      causeDetails.push(String(cause.message).slice(0, 140));
     }
-    throw new Error(json.error || `HTTP ${res.status}`);
+    if (causeDetails.length > 0) {
+      parts.push(`[${causeDetails.join(' | ')}]`);
+    }
   }
-  return json;
+  return parts.join(' ');
+}
+
+function isRetryableNetworkError(err) {
+  if (!err) return false;
+  if (err?.name === 'TimeoutError') return true;
+  const code = String(err?.cause?.code || err?.code || '').toUpperCase();
+  const retryCodes = new Set([
+    'ECONNRESET',
+    'ECONNABORTED',
+    'ETIMEDOUT',
+    'EPIPE',
+    'EAI_AGAIN',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+    'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH',
+  ]);
+  if (retryCodes.has(code)) return true;
+  if (Array.isArray(err?.cause?.errors)) {
+    for (const sub of err.cause.errors) {
+      if (retryCodes.has(String(sub?.code || '').toUpperCase())) return true;
+    }
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('fetch failed') || msg.includes('socket hang up') || msg.includes('network');
+}
+
+function isRetryableHttpStatus(status) {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function splitRefTablesBySize(kolArr, moinArr, tafsiliArr, personelArr, maxBytes = MAX_REF_CHUNK_BYTES) {
+  const groups = [
+    { key: 'kol', rows: Array.isArray(kolArr) ? kolArr : [] },
+    { key: 'moin', rows: Array.isArray(moinArr) ? moinArr : [] },
+    { key: 'tafsili', rows: Array.isArray(tafsiliArr) ? tafsiliArr : [] },
+    { key: 'personel', rows: Array.isArray(personelArr) ? personelArr : [] },
+  ];
+  const makeEmpty = () => ({ kol: [], moin: [], tafsili: [], personel: [] });
+  const chunks = [];
+  let cur = makeEmpty();
+  let curBytes = 512;
+  let curCount = 0;
+
+  for (const g of groups) {
+    for (const row of g.rows) {
+      const rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 2;
+      if (curCount > 0 && curBytes + rowBytes > maxBytes) {
+        chunks.push(cur);
+        cur = makeEmpty();
+        curBytes = 512;
+        curCount = 0;
+      }
+      cur[g.key].push(row);
+      curBytes += rowBytes;
+      curCount++;
+    }
+  }
+  if (curCount > 0) chunks.push(cur);
+  return chunks;
+}
+
+function splitLedgerByVoucher(
+  sanadArr,
+  radifArr,
+  maxSanad = 600,
+  maxRadif = 1500,
+  maxBytes = MAX_LEDGER_CHUNK_BYTES
+) {
+  const safeSanad = Array.isArray(sanadArr) ? sanadArr : [];
+  const safeRadif = Array.isArray(radifArr) ? radifArr : [];
+  if (safeSanad.length === 0 && safeRadif.length === 0) return [];
+
+  const radifByCode = new Map();
+  const orderCodes = [];
+  for (const r of safeRadif) {
+    const code = String(r?.Code ?? r?.code ?? '').trim();
+    if (!code) continue;
+    if (!radifByCode.has(code)) {
+      radifByCode.set(code, []);
+      orderCodes.push(code);
+    }
+    radifByCode.get(code).push(r);
+  }
+  const sanadByCode = new Map();
+  for (const s of safeSanad) {
+    const code = String(s?.Code ?? s?.code ?? '').trim();
+    if (!code) continue;
+    sanadByCode.set(code, s);
+    if (!radifByCode.has(code)) {
+      radifByCode.set(code, []);
+      orderCodes.push(code);
+    }
+  }
+
+  const estimateVoucherBytes = (header, rows) => {
+    let total = header ? Buffer.byteLength(JSON.stringify(header), 'utf8') + 2 : 0;
+    for (const rr of rows) {
+      total += Buffer.byteLength(JSON.stringify(rr), 'utf8') + 2;
+    }
+    return total;
+  };
+
+  const chunks = [];
+  let curSanad = [];
+  let curRadif = [];
+  let curBytes = 512;
+
+  for (const code of orderCodes) {
+    const rows = radifByCode.get(code) || [];
+    const header = sanadByCode.get(code);
+    const vBytes = estimateVoucherBytes(header, rows);
+    const hasExisting = curRadif.length > 0 || curSanad.length > 0;
+    const wouldExceed =
+      hasExisting &&
+      (curSanad.length + (header ? 1 : 0) > maxSanad ||
+        curRadif.length + rows.length > maxRadif ||
+        curBytes + vBytes > maxBytes);
+    if (wouldExceed) {
+      chunks.push({ sanad: curSanad, radif: curRadif });
+      curSanad = [];
+      curRadif = [];
+      curBytes = 512;
+    }
+    if (header) curSanad.push(header);
+    for (const rr of rows) curRadif.push(rr);
+    curBytes += vBytes;
+  }
+  if (curRadif.length > 0 || curSanad.length > 0) {
+    chunks.push({ sanad: curSanad, radif: curRadif });
+  }
+  return chunks.length > 0 ? chunks : [{ sanad: safeSanad, radif: safeRadif }];
+}
+
+async function apiRequest(cfg, apiKey, method, route, body = null, options = {}) {
+  const url = `${cfg.erpBaseUrl}${route}`;
+  const isIngest = route.includes('/ingest');
+  const maxAttempts = Number.isInteger(options.maxAttempts) ? options.maxAttempts : isIngest ? 4 : 2;
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 120000;
+
+  let rawBodyBuf = null;
+  let gzBodyBuf = null;
+  if (body !== null && body !== undefined) {
+    rawBodyBuf = Buffer.from(JSON.stringify(body), 'utf8');
+    if (rawBodyBuf.length >= GZIP_MIN_BYTES) {
+      try {
+        const compressed = zlib.gzipSync(rawBodyBuf, { level: 6 });
+        if (compressed.length < rawBodyBuf.length) {
+          gzBodyBuf = compressed;
+        }
+      } catch {
+        gzBodyBuf = null;
+      }
+    }
+  }
+
+  let useGzip = Boolean(gzBodyBuf);
+  let lastError = null;
+  let lastSizeNote = '';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const headers = {
+      Accept: 'application/json',
+      'X-Saman-Installation-Id': cfg.installationId,
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json; charset=utf-8',
+      'User-Agent': `GatanSamanAgent/${AGENT_VERSION}`,
+    };
+
+    let requestBody = undefined;
+    if (rawBodyBuf) {
+      if (useGzip && gzBodyBuf) {
+        headers['Content-Encoding'] = 'gzip';
+        requestBody = gzBodyBuf;
+        lastSizeNote = ` (${Math.round(rawBodyBuf.length / 1024)}KB -> ${Math.round(gzBodyBuf.length / 1024)}KB gz)`;
+      } else {
+        requestBody = rawBodyBuf;
+        lastSizeNote = ` (${Math.round(rawBodyBuf.length / 1024)}KB)`;
+      }
+    }
+
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        headers,
+        body: requestBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const reason = formatFetchError(err);
+      lastError = new Error(`خطای ارتباط با سرور ERP در ${route}${lastSizeNote}: ${reason}`);
+      if (attempt < maxAttempts && isRetryableNetworkError(err)) {
+        if (useGzip && gzBodyBuf && attempt >= 2) {
+          useGzip = false;
+          writeLog('WARN', `ارسال فشرده gzip در ${route} مکرراً قطع شد؛ تلاش بعدی به صورت JSON ساده انجام می‌شود.`);
+        }
+        const delayMs = Math.min(10000, 1500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 400);
+        writeLog(
+          'WARN',
+          `تلاش مجدد (${attempt}/${maxAttempts - 1}) در ${route}${lastSizeNote} پس از ${Math.round(delayMs / 1000)}ثانیه به دلیل: ${reason}`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw lastError;
+    }
+
+    const text = await res.text();
+    let json = {};
+    try {
+      json = JSON.parse(text);
+    } catch {
+      const looksHtml = /<!doctype\s+html|<html[\s>]/i.test(text);
+      json = {
+        ok: false,
+        error: looksHtml
+          ? `سرور به جای JSON صفحه HTML برگرداند (HTTP ${res.status}). بررسی کنید آدرس erpBaseUrl بدون /erp باشد.`
+          : text.slice(0, 260),
+      };
+    }
+
+    // Safe fallback if any intermediary proxy rejected gzip Content-Encoding
+    if (
+      useGzip &&
+      gzBodyBuf &&
+      (res.status === 415 || (res.status === 400 && /فشرده|gzip|encoding/i.test(String(json.error || ''))))
+    ) {
+      writeLog('WARN', `سرور/پروکسی بسته فشرده gzip را در ${route} نپذیرفت؛ ارسال مجدد به صورت JSON ساده.`);
+      useGzip = false;
+      attempt -= 1;
+      continue;
+    }
+
+    if (!res.ok || json.ok === false) {
+      if (isRetryableHttpStatus(res.status) && attempt < maxAttempts) {
+        const delayMs = Math.min(10000, 1500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 400);
+        writeLog(
+          'WARN',
+          `پاسخ موقت HTTP ${res.status} در ${route}${lastSizeNote}؛ تلاش مجدد (${attempt}/${maxAttempts - 1}) پس از ${Math.round(delayMs / 1000)}ثانیه.`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      if (res.status === 401) {
+        throw new Error(
+          `${json.error || 'شناسه نصب یا کلید API عامل Saman نامعتبر است.'} [Installation: ${cfg.installationId} | KeyPrefix: ${apiKey.slice(0, 10)}...] — لطفاً setup-wizard.bat را اجرا کرده و کلید جدید (چرخش کلید در ERP) را ثبت کنید.`
+        );
+      }
+      throw new Error(json.error || `HTTP ${res.status}`);
+    }
+    return json;
+  }
+
+  throw lastError || new Error(`خطای ارتباط با سرور ERP در ${route}${lastSizeNote}`);
 }
 
 function loadLocalState() {
@@ -430,50 +674,6 @@ async function runSyncCycle(cfg, apiKey) {
     return { ok: true, skipped: true };
   }
 
-  // Helper: split a ledger page along voucher (sanad.Code) boundaries so no voucher is ever cut in half
-  // and no HTTP POST exceeds safe limits even when sibling expansion pulls many lines.
-  const splitLedgerByVoucher = (sanadArr, radifArr, maxSanad = 1200, maxRadif = 3500) => {
-    if (sanadArr.length <= maxSanad && radifArr.length <= maxRadif) {
-      return [{ sanad: sanadArr, radif: radifArr }];
-    }
-    const radifByCode = new Map();
-    const orderCodes = [];
-    for (const r of radifArr) {
-      const code = String(r?.Code ?? r?.code ?? '').trim();
-      if (!code) continue;
-      if (!radifByCode.has(code)) {
-        radifByCode.set(code, []);
-        orderCodes.push(code);
-      }
-      radifByCode.get(code).push(r);
-    }
-    const sanadByCode = new Map();
-    for (const s of sanadArr) {
-      const code = String(s?.Code ?? s?.code ?? '').trim();
-      if (code) sanadByCode.set(code, s);
-    }
-    const chunks = [];
-    let curSanad = [];
-    let curRadif = [];
-    for (const code of orderCodes) {
-      const rows = radifByCode.get(code) || [];
-      const header = sanadByCode.get(code);
-      const wouldExceed =
-        curRadif.length > 0 && (curSanad.length + 1 > maxSanad || curRadif.length + rows.length > maxRadif);
-      if (wouldExceed) {
-        chunks.push({ sanad: curSanad, radif: curRadif });
-        curSanad = [];
-        curRadif = [];
-      }
-      if (header) curSanad.push(header);
-      for (const rr of rows) curRadif.push(rr);
-    }
-    if (curRadif.length > 0 || curSanad.length > 0) {
-      chunks.push({ sanad: curSanad, radif: curRadif });
-    }
-    return chunks.length > 0 ? chunks : [{ sanad: sanadArr, radif: radifArr }];
-  };
-
   try {
     // ==================== UNIFIED FULL LEDGER SYNC (kol, moin, tafsili, personel, sanad, radif) ====================
     const localState = loadLocalState();
@@ -520,25 +720,38 @@ async function runSyncCycle(cfg, apiKey) {
     const rTafsili = Array.isArray(refExport.tafsili) ? refExport.tafsili : [];
     const rPersonel = Array.isArray(refExport.personel) ? refExport.personel : [];
     if (rKol.length > 0 || rMoin.length > 0 || rTafsili.length > 0 || rPersonel.length > 0) {
-      const refBatchId = `smn-ref-${Date.now()}`;
-      const refRes = await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest-ledger', {
-        batchId: refBatchId,
-        dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
-        syncStartDate: syncStartDate || null,
-        syncEndDate: syncEndDate || null,
-        kol: rKol,
-        moin: rMoin,
-        tafsili: rTafsili,
-        personel: rPersonel,
-        sanad: [],
-        radif: [],
-      });
-      const rs = refRes.summary || {};
+      const refChunks = splitRefTablesBySize(rKol, rMoin, rTafsili, rPersonel, MAX_REF_CHUNK_BYTES);
+      const refTs = Date.now();
+      let totalKol = 0;
+      let totalMoin = 0;
+      let totalTafsili = 0;
+      let totalPersonel = 0;
+      for (let ci = 0; ci < refChunks.length; ci++) {
+        const ch = refChunks[ci];
+        const refBatchId = refChunks.length > 1 ? `smn-ref-${refTs}-${ci + 1}` : `smn-ref-${refTs}`;
+        const refRes = await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest-ledger', {
+          batchId: refBatchId,
+          dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
+          syncStartDate: syncStartDate || null,
+          syncEndDate: syncEndDate || null,
+          kol: ch.kol,
+          moin: ch.moin,
+          tafsili: ch.tafsili,
+          personel: ch.personel,
+          sanad: [],
+          radif: [],
+        });
+        const rs = refRes.summary || {};
+        totalKol += rs.kolUpserted || 0;
+        totalMoin += rs.moinUpserted || 0;
+        totalTafsili += rs.tafsiliUpserted || 0;
+        totalPersonel += rs.personelUpserted || 0;
+        ledgerBatchesSent++;
+      }
       writeLog(
         'INFO',
-        `بسته جداول پایه ${refBatchId} ارسال شد (کل: ${rs.kolUpserted || 0}، معین: ${rs.moinUpserted || 0}، تفصیلی: ${rs.tafsiliUpserted || 0}، پرسنل: ${rs.personelUpserted || 0}).`
+        `جداول پایه در ${refChunks.length} بسته ارسال شد (کل: ${totalKol}، معین: ${totalMoin}، تفصیلی: ${totalTafsili}، پرسنل: ${totalPersonel}).`
       );
-      ledgerBatchesSent++;
     }
 
     // Step 2: Incrementally stream sanad & radif batches (capped primary page size so sibling expansion stays fast)
@@ -577,7 +790,7 @@ async function runSyncCycle(cfg, apiKey) {
         continue;
       }
 
-      const subBatches = splitLedgerByVoucher(lSanad, lRadif, 1200, 3500);
+      const subBatches = splitLedgerByVoucher(lSanad, lRadif, 600, 1500, MAX_LEDGER_CHUNK_BYTES);
       for (let subIdx = 0; subIdx < subBatches.length; subIdx++) {
         const sub = subBatches[subIdx];
         const isLastSub = subIdx === subBatches.length - 1;
@@ -679,29 +892,7 @@ async function runCategoryResyncCycle(cfg, apiKey, serverAgent) {
     let batchesSent = 0;
 
     if (sanadArr.length > 0 || radifArr.length > 0) {
-      const radifBySanad = new Map();
-      for (const r of radifArr) {
-        const sc = String(r.Code || '');
-        if (!radifBySanad.has(sc)) radifBySanad.set(sc, []);
-        radifBySanad.get(sc).push(r);
-      }
-      const chunks = [];
-      let curSanad = [];
-      let curRadif = [];
-      for (const s of sanadArr) {
-        const sc = String(s.Code || '');
-        const lines = radifBySanad.get(sc) || [];
-        if (curSanad.length > 0 && (curSanad.length >= 1200 || curRadif.length + lines.length > 3500)) {
-          chunks.push({ sanad: curSanad, radif: curRadif });
-          curSanad = [];
-          curRadif = [];
-        }
-        curSanad.push(s);
-        curRadif.push(...lines);
-      }
-      if (curSanad.length > 0 || curRadif.length > 0) {
-        chunks.push({ sanad: curSanad, radif: curRadif });
-      }
+      const chunks = splitLedgerByVoucher(sanadArr, radifArr, 600, 1500, MAX_LEDGER_CHUNK_BYTES);
 
       for (let i = 0; i < chunks.length; i++) {
         const ch = chunks[i];

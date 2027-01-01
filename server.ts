@@ -2077,6 +2077,9 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 300_000;
 
   // ==================== SEO: ROBOTS.TXT, SITEMAP.XML & ROUTE-AWARE HTML META ====================
   const CANONICAL_ORIGIN = 'https://gattan.ir';
