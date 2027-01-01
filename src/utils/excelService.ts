@@ -1279,6 +1279,32 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     addSheet(taxableSalaryItemsExport, "Taxable_Salary_Items");
   }
 
+  // 36-e. Eidi Salary Items (اقلام مشمول عیدی و پاداش)
+  const eidiSalaryItemsExport = (db.eidiSalaryItems || []).map(item => ({
+    id: item.id,
+    periodId: item.periodId || '',
+    itemKey: item.itemKey,
+    itemName: item.itemName,
+    startDate: item.startDate || '',
+    endDate: item.endDate || ''
+  }));
+  if (eidiSalaryItemsExport.length > 0) {
+    addSheet(eidiSalaryItemsExport, "Eidi_Salary_Items");
+  }
+
+  // 36-f. Severance Salary Items (اقلام مشمول سنوات)
+  const severanceSalaryItemsExport = (db.severanceSalaryItems || []).map(item => ({
+    id: item.id,
+    periodId: item.periodId || '',
+    itemKey: item.itemKey,
+    itemName: item.itemName,
+    startDate: item.startDate || '',
+    endDate: item.endDate || ''
+  }));
+  if (severanceSalaryItemsExport.length > 0) {
+    addSheet(severanceSalaryItemsExport, "Severance_Salary_Items");
+  }
+
   // 37. Contract Template Settings
   const periodsListTmpl = db.periods || [{ id: db.selectedPeriodId || 'p-1' }];
   const contractTemplateExport = periodsListTmpl.map(p => ({
@@ -2935,6 +2961,36 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     })).filter(x => x.id);
   } else {
     result.taxableSalaryItems = currentDb.taxableSalaryItems || [];
+  }
+
+  // 36-e. Eidi Salary Items (اقلام مشمول عیدی و پاداش)
+  const eidiSalaryItemsRows = getSheetData("Eidi_Salary_Items");
+  if (eidiSalaryItemsRows) {
+    result.eidiSalaryItems = eidiSalaryItemsRows.map(r => ({
+      id: String(r.id || ''),
+      periodId: r.periodId ? String(r.periodId) : undefined,
+      itemKey: String(r.itemKey || ''),
+      itemName: String(r.itemName || ''),
+      startDate: r.startDate ? String(r.startDate) : undefined,
+      endDate: r.endDate ? String(r.endDate) : undefined,
+    })).filter(x => x.id);
+  } else {
+    result.eidiSalaryItems = currentDb.eidiSalaryItems || [];
+  }
+
+  // 36-f. Severance Salary Items (اقلام مشمول سنوات)
+  const severanceSalaryItemsRows = getSheetData("Severance_Salary_Items");
+  if (severanceSalaryItemsRows) {
+    result.severanceSalaryItems = severanceSalaryItemsRows.map(r => ({
+      id: String(r.id || ''),
+      periodId: r.periodId ? String(r.periodId) : undefined,
+      itemKey: String(r.itemKey || ''),
+      itemName: String(r.itemName || ''),
+      startDate: r.startDate ? String(r.startDate) : undefined,
+      endDate: r.endDate ? String(r.endDate) : undefined,
+    })).filter(x => x.id);
+  } else {
+    result.severanceSalaryItems = currentDb.severanceSalaryItems || [];
   }
 
   // 37. Contract Template Settings

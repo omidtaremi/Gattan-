@@ -627,6 +627,8 @@ export function getInitialDatabase(): AppDatabase {
     ],
     insuredSalaryItems: [],
     leaveBuyoutSalaryItems: [],
+    eidiSalaryItems: [],
+    severanceSalaryItems: [],
     personnelCategories: [
       { id: 'pgrp-1', periodId: 'p-1', name: 'پشتیبانی کل' },
       { id: 'pgrp-2', periodId: 'p-1', name: 'بازاریابی کل' },

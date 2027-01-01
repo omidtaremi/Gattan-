@@ -6,7 +6,12 @@ import {
   computeInsuranceReceivableFromEmployee,
 } from '../src/utils/payrollTax.ts';
 import { computeRealPayrollAccrualSummary } from '../src/shared/erpOperations.ts';
-import { computeMonthlyPayrollSnapshotForEmployee } from '../src/utils/payrollSettlementSync.ts';
+import {
+  computeEidiAndSeveranceMonthlyAmounts,
+  computeMonthlyPayrollSnapshotForEmployee,
+  getEidiSalaryItemsForContract,
+  getSeveranceSalaryItemsForContract,
+} from '../src/utils/payrollSettlementSync.ts';
 import type { AppDatabase, PayrollItem, PayrollPeriod, Personnel } from '../src/types.ts';
 
 test('1) normal employee totalPayrollCost equals payableAmount + totalInsurance30 + payrollTax', () => {
@@ -351,3 +356,186 @@ test('4) calculateProgressivePayrollTax matches all fallback tiers and custom br
     Math.round(80_000_000 * 0.12 + 40_000_000 * 0.25)
   );
 });
+
+test('5) Eidi and Severance use 30-day/365-day proration by default and support configurable salary items per period', () => {
+  const baseMonthlySalary = 150_000_000;
+  const seniorityBase = 12_000_000;
+  const housingAllowance = 9_000_000;
+
+  const emptyDb = {
+    eidiSalaryItems: [],
+    severanceSalaryItems: [],
+  } as unknown as AppDatabase;
+
+  const emp = { employeeCode: '401', contractStartDate: '1405/01/01' };
+  const lookup = { contractStartDate: '1405/01/01', monthDate: '1405/01/01' };
+
+  // Default (unconfigured): 15 days worked uses only baseMonthlySalary / 365 * 15
+  const def15 = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(lookup, emp, emptyDb, 'p-1'),
+    severanceConfig: getSeveranceSalaryItemsForContract(lookup, emp, emptyDb, 'p-1'),
+    amounts: { baseMonthlySalary, seniorityBase, housingAllowance },
+    workedDays: 15,
+  });
+  assert.equal(def15.eidiMonthlyBase, baseMonthlySalary);
+  assert.equal(def15.severanceMonthlyBase, baseMonthlySalary);
+  assert.equal(def15.monthlyYearsBenefit, Math.round((baseMonthlySalary / 365) * 15));
+  assert.equal(def15.monthlyEidi, Math.round(((baseMonthlySalary * 2) / 365) * 15));
+
+  // Zero worked days -> zero Eidi & Severance
+  const def0 = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(lookup, emp, emptyDb, 'p-1'),
+    severanceConfig: getSeveranceSalaryItemsForContract(lookup, emp, emptyDb, 'p-1'),
+    amounts: { baseMonthlySalary, seniorityBase, housingAllowance },
+    workedDays: 0,
+  });
+  assert.equal(def0.monthlyYearsBenefit, 0);
+  assert.equal(def0.monthlyEidi, 0);
+
+  // Configured items in p-1 (with duplicate baseYearsRate in range) and different items in p-2
+  const configuredDb = {
+    eidiSalaryItems: [
+      { id: 'eid-1', periodId: 'p-1', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'dailyBaseSalary', itemName: 'حقوق پایه روزانه' },
+      { id: 'eid-2', periodId: 'p-1', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'baseYearsRate', itemName: 'پایه سنوات' },
+      { id: 'eid-3', periodId: 'p-1', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'baseYearsRate', itemName: 'پایه سنوات تکراری' },
+      { id: 'eid-p2', periodId: 'p-2', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'housingAllowance', itemName: 'حق مسکن' },
+    ],
+    severanceSalaryItems: [
+      { id: 'svr-1', periodId: 'p-1', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'dailyBaseSalary', itemName: 'حقوق پایه روزانه' },
+      { id: 'svr-2', periodId: 'p-1', startDate: '1405/01/01', endDate: '1405/12/29', itemKey: 'baseYearsRate', itemName: 'پایه سنوات' },
+    ],
+  } as unknown as AppDatabase;
+
+  const cfgP1 = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(lookup, emp, configuredDb, 'p-1'),
+    severanceConfig: getSeveranceSalaryItemsForContract(lookup, emp, configuredDb, 'p-1'),
+    amounts: { baseMonthlySalary, seniorityBase, housingAllowance },
+    workedDays: 15,
+  });
+  const expectedBase = baseMonthlySalary + seniorityBase;
+  assert.equal(cfgP1.eidiMonthlyBase, expectedBase);
+  assert.equal(cfgP1.severanceMonthlyBase, expectedBase);
+  assert.equal(cfgP1.monthlyYearsBenefit, Math.round((expectedBase / 365) * 15));
+  assert.equal(cfgP1.monthlyEidi, Math.round(((expectedBase * 2) / 365) * 15));
+
+  // Period p-2 only sees its own configured item (housingAllowance for Eidi, default for Severance)
+  const cfgP2 = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(lookup, emp, configuredDb, 'p-2'),
+    severanceConfig: getSeveranceSalaryItemsForContract(lookup, emp, configuredDb, 'p-2'),
+    amounts: { baseMonthlySalary, seniorityBase, housingAllowance },
+    workedDays: 30,
+  });
+  assert.equal(cfgP2.eidiMonthlyBase, housingAllowance);
+  assert.equal(cfgP2.severanceMonthlyBase, baseMonthlySalary);
+});
+
+test('6) daily-wage employees (isDailyWage: true) have zero overtime, holiday, and Friday amounts while preserving hours', () => {
+  const makeEmp = (isDailyWage: boolean): Personnel => ({
+    id: isDailyWage ? 'emp-dw' : 'emp-reg',
+    periodId: 'p-1',
+    employeeCode: isDailyWage ? '502' : '501',
+    attendanceCode: isDailyWage ? '502' : '501',
+    firstName: isDailyWage ? 'رضا' : 'مهدی',
+    lastName: isDailyWage ? 'روزمزد' : 'عادی',
+    fullName: isDailyWage ? 'رضا روزمزد' : 'مهدی عادی',
+    mobile: '09120000001',
+    role: 'کارگر',
+    isActive: true,
+    isMarried: false,
+    isDailyWage,
+    baseSalary: 120_000_000,
+    hasInsurance: true,
+    childrenCount: 0,
+    insuranceHistory: '',
+  });
+
+  const regEmp = makeEmp(false);
+  const dwEmp = makeEmp(true);
+
+  const makeAttendance = (emp: Personnel) => [
+    // Regular weekday with extra hours -> overtime
+    {
+      id: `att-${emp.employeeCode}-wd`,
+      periodId: 'p-1',
+      employeeId: emp.id,
+      attendanceCode: emp.attendanceCode,
+      date: '1404/02/08',
+      year: 1404,
+      month: 2,
+      times: ['08:00', '16:00'],
+    },
+    // Official holiday -> holiday work
+    {
+      id: `att-${emp.employeeCode}-hd`,
+      periodId: 'p-1',
+      employeeId: emp.id,
+      attendanceCode: emp.attendanceCode,
+      date: '1404/02/10',
+      year: 1404,
+      month: 2,
+      times: ['08:00', '16:00'],
+    },
+    // Friday (1404/02/12 = Friday, 2025-05-02) -> friday work
+    {
+      id: `att-${emp.employeeCode}-fr`,
+      periodId: 'p-1',
+      employeeId: emp.id,
+      attendanceCode: emp.attendanceCode,
+      date: '1404/02/12',
+      year: 1404,
+      month: 2,
+      times: ['08:00', '16:00'],
+    },
+  ];
+
+  const db = {
+    periods: [{ id: 'p-1', title: 'دوره ۱۴۰۴', startDate: '1404/01/01', endDate: '1404/12/29', isLocked: false }],
+    personnel: [regEmp, dwEmp],
+    monthlyWorkdaySettings: [
+      {
+        id: 'mws-p1',
+        periodId: 'p-1',
+        year: 1404,
+        month: 2,
+        daysInMonth: 31,
+        fridaysCount: 4,
+        nonFridayHolidays: 1,
+        workingDaysCount: 26,
+        requiredWorkHours: 4,
+      },
+    ],
+    officialHolidays: [{ id: 'oh-p1', periodId: 'p-1', year: 1404, date: '1404/02/10' }],
+    productionSections: [],
+    attendanceRecords: [...makeAttendance(regEmp), ...makeAttendance(dwEmp)],
+  } as unknown as AppDatabase;
+
+  const regSnap = computeMonthlyPayrollSnapshotForEmployee(db, 'p-1', regEmp, undefined, 1404, 2);
+  const dwSnap = computeMonthlyPayrollSnapshotForEmployee(db, 'p-1', dwEmp, undefined, 1404, 2);
+
+  assert.ok(regSnap);
+  assert.ok(dwSnap);
+
+  // Regular employee gets positive hours AND positive amounts
+  assert.ok(regSnap.overtimeHours > 0);
+  assert.ok(regSnap.holidayWorkHours > 0);
+  assert.ok(regSnap.fridayWorkHours > 0);
+  assert.ok(regSnap.overtimeAmount > 0);
+  assert.ok(regSnap.holidayWorkAmount > 0);
+  assert.ok(regSnap.fridayWorkAmount > 0);
+
+  // Daily-wage employee keeps identical worked hours, but ALL three amounts are 0
+  assert.equal(dwSnap.overtimeHours, regSnap.overtimeHours);
+  assert.equal(dwSnap.holidayWorkHours, regSnap.holidayWorkHours);
+  assert.equal(dwSnap.fridayWorkHours, regSnap.fridayWorkHours);
+  assert.equal(dwSnap.overtimeAmount, 0);
+  assert.equal(dwSnap.holidayWorkAmount, 0);
+  assert.equal(dwSnap.fridayWorkAmount, 0);
+
+  // Gross salary excludes the zeroed overtime/holiday/friday amounts
+  assert.equal(
+    regSnap.grossSalary - dwSnap.grossSalary,
+    regSnap.overtimeAmount + regSnap.holidayWorkAmount + regSnap.fridayWorkAmount
+  );
+});
+
+

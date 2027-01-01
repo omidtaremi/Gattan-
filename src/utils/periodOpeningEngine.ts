@@ -71,6 +71,8 @@ export const OPENING_MASTER_GROUPS: OpeningMasterGroup[] = [
       'seniorityRateRules',
       'insuredSalaryItems',
       'leaveBuyoutSalaryItems',
+      'eidiSalaryItems',
+      'severanceSalaryItems',
       'taxableSalaryItems',
       'monthlyWorkdaySettings',
       'officialHolidays',

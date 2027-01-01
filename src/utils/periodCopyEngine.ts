@@ -67,6 +67,8 @@ export type CopySectionKey =
   | 'seniorityRateRules'
   | 'insuredSalaryItems'
   | 'leaveBuyoutSalaryItems'
+  | 'eidiSalaryItems'
+  | 'severanceSalaryItems'
   | 'taxableSalaryItems'
   | 'payrollPeriods'
   | 'attendanceRecords'
@@ -160,6 +162,8 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
   seniorityRateRules: { key: 'seniorityRateRules', title: 'جدول پایه سنوات', description: 'نرخ روزانه سنوات بر اساس سابقه' },
   insuredSalaryItems: { key: 'insuredSalaryItems', title: 'اقلام مشمول بیمه', description: 'آیتم‌های حقوقی مشمول کسر حق بیمه' },
   leaveBuyoutSalaryItems: { key: 'leaveBuyoutSalaryItems', title: 'اقلام مبنای بازخرید مرخصی', description: 'آیتم‌های مبنای محاسبه مرخصی' },
+  eidiSalaryItems: { key: 'eidiSalaryItems', title: 'اقلام مشمول عیدی و پاداش', description: 'آیتم‌های حقوقی مبنای محاسبه عیدی و پاداش ماهانه' },
+  severanceSalaryItems: { key: 'severanceSalaryItems', title: 'اقلام مشمول سنوات', description: 'آیتم‌های حقوقی مبنای محاسبه سنوات پایان کار ماهانه' },
   taxableSalaryItems: { key: 'taxableSalaryItems', title: 'اقلام مشمول مالیات', description: 'آیتم‌های حقوقی مشمول مالیات' },
   payrollPeriods: { key: 'payrollPeriods', title: 'لیست‌های حقوق ماهانه', description: 'دوره‌های حقوق همراه با ریز فیش پرسنل' },
   attendanceRecords: { key: 'attendanceRecords', title: 'سوابق تردد پرسنل', description: 'ورود و خروج‌های ثبت‌شده پرسنل' },
@@ -831,6 +835,8 @@ function getBusinessSignature(section: CopySectionKey, rec: any): string {
       return `${norm(rec.prefix)}::${norm(rec.name)}`;
     case 'insuredSalaryItems':
     case 'leaveBuyoutSalaryItems':
+    case 'eidiSalaryItems':
+    case 'severanceSalaryItems':
     case 'taxableSalaryItems':
       return norm(rec.itemKey || rec.itemName);
     case 'taxExemptions':
@@ -2073,6 +2079,8 @@ export const MASTER_DATA_COPY_SECTIONS: CopySectionKey[] = [
   'seniorityRateRules',
   'insuredSalaryItems',
   'leaveBuyoutSalaryItems',
+  'eidiSalaryItems',
+  'severanceSalaryItems',
   'taxableSalaryItems',
   'periodOverheads',
   'dibalScales',

@@ -75,6 +75,8 @@ export const COLLECTION_ID_PREFIXES: Record<string, string> = {
   seniorityRateRules: 'snr',
   insuredSalaryItems: 'ins',
   leaveBuyoutSalaryItems: 'lbo',
+  eidiSalaryItems: 'eid',
+  severanceSalaryItems: 'svr',
   taxableSalaryItems: 'txi',
   taxExemptions: 'txe',
   taxBrackets: 'txb',

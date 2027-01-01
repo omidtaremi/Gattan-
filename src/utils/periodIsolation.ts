@@ -72,6 +72,8 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'seniorityRateRules',
   'insuredSalaryItems',
   'leaveBuyoutSalaryItems',
+  'eidiSalaryItems',
+  'severanceSalaryItems',
   'taxableSalaryItems',
   'taxExemptions',
   'taxBrackets',

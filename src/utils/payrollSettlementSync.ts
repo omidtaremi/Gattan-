@@ -422,13 +422,18 @@ export function solveMonthlyJobAllowanceForAgreedNet(
   };
 }
 
-export function getLeaveBuyoutSalaryItemsForContract(
+export interface ScopedSalaryItemResult {
+  periodId: string;
+  items: any[];
+  isConfigured: boolean;
+}
+
+function resolveScopedSalaryItemsForContract(
+  rawItems: any[],
   c: any,
   emp: any,
-  db: AppDatabase,
   fallbackPeriodId: string
-): { periodId: string; items: any[]; isConfigured: boolean } {
-  const rawItems = db.leaveBuyoutSalaryItems || [];
+): ScopedSalaryItemResult {
   const allItems = fallbackPeriodId
     ? rawItems.filter((item: any) => item.periodId === fallbackPeriodId)
     : rawItems;
@@ -510,6 +515,116 @@ export function getLeaveBuyoutSalaryItemsForContract(
 
   // 3. No configured rule for this year/range -> caller applies legal default items
   return { periodId: fallbackPeriodId, items: [], isConfigured: false };
+}
+
+export function getLeaveBuyoutSalaryItemsForContract(
+  c: any,
+  emp: any,
+  db: AppDatabase,
+  fallbackPeriodId: string
+): ScopedSalaryItemResult {
+  return resolveScopedSalaryItemsForContract(db.leaveBuyoutSalaryItems || [], c, emp, fallbackPeriodId);
+}
+
+export function getEidiSalaryItemsForContract(
+  c: any,
+  emp: any,
+  db: AppDatabase,
+  fallbackPeriodId: string
+): ScopedSalaryItemResult {
+  return resolveScopedSalaryItemsForContract(db.eidiSalaryItems || [], c, emp, fallbackPeriodId);
+}
+
+export function getSeveranceSalaryItemsForContract(
+  c: any,
+  emp: any,
+  db: AppDatabase,
+  fallbackPeriodId: string
+): ScopedSalaryItemResult {
+  return resolveScopedSalaryItemsForContract(db.severanceSalaryItems || [], c, emp, fallbackPeriodId);
+}
+
+export interface EidiAndSeveranceBaseAmounts {
+  baseMonthlySalary: number;
+  dailyInsuranceMonthlySalary?: number;
+  housingAllowance?: number;
+  foodAllowance?: number;
+  childAllowance?: number;
+  marriageAllowance?: number;
+  seniorityBase?: number;
+  jobAllowance?: number;
+}
+
+function sumConfiguredSalaryBase(
+  config: ScopedSalaryItemResult,
+  amounts: EidiAndSeveranceBaseAmounts
+): number {
+  const base30 = Math.max(0, Number(amounts.baseMonthlySalary) || 0);
+  if (!config || !config.isConfigured || config.items.length === 0) {
+    return base30;
+  }
+  const uniqueKeys = new Set<string>(config.items.map((item: any) => String(item.itemKey || '')).filter(Boolean));
+  if (uniqueKeys.size === 0) {
+    return base30;
+  }
+  let total = 0;
+  uniqueKeys.forEach((key) => {
+    switch (key) {
+      case 'dailyBaseSalary':
+      case 'baseSalary':
+        total += base30;
+        break;
+      case 'dailyInsuranceSalary':
+        total += Math.max(0, Number(amounts.dailyInsuranceMonthlySalary) || 0);
+        break;
+      case 'housingAllowance':
+        total += Math.max(0, Number(amounts.housingAllowance) || 0);
+        break;
+      case 'foodAllowance':
+        total += Math.max(0, Number(amounts.foodAllowance) || 0);
+        break;
+      case 'childAllowance':
+        total += Math.max(0, Number(amounts.childAllowance) || 0);
+        break;
+      case 'marriageAllowance':
+        total += Math.max(0, Number(amounts.marriageAllowance) || 0);
+        break;
+      case 'baseYearsRate':
+      case 'seniorityBase':
+        total += Math.max(0, Number(amounts.seniorityBase) || 0);
+        break;
+      case 'jobAllowance':
+        total += Math.max(0, Number(amounts.jobAllowance) || 0);
+        break;
+      default:
+        break;
+    }
+  });
+  return total;
+}
+
+export function computeEidiAndSeveranceMonthlyAmounts(params: {
+  eidiConfig: ScopedSalaryItemResult;
+  severanceConfig: ScopedSalaryItemResult;
+  amounts: EidiAndSeveranceBaseAmounts;
+  workedDays: number;
+}): {
+  eidiMonthlyBase: number;
+  severanceMonthlyBase: number;
+  monthlyEidi: number;
+  monthlyYearsBenefit: number;
+} {
+  const days = Math.max(0, Number(params.workedDays) || 0);
+  const eidiMonthlyBase = sumConfiguredSalaryBase(params.eidiConfig, params.amounts);
+  const severanceMonthlyBase = sumConfiguredSalaryBase(params.severanceConfig, params.amounts);
+  const monthlyYearsBenefit = Math.round((severanceMonthlyBase / 365) * days);
+  const monthlyEidi = Math.round(((eidiMonthlyBase * 2) / 365) * days);
+  return {
+    eidiMonthlyBase,
+    severanceMonthlyBase,
+    monthlyEidi,
+    monthlyYearsBenefit,
+  };
 }
 
 export interface PayrollMonthSnapshot {
@@ -2281,14 +2396,15 @@ export function computeMonthlyPayrollSnapshotForEmployee(
   const holidayWorkHours = roundMinutesToHour(perf.finalHolidayMinutes);
   const fridayWorkHours = roundMinutesToHour(perf.finalFridayMinutes);
 
-  const overtimeAmount = Math.round(overtimeHours * ratesResolved.overtimeHourlyRateVal);
-  const holidayWorkAmount = Math.round(holidayWorkHours * ratesResolved.holidayWorkHourlyRateVal);
-  const fridayWorkAmount = Math.round(fridayWorkHours * ratesResolved.fridayWorkHourlyRateVal);
+  const isDailyWageEmployee = Boolean(emp.isDailyWage);
+  const overtimeAmount = isDailyWageEmployee ? 0 : Math.round(overtimeHours * ratesResolved.overtimeHourlyRateVal);
+  const holidayWorkAmount = isDailyWageEmployee ? 0 : Math.round(holidayWorkHours * ratesResolved.holidayWorkHourlyRateVal);
+  const fridayWorkAmount = isDailyWageEmployee ? 0 : Math.round(fridayWorkHours * ratesResolved.fridayWorkHourlyRateVal);
 
   const baseSalary = Math.round(contractDailyBaseSalary * workedDays);
   const contractBaseMonthlySalary = effectiveContract
-    ? (effectiveContract.contractBaseSalary || (effectiveContract.contractDailySalary ? effectiveContract.contractDailySalary * td : contractDailyBaseSalary * td))
-    : (contractDailyBaseSalary * td);
+    ? (effectiveContract.contractBaseSalary || (effectiveContract.contractDailySalary ? effectiveContract.contractDailySalary * 30 : contractDailyBaseSalary * 30))
+    : (contractDailyBaseSalary * 30);
 
   const contractFoodVal =
     (effectiveContract as any)?.calculatedFoodAllowance ??
@@ -2357,14 +2473,33 @@ export function computeMonthlyPayrollSnapshotForEmployee(
       const targetNet26 = dailyWageVal * 26;
       const refWorkDays = 26;
       const refMonthDays = 30;
+      const refMonthDate = `${targetYear}/${String(targetMonth).padStart(2, '0')}/01`;
+      const solverLookupContract = { ...(effectiveContract || {}), monthDate: refMonthDate };
+      const solverEidiCfg = getEidiSalaryItemsForContract(solverLookupContract, emp, db, activePeriodId);
+      const solverSevCfg = getSeveranceSalaryItemsForContract(solverLookupContract, emp, db, activePeriodId);
+      const solverFallbackEs = computeEidiAndSeveranceMonthlyAmounts({
+        eidiConfig: solverEidiCfg,
+        severanceConfig: solverSevCfg,
+        amounts: {
+          baseMonthlySalary: contractBaseMonthlySalary,
+          dailyInsuranceMonthlySalary: contractDailyIns * 30,
+          housingAllowance: contractHousingVal,
+          foodAllowance: contractFoodVal,
+          childAllowance: contractChildVal,
+          marriageAllowance: contractMarriageVal,
+          seniorityBase: contractSeniorityBaseValue,
+          jobAllowance: effectiveContract?.jobAllowance ?? emp.jobAllowance ?? 0,
+        },
+        workedDays: 30,
+      });
       const solverMonthlyEidiVal =
         (effectiveContract as any)?.calculatedMonthlyEidi ??
         effectiveContract?.contract?.calculatedMonthlyEidi ??
-        Math.round((contractDailyBaseSalary * 30 * 2) / 12);
+        solverFallbackEs.monthlyEidi;
       const solverMonthlyYearsVal =
         (effectiveContract as any)?.calculatedMonthlyYears ??
         effectiveContract?.contract?.calculatedMonthlyYears ??
-        Math.round((contractDailyBaseSalary * 30) / 12);
+        solverFallbackEs.monthlyYearsBenefit;
 
       const baseSalaryCalc = Math.round(contractDailyBaseSalary * refWorkDays);
       const foodAllowanceCalc = Math.round((contractFoodVal / refMonthDays) * refWorkDays);
@@ -2437,8 +2572,25 @@ export function computeMonthlyPayrollSnapshotForEmployee(
   const childAllowance = td > 0 ? Math.round((contractChildVal / td) * workedDays) : 0;
   const marriageAllowance = td > 0 ? Math.round((contractMarriageVal / td) * workedDays) : 0;
   const seniorityBase = Math.round((contractSeniorityBaseValue / 30) * workedDays);
-  const monthlyYearsBenefit = Math.round((contractBaseMonthlySalary / 365) * workedDays);
-  const monthlyEidi = Math.round(((contractBaseMonthlySalary * 2) / 365) * workedDays);
+  const monthRefDate = `${targetYear}/${String(targetMonth).padStart(2, '0')}/01`;
+  const monthItemLookupContract = { ...(effectiveContract || {}), monthDate: monthRefDate };
+  const eidiCfg = getEidiSalaryItemsForContract(monthItemLookupContract, emp, db, activePeriodId);
+  const severanceCfg = getSeveranceSalaryItemsForContract(monthItemLookupContract, emp, db, activePeriodId);
+  const { monthlyYearsBenefit, monthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: eidiCfg,
+    severanceConfig: severanceCfg,
+    amounts: {
+      baseMonthlySalary: contractBaseMonthlySalary,
+      dailyInsuranceMonthlySalary: (contractDailyIns > 0 ? contractDailyIns : contractDailyBaseSalary) * 30,
+      housingAllowance: contractHousingVal,
+      foodAllowance: contractFoodVal,
+      childAllowance: contractChildVal,
+      marriageAllowance: contractMarriageVal,
+      seniorityBase: contractSeniorityBaseValue,
+      jobAllowance: calJobAllowance,
+    },
+    workedDays,
+  });
 
   const effectiveDailyIns =
     contractDailyIns > 0

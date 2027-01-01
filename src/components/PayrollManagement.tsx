@@ -29,13 +29,16 @@ import {
 } from '../services/documentNumberingClient';
 import {
   DEFAULT_MONTHLY_LEAVE_HM,
+  computeEidiAndSeveranceMonthlyAmounts,
   computeProportionalSystemWorkDays,
   didEmployeeDepartInMonth,
   didSettleLeaveThroughMonth,
   findFirstAttendanceDateForCode,
   findLastAttendanceDateForEmployee,
   formatMonthlyLeaveHM,
+  getEidiSalaryItemsForContract,
   getMonthlyLeaveMinutesForYearMonth,
+  getSeveranceSalaryItemsForContract,
   isDepartedOrSettlingInMonth,
   normalizeMonthlyLeaveHMInput,
   ProvisionalSettlementPreview,
@@ -79,7 +82,7 @@ import {
 import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { 
   Users, Search, Plus, Trash, Trash2, Printer, CheckCircle, FileSpreadsheet, Sparkles, Layers,
-  DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
+  DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy, Gift,
   FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Lock, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows, ListOrdered
 } from 'lucide-react';
 import { PayrollDetailedGlModal } from './payroll/PayrollDetailedGlModal';
@@ -1065,9 +1068,6 @@ const getContractNetPayableHelper = (c: any, emp: any, db: AppDatabase, activePe
   const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
   const calMarriageAllowance = isMarried ? calMarriageRate : 0;
 
-  const calMonthlyYears = Math.round((calBaseSalary / 365) * 30);
-  const calMonthlyEidi = Math.round(((calBaseSalary * 2) / 365) * 30);
-
   const isInsured = emp.hasInsurance !== false;
   const hasComplementary = emp.complementaryInsurance === true;
   const calSupplementaryPremium = hasComplementary ? (emp.supplementaryInsurancePremium || 0) : 0;
@@ -1120,6 +1120,23 @@ const getContractNetPayableHelper = (c: any, emp: any, db: AppDatabase, activePe
   }
 
   let calJobAllowance = c.jobAllowance !== undefined ? c.jobAllowance : (emp.jobAllowance || 0);
+
+  const helperDailyInsForEs = c?.contractDailyInsuranceSalary || (activeRates ? activeRates.dailyInsuranceSalary : calDailyBaseSalary);
+  const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(c, emp, db, activePeriodId),
+    severanceConfig: getSeveranceSalaryItemsForContract(c, emp, db, activePeriodId),
+    amounts: {
+      baseMonthlySalary: calBaseSalary,
+      dailyInsuranceMonthlySalary: helperDailyInsForEs * 30,
+      housingAllowance: calHousingAllowance,
+      foodAllowance: calFoodAllowance,
+      childAllowance: calChildAllowance,
+      marriageAllowance: calMarriageAllowance,
+      seniorityBase: calSeniorityBase,
+      jobAllowance: calJobAllowance,
+    },
+    workedDays: 30,
+  });
 
   if ((emp?.isDailyWage || c?.contractDailyWageAmount > 0) && (c?.contractDailyWageAmount || emp?.contractDailyWageAmount)) {
     const dailyWageVal = c.contractDailyWageAmount || emp.contractDailyWageAmount || 0;
@@ -1288,9 +1305,6 @@ const calculateContractFieldsForDb = (
   const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
   const calMarriageAllowance = isMarried ? calMarriageRate : 0;
 
-  const calMonthlyYears = Math.round((calBaseSalary / 365) * 30);
-  const calMonthlyEidi = Math.round(((calBaseSalary * 2) / 365) * 30);
-
   const isInsured = emp.hasInsurance !== false;
   const hasComplementary = emp.complementaryInsurance === true;
   const calSupplementaryPremium = hasComplementary ? (emp.supplementaryInsurancePremium || 0) : 0;
@@ -1392,6 +1406,23 @@ const calculateContractFieldsForDb = (
   }
 
   let calJobAllowance = c?.jobAllowance !== undefined ? c.jobAllowance : (emp.jobAllowance || 0);
+
+  const dbHelperDailyInsForEs = c?.contractDailyInsuranceSalary || (activeRates ? activeRates.dailyInsuranceSalary : calDailyBaseSalary);
+  const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+    eidiConfig: getEidiSalaryItemsForContract(c, emp, db, activePeriodId),
+    severanceConfig: getSeveranceSalaryItemsForContract(c, emp, db, activePeriodId),
+    amounts: {
+      baseMonthlySalary: calBaseSalary,
+      dailyInsuranceMonthlySalary: dbHelperDailyInsForEs * 30,
+      housingAllowance: calHousingAllowance,
+      foodAllowance: calFoodAllowance,
+      childAllowance: calChildAllowance,
+      marriageAllowance: calMarriageAllowance,
+      seniorityBase: calSeniorityBase,
+      jobAllowance: calJobAllowance,
+    },
+    workedDays: 30,
+  });
 
   if ((emp?.isDailyWage || c?.contractDailyWageAmount > 0) && (c?.contractDailyWageAmount || emp?.contractDailyWageAmount)) {
     const dailyWageVal = c.contractDailyWageAmount || emp.contractDailyWageAmount || 0;
@@ -1761,7 +1792,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [activeTab, setActiveTab] = useState<'employees' | 'org_chart' | 'allocation_board' | 'payroll' | 'payrollConstants' | 'contracts' | 'attendanceSettings' | 'settlement'>('payroll');
   const [employeesSubTab, setEmployeesSubTab] = useState<'roster' | 'departments' | 'personnel_categories'>('roster');
   const [isSectionFormOpen, setIsSectionFormOpen] = useState<boolean>(false);
-  const [constantsSubTab, setConstantsSubTab] = useState<'baseRates' | 'insured' | 'leaveBuyout' | 'taxable' | 'seniority'>('baseRates');
+  const [constantsSubTab, setConstantsSubTab] = useState<'baseRates' | 'insured' | 'leaveBuyout' | 'eidi' | 'severance' | 'taxable' | 'seniority'>('baseRates');
   const [isConstantFormOpen, setIsConstantFormOpen] = useState<boolean>(false);
   const [isContractFormOpen, setIsContractFormOpen] = useState<boolean>(false);
   const personnelFormTopRef = React.useRef<HTMLDivElement | null>(null);
@@ -2982,16 +3013,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const prevRates = (db.salaryBaseRates || []).filter(r => r.periodId === prevId);
     const prevInsured = (db.insuredSalaryItems || []).filter(item => item.periodId === prevId);
     const prevLeaveBuyout = (db.leaveBuyoutSalaryItems || []).filter(item => item.periodId === prevId);
+    const prevEidi = (db.eidiSalaryItems || []).filter(item => item.periodId === prevId);
+    const prevSeverance = (db.severanceSalaryItems || []).filter(item => item.periodId === prevId);
     const prevTaxable = (db.taxableSalaryItems || []).filter(item => item.periodId === prevId);
 
-    if (prevRates.length === 0 && prevInsured.length === 0 && prevLeaveBuyout.length === 0 && prevTaxable.length === 0) {
-      feedback.error('هیچ قانون، ثوابت دستمزد یا آیتم‌های مشمول بیمه، بازخرید مرخصی و مالیاتی در دوره قبلی یافت نشد.');
+    if (prevRates.length === 0 && prevInsured.length === 0 && prevLeaveBuyout.length === 0 && prevEidi.length === 0 && prevSeverance.length === 0 && prevTaxable.length === 0) {
+      feedback.error('هیچ قانون، ثوابت دستمزد یا آیتم‌های مشمول بیمه، بازخرید مرخصی، عیدی، سنوات و مالیاتی در دوره قبلی یافت نشد.');
       return;
     }
 
     const activeRates = (db.salaryBaseRates || []).filter(r => r.periodId === activePeriodId);
     const activeInsured = (db.insuredSalaryItems || []).filter(item => item.periodId === activePeriodId);
     const activeLeaveBuyout = (db.leaveBuyoutSalaryItems || []).filter(item => item.periodId === activePeriodId);
+    const activeEidi = (db.eidiSalaryItems || []).filter(item => item.periodId === activePeriodId);
+    const activeSeverance = (db.severanceSalaryItems || []).filter(item => item.periodId === activePeriodId);
     const activeTaxable = (db.taxableSalaryItems || []).filter(item => item.periodId === activePeriodId);
     
     let addedCount = 0;
@@ -3040,6 +3075,36 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       }
     });
 
+    let addedEidiCount = 0;
+    const newEidiItems: any[] = [];
+    const nextEidiId = createSimpleIdGenerator(db.eidiSalaryItems || [], getPrefixForCollection('eidiSalaryItems'));
+    prevEidi.forEach(item => {
+      const isDup = activeEidi.some(i => i.itemKey === item.itemKey);
+      if (!isDup) {
+        newEidiItems.push({
+          ...item,
+          id: nextEidiId(),
+          periodId: activePeriodId
+        });
+        addedEidiCount++;
+      }
+    });
+
+    let addedSeveranceCount = 0;
+    const newSeveranceItems: any[] = [];
+    const nextSeveranceId = createSimpleIdGenerator(db.severanceSalaryItems || [], getPrefixForCollection('severanceSalaryItems'));
+    prevSeverance.forEach(item => {
+      const isDup = activeSeverance.some(i => i.itemKey === item.itemKey);
+      if (!isDup) {
+        newSeveranceItems.push({
+          ...item,
+          id: nextSeveranceId(),
+          periodId: activePeriodId
+        });
+        addedSeveranceCount++;
+      }
+    });
+
     let addedTaxableCount = 0;
     const newTaxableItems: any[] = [];
     const nextTaxableId = createSimpleIdGenerator(db.taxableSalaryItems || [], getPrefixForCollection('taxableSalaryItems'));
@@ -3055,7 +3120,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       }
     });
 
-    if (addedCount === 0 && addedInsuredCount === 0 && addedLeaveBuyoutCount === 0 && addedTaxableCount === 0) {
+    if (addedCount === 0 && addedInsuredCount === 0 && addedLeaveBuyoutCount === 0 && addedEidiCount === 0 && addedSeveranceCount === 0 && addedTaxableCount === 0) {
       feedback.info('تمامی ثوابت و آیتم‌های مشمول دوره قبل از پیش در این دوره وجود دارند.');
       return;
     }
@@ -3065,6 +3130,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       salaryBaseRates: [...(db.salaryBaseRates || []), ...newRates],
       insuredSalaryItems: [...(db.insuredSalaryItems || []), ...newInsuredItems],
       leaveBuyoutSalaryItems: [...(db.leaveBuyoutSalaryItems || []), ...newLeaveBuyoutItems],
+      eidiSalaryItems: [...(db.eidiSalaryItems || []), ...newEidiItems],
+      severanceSalaryItems: [...(db.severanceSalaryItems || []), ...newSeveranceItems],
       taxableSalaryItems: [...(db.taxableSalaryItems || []), ...newTaxableItems]
     });
 
@@ -3072,6 +3139,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (addedCount > 0) summaryParts.push(`${toPersianDigits(addedCount)} قانون ثوابت`);
     if (addedInsuredCount > 0) summaryParts.push(`${toPersianDigits(addedInsuredCount)} آیتم مشمول بیمه`);
     if (addedLeaveBuyoutCount > 0) summaryParts.push(`${toPersianDigits(addedLeaveBuyoutCount)} آیتم مشمول بازخرید مرخصی`);
+    if (addedEidiCount > 0) summaryParts.push(`${toPersianDigits(addedEidiCount)} آیتم مشمول عیدی`);
+    if (addedSeveranceCount > 0) summaryParts.push(`${toPersianDigits(addedSeveranceCount)} آیتم مشمول سنوات`);
     if (addedTaxableCount > 0) summaryParts.push(`${toPersianDigits(addedTaxableCount)} آیتم مشمول مالیات`);
 
     feedback.success(`${summaryParts.join(' و ')} از دوره قبل با موفقیت کپی شد.`);
@@ -4538,8 +4607,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const totalAllowances = empContract ? (calHousingAllowance + calFoodAllowance + baseChildAllowance) : 0;
 
       const contractBaseMonthlySalary = empContract
-        ? (empContract.contractBaseSalary || (empContract.contractDailySalary ? empContract.contractDailySalary * totalDaysInMonth : (contractDailyBaseSalary * totalDaysInMonth)))
-        : (contractDailyBaseSalary * totalDaysInMonth);
+        ? (empContract.contractBaseSalary || (empContract.contractDailySalary ? empContract.contractDailySalary * 30 : (contractDailyBaseSalary * 30)))
+        : (contractDailyBaseSalary * 30);
 
       let contractSeniorityBaseValue = 0;
       if (empContract) {
@@ -4577,8 +4646,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           const solverIsMarried = emp.maritalStatus === 'متاهل' || emp.isMarried;
           const solverMarriageAllowanceVal = (empContract as any)?.calculatedMarriageAllowance ?? empContract?.contract?.calculatedMarriageAllowance ?? (solverIsMarried ? (activeRates ? activeRates.marriageAllowance : 5000000) : 0);
           const solverSeniorityBaseVal = contractSeniorityBaseValue || calSeniorityBase;
-          const solverMonthlyEidiVal = (empContract as any)?.calculatedMonthlyEidi ?? empContract?.contract?.calculatedMonthlyEidi ?? Math.round((contractDailyBaseSalary * 30 * 2) / 12);
-          const solverMonthlyYearsVal = (empContract as any)?.calculatedMonthlyYears ?? empContract?.contract?.calculatedMonthlyYears ?? Math.round((contractDailyBaseSalary * 30) / 12);
+          const solverMonthRefDate = `${calcYear}/${String(calcMonth).padStart(2, '0')}/01`;
+          const solverLookupContract = { ...(empContract || {}), monthDate: solverMonthRefDate };
+          const solverFallbackEs = computeEidiAndSeveranceMonthlyAmounts({
+            eidiConfig: getEidiSalaryItemsForContract(solverLookupContract, emp, db, activePeriodId),
+            severanceConfig: getSeveranceSalaryItemsForContract(solverLookupContract, emp, db, activePeriodId),
+            amounts: {
+              baseMonthlySalary: contractBaseMonthlySalary,
+              dailyInsuranceMonthlySalary: (empContract?.contractDailyInsuranceSalary || (activeRates ? activeRates.dailyInsuranceSalary : contractDailyBaseSalary)) * 30,
+              housingAllowance: solverHousingAllowanceVal,
+              foodAllowance: solverFoodAllowanceVal,
+              childAllowance: solverChildAllowanceVal,
+              marriageAllowance: solverMarriageAllowanceVal,
+              seniorityBase: solverSeniorityBaseVal,
+              jobAllowance: calJobAllowance,
+            },
+            workedDays: 30,
+          });
+          const solverMonthlyEidiVal = (empContract as any)?.calculatedMonthlyEidi ?? empContract?.contract?.calculatedMonthlyEidi ?? solverFallbackEs.monthlyEidi;
+          const solverMonthlyYearsVal = (empContract as any)?.calculatedMonthlyYears ?? empContract?.contract?.calculatedMonthlyYears ?? solverFallbackEs.monthlyYearsBenefit;
 
           const refWorkDays = 26;
           const totalDaysInMonthRef = 30;
@@ -5000,9 +5086,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const roundedHolidayHours = roundMinutesToHourHelper(finalHolidayMinutes);
       const totalOvertimeHours = roundedOtHours;
 
-      const overtimePay = Math.round(roundedOtHours * b.overtimeHourlyRateVal);
-      const holidayWorkPay = Math.round(roundedHolidayHours * b.holidayWorkHourlyRateVal);
-      const fridayWorkPay = b.fridayWorkPay;
+      const isDailyWageEmployee = Boolean(emp.isDailyWage);
+      const overtimePay = isDailyWageEmployee ? 0 : Math.round(roundedOtHours * b.overtimeHourlyRateVal);
+      const holidayWorkPay = isDailyWageEmployee ? 0 : Math.round(roundedHolidayHours * b.holidayWorkHourlyRateVal);
+      const fridayWorkPay = isDailyWageEmployee ? 0 : b.fridayWorkPay;
 
       const grossCalculatedSalary = b.hasContract
         ? (workedPay + overtimePay + fridayWorkPay + holidayWorkPay + b.totalAllowances - b.clothesChangingDeduction)
@@ -5050,16 +5137,30 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const childAllowance = td > 0 ? Math.round((b.contractChildAllowanceValue / td) * userWorkDaysCount) : 0;
       const marriageAllowance = td > 0 ? Math.round((b.contractMarriageAllowanceValue / td) * userWorkDaysCount) : 0;
       const computedSeniorityBase = Math.round((b.contractSeniorityBaseValue / 30) * userWorkDaysCount);
-      const monthlyYearsBenefit = Math.round((b.contractBaseMonthlySalary / 365) * userWorkDaysCount);
-      const monthlyEidi = Math.round(((b.contractBaseMonthlySalary * 2) / 365) * userWorkDaysCount);
+      const effectiveDailyInsuranceSalary = b.hasExplicitDailyInsFallback
+        ? (b.contractDailyBaseSalary || Math.round(monthlyBaseSalaryCalculated / (userWorkDaysCount || 30)))
+        : b.effectiveDailyInsuranceSalary;
+      const monthEsRefDate = `${calcYear}/${String(calcMonth).padStart(2, '0')}/01`;
+      const monthEsLookupContract = { ...(b.empContract || {}), monthDate: monthEsRefDate };
+      const { monthlyYearsBenefit, monthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+        eidiConfig: getEidiSalaryItemsForContract(monthEsLookupContract, emp, db, activePeriodId),
+        severanceConfig: getSeveranceSalaryItemsForContract(monthEsLookupContract, emp, db, activePeriodId),
+        amounts: {
+          baseMonthlySalary: b.contractBaseMonthlySalary,
+          dailyInsuranceMonthlySalary: effectiveDailyInsuranceSalary * 30,
+          housingAllowance: b.contractHousingAllowanceValue,
+          foodAllowance: b.contractFoodAllowanceValue,
+          childAllowance: b.contractChildAllowanceValue,
+          marriageAllowance: b.contractMarriageAllowanceValue,
+          seniorityBase: b.contractSeniorityBaseValue,
+          jobAllowance: b.calJobAllowance,
+        },
+        workedDays: userWorkDaysCount,
+      });
 
       const dailySeniorityRateVal = b.contractSeniorityBaseValue > 0
         ? Math.round(b.contractSeniorityBaseValue / 30)
         : (computedSeniorityBase > 0 && userWorkDaysCount > 0 ? Math.round(computedSeniorityBase / userWorkDaysCount) : 0);
-
-      const effectiveDailyInsuranceSalary = b.hasExplicitDailyInsFallback
-        ? (b.contractDailyBaseSalary || Math.round(monthlyBaseSalaryCalculated / (userWorkDaysCount || 30)))
-        : b.effectiveDailyInsuranceSalary;
 
       const hasActiveInsuranceDays = isInsuredEffective && userInsuranceDaysCount > 0;
       const totalDailyInsuranceBase = effectiveDailyInsuranceSalary + dailySeniorityRateVal;
@@ -9594,8 +9695,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
     const calMarriageAllowance = isMarried ? calMarriageRate : 0;
 
-    const calMonthlyYears = Math.round(dispBaseSalary / 12);
-    const calMonthlyEidi = Math.round((dispBaseSalary * 2) / 12);
+    const esBase30Solver = Math.round(parsedDailySalaryNum * 30);
+    const esDailyInsSolver = parseFloat(toEnglishDigits(conDailyInsuranceSalary).replace(/,/g, '')) || (activeRates ? activeRates.dailyInsuranceSalary : parsedDailySalaryNum);
+    const esLookupContractSolver = { contractStartDate: conStartDate, contractEndDate: conEndDate };
+    const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+      eidiConfig: getEidiSalaryItemsForContract(esLookupContractSolver, emp, db, activePeriodId),
+      severanceConfig: getSeveranceSalaryItemsForContract(esLookupContractSolver, emp, db, activePeriodId),
+      amounts: {
+        baseMonthlySalary: esBase30Solver,
+        dailyInsuranceMonthlySalary: esDailyInsSolver * 30,
+        housingAllowance: calHousingAllowance,
+        foodAllowance: calFoodAllowance,
+        childAllowance: calChildAllowance,
+        marriageAllowance: calMarriageAllowance,
+        seniorityBase: Math.max(0, parseFloat(toEnglishDigits(conSeniorityBase).replace(/,/g, '')) || 0),
+        jobAllowance: parseFloat(toEnglishDigits(conJobAllowance).replace(/,/g, '')) || 0,
+      },
+      workedDays: basisDays,
+    });
 
     const tStartDate = conStartDate || emp.contractStartDate || emp.entryDate || '';
     const seniorityStartDateRef = resolvePersonnelSeniorityStartDate(emp);
@@ -9826,6 +9943,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   // States for personnel evaluation, time corrections, and batch contracts
   const [selectedEvalEmpCode, setSelectedEvalEmpCode] = useState<string>('');
   const [selectedPayrollRowEmpCode, setSelectedPayrollRowEmpCode] = useState<string>('');
+  const [payrollTableSearchQuery, setPayrollTableSearchQuery] = useState<string>('');
   const [selectedCapabilityRowEmpCode, setSelectedCapabilityRowEmpCode] = useState<string>('');
   const [showBatchContractForm, setShowBatchContractForm] = useState<boolean>(false);
   const [batchStartDate, setBatchStartDate] = useState<string>('');
@@ -10073,6 +10191,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [leaveBuyoutItemCustomName, setLeaveBuyoutItemCustomName] = useState<string>('');
   const [editingLeaveBuyoutItemId, setEditingLeaveBuyoutItemId] = useState<string | null>(null);
 
+  // ====== STATE FOR EIDI SALARY ITEMS RULES ======
+  const [eidiItemStartDate, setEidiItemStartDate] = useState<string>(activePeriodStartDate);
+  const [eidiItemEndDate, setEidiItemEndDate] = useState<string>(activePeriodEndDate);
+  const [eidiItemKey, setEidiItemKey] = useState<string>('dailyBaseSalary');
+  const [eidiItemCustomName, setEidiItemCustomName] = useState<string>('');
+  const [editingEidiItemId, setEditingEidiItemId] = useState<string | null>(null);
+
+  // ====== STATE FOR SEVERANCE SALARY ITEMS RULES ======
+  const [severanceItemStartDate, setSeveranceItemStartDate] = useState<string>(activePeriodStartDate);
+  const [severanceItemEndDate, setSeveranceItemEndDate] = useState<string>(activePeriodEndDate);
+  const [severanceItemKey, setSeveranceItemKey] = useState<string>('dailyBaseSalary');
+  const [severanceItemCustomName, setSeveranceItemCustomName] = useState<string>('');
+  const [editingSeveranceItemId, setEditingSeveranceItemId] = useState<string | null>(null);
+
   // ====== STATE FOR TAXABLE SALARY ITEMS RULES ======
   const [taxableItemStartDate, setTaxableItemStartDate] = useState<string>(activePeriodStartDate);
   const [taxableItemEndDate, setTaxableItemEndDate] = useState<string>(activePeriodEndDate);
@@ -10085,6 +10217,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     setInsuredItemEndDate(activePeriodEndDate);
     setLeaveBuyoutItemStartDate(activePeriodStartDate);
     setLeaveBuyoutItemEndDate(activePeriodEndDate);
+    setEidiItemStartDate(activePeriodStartDate);
+    setEidiItemEndDate(activePeriodEndDate);
+    setSeveranceItemStartDate(activePeriodStartDate);
+    setSeveranceItemEndDate(activePeriodEndDate);
     setTaxableItemStartDate(activePeriodStartDate);
     setTaxableItemEndDate(activePeriodEndDate);
   }, [activePeriodId, activePeriodStartDate, activePeriodEndDate]);
@@ -10133,9 +10269,6 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
     const calMarriageAllowance = isMarried ? calMarriageRate : 0;
 
-    const calMonthlyYears = Math.round(baseVal / 12);
-    const calMonthlyEidi = Math.round((baseVal * 2) / 12);
-
     const tStartDate = startDateStr || emp.contractStartDate || emp.entryDate || '';
     const seniorityStartDateRef = resolvePersonnelSeniorityStartDate(emp);
     const tDiff = seniorityStartDateRef ? getJalaliDateDifference(seniorityStartDateRef, tStartDate) : null;
@@ -10159,6 +10292,23 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const calSeniorityBase = foundSeniorityRule ? (foundSeniorityRule.dailyRate * 30) : 0;
 
     const calJobAllowance = emp.jobAllowance || 0;
+
+    const payablesLookupContract = { contractStartDate: startDateStr };
+    const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+      eidiConfig: getEidiSalaryItemsForContract(payablesLookupContract, emp, db, activePeriodId),
+      severanceConfig: getSeveranceSalaryItemsForContract(payablesLookupContract, emp, db, activePeriodId),
+      amounts: {
+        baseMonthlySalary: baseVal,
+        dailyInsuranceMonthlySalary: (activeRates ? activeRates.dailyInsuranceSalary : Math.round(baseVal / 30)) * 30,
+        housingAllowance: calHousingAllowance,
+        foodAllowance: calFoodAllowance,
+        childAllowance: calChildAllowance,
+        marriageAllowance: calMarriageAllowance,
+        seniorityBase: calSeniorityBase,
+        jobAllowance: calJobAllowance,
+      },
+      workedDays: 30,
+    });
 
     // Social Security calculation based on contract period insured items list
     const { items: empInsuredItems } = getInsuredSalaryItemsForContract({ contractStartDate: startDateStr }, emp, db, activePeriodId);
@@ -10369,6 +10519,172 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         onUpdateDb({
           ...db,
           leaveBuyoutSalaryItems: remaining
+        });
+        feedback.success('آیتم مورد نظر با موفقیت حذف شد.');
+      }
+    );
+  };
+
+  const handleSaveEidiItem = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!eidiItemKey) return;
+
+    const rangeCheck = validateValidityRangeInActivePeriod(eidiItemStartDate, eidiItemEndDate, 'آیتم مشمول عیدی و پاداش');
+    if (rangeCheck.ok === false) {
+      feedback.info(rangeCheck.message);
+      return;
+    }
+
+    const sDate = rangeCheck.start;
+    const eDate = rangeCheck.end;
+
+    const matchedOption = INSURED_ITEM_OPTIONS.find(opt => opt.key === eidiItemKey);
+    const label = eidiItemCustomName.trim() || matchedOption?.defaultLabel || eidiItemKey;
+
+    let updatedList = [...(db.eidiSalaryItems || [])];
+    const newItem = {
+      id: editingEidiItemId || nextSimpleId(updatedList, getPrefixForCollection('eidiSalaryItems')),
+      startDate: sDate,
+      endDate: eDate,
+      periodId: activePeriodId,
+      itemKey: eidiItemKey,
+      itemName: label,
+    };
+
+    if (editingEidiItemId) {
+      updatedList = updatedList.map(item => item.id === editingEidiItemId ? newItem : item);
+    } else {
+      const exists = updatedList.some(item => {
+        if (item.periodId !== activePeriodId) return false;
+        if (item.id === editingEidiItemId) return false;
+        if (item.itemKey !== eidiItemKey) return false;
+        const iStart = item.startDate ? normalizeDateStr(item.startDate) : '';
+        const iEnd = item.endDate ? normalizeDateStr(item.endDate) : '';
+        return iStart === sDate && iEnd === eDate;
+      });
+      if (exists) {
+        feedback.success('این آیتم از پیش با همین بازه زمانی در لیست مشمول عیدی و پاداش ثبت شده است.');
+        return;
+      }
+      updatedList.push(newItem);
+    }
+
+    onUpdateDb({
+      ...db,
+      eidiSalaryItems: updatedList
+    });
+
+    setEditingEidiItemId(null);
+    setEidiItemKey('dailyBaseSalary');
+    setEidiItemCustomName('');
+    setIsConstantFormOpen(false);
+    feedback.success(editingEidiItemId ? 'آیتم مشمول عیدی و پاداش با موفقیت ویرایش شد.' : 'آیتم مشمول عیدی و پاداش جدید با موفقیت ثبت شد.');
+  };
+
+  const handleEditEidiItem = (item: any) => {
+    setEditingEidiItemId(item.id);
+    const sDate = item.startDate || `${activeFiscalYearStr}/01/01`;
+    const eDate = item.endDate || `${activeFiscalYearStr}/12/29`;
+    setEidiItemStartDate(sDate);
+    setEidiItemEndDate(eDate);
+    setEidiItemKey(item.itemKey);
+    setEidiItemCustomName(item.itemName);
+    setConstantsSubTab('eidi');
+    setIsConstantFormOpen(true);
+  };
+
+  const handleDeleteEidiItem = (id: string) => {
+    askConfirm(
+      'حذف آیتم مشمول عیدی و پاداش',
+      'آیا مطمئن هستید که می‌خواهید این آیتم را از لیست موارد مشمول محاسبه عیدی و پاداش خارج کنید؟',
+      () => {
+        const remaining = (db.eidiSalaryItems || []).filter(item => item.id !== id);
+        onUpdateDb({
+          ...db,
+          eidiSalaryItems: remaining
+        });
+        feedback.success('آیتم مورد نظر با موفقیت حذف شد.');
+      }
+    );
+  };
+
+  const handleSaveSeveranceItem = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!severanceItemKey) return;
+
+    const rangeCheck = validateValidityRangeInActivePeriod(severanceItemStartDate, severanceItemEndDate, 'آیتم مشمول سنوات');
+    if (rangeCheck.ok === false) {
+      feedback.info(rangeCheck.message);
+      return;
+    }
+
+    const sDate = rangeCheck.start;
+    const eDate = rangeCheck.end;
+
+    const matchedOption = INSURED_ITEM_OPTIONS.find(opt => opt.key === severanceItemKey);
+    const label = severanceItemCustomName.trim() || matchedOption?.defaultLabel || severanceItemKey;
+
+    let updatedList = [...(db.severanceSalaryItems || [])];
+    const newItem = {
+      id: editingSeveranceItemId || nextSimpleId(updatedList, getPrefixForCollection('severanceSalaryItems')),
+      startDate: sDate,
+      endDate: eDate,
+      periodId: activePeriodId,
+      itemKey: severanceItemKey,
+      itemName: label,
+    };
+
+    if (editingSeveranceItemId) {
+      updatedList = updatedList.map(item => item.id === editingSeveranceItemId ? newItem : item);
+    } else {
+      const exists = updatedList.some(item => {
+        if (item.periodId !== activePeriodId) return false;
+        if (item.id === editingSeveranceItemId) return false;
+        if (item.itemKey !== severanceItemKey) return false;
+        const iStart = item.startDate ? normalizeDateStr(item.startDate) : '';
+        const iEnd = item.endDate ? normalizeDateStr(item.endDate) : '';
+        return iStart === sDate && iEnd === eDate;
+      });
+      if (exists) {
+        feedback.success('این آیتم از پیش با همین بازه زمانی در لیست مشمول سنوات ثبت شده است.');
+        return;
+      }
+      updatedList.push(newItem);
+    }
+
+    onUpdateDb({
+      ...db,
+      severanceSalaryItems: updatedList
+    });
+
+    setEditingSeveranceItemId(null);
+    setSeveranceItemKey('dailyBaseSalary');
+    setSeveranceItemCustomName('');
+    setIsConstantFormOpen(false);
+    feedback.success(editingSeveranceItemId ? 'آیتم مشمول سنوات با موفقیت ویرایش شد.' : 'آیتم مشمول سنوات جدید با موفقیت ثبت شد.');
+  };
+
+  const handleEditSeveranceItem = (item: any) => {
+    setEditingSeveranceItemId(item.id);
+    const sDate = item.startDate || `${activeFiscalYearStr}/01/01`;
+    const eDate = item.endDate || `${activeFiscalYearStr}/12/29`;
+    setSeveranceItemStartDate(sDate);
+    setSeveranceItemEndDate(eDate);
+    setSeveranceItemKey(item.itemKey);
+    setSeveranceItemCustomName(item.itemName);
+    setConstantsSubTab('severance');
+    setIsConstantFormOpen(true);
+  };
+
+  const handleDeleteSeveranceItem = (id: string) => {
+    askConfirm(
+      'حذف آیتم مشمول سنوات',
+      'آیا مطمئن هستید که می‌خواهید این آیتم را از لیست موارد مشمول محاسبه سنوات ماهانه خارج کنید؟',
+      () => {
+        const remaining = (db.severanceSalaryItems || []).filter(item => item.id !== id);
+        onUpdateDb({
+          ...db,
+          severanceSalaryItems: remaining
         });
         feedback.success('آیتم مورد نظر با موفقیت حذف شد.');
       }
@@ -15136,6 +15452,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     'seniorityRateRules',
     'insuredSalaryItems',
     'leaveBuyoutSalaryItems',
+    'eidiSalaryItems',
+    'severanceSalaryItems',
     'taxableSalaryItems',
     'productionSections',
     'shiftAssignments',
@@ -19126,7 +19444,29 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <div className="relative min-w-[210px] sm:min-w-[240px]">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={payrollTableSearchQuery}
+                          onChange={(e) => setPayrollTableSearchQuery(e.target.value)}
+                          placeholder="جستجو نام، کد پرسنلی یا بیمه..."
+                          aria-label="جستجوی پرسنل در جدول حقوق و دستمزد"
+                          className="w-full h-8 pr-8 pl-7 rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-bold text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/40"
+                        />
+                        {payrollTableSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setPayrollTableSearchQuery('')}
+                            title="پاک کردن جستجو"
+                            aria-label="پاک کردن جستجو"
+                            className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => {
@@ -19234,20 +19574,32 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-300 text-slate-800 font-medium whitespace-nowrap text-[11px]">
-                        {(isMonthLocked && monthlyRegisteredPayrollItems.length > 0) ? (
-                            displayedLockedPayrollItems.length === 0 ? (
+                        {(isMonthLocked && monthlyRegisteredPayrollItems.length > 0) ? (() => {
+                            const qTable = payrollTableSearchQuery.trim();
+                            const visibleLockedItems = qTable
+                              ? displayedLockedPayrollItems.filter((item) => {
+                                  const emp = personnelByCodeMap.get(item.employeeCode);
+                                  const hay = `${emp?.firstName || ''} ${emp?.lastName || ''} ${item.employeeCode || ''} ${emp?.insuranceCode || ''}`;
+                                  return matchPersianString(hay, qTable);
+                                })
+                              : displayedLockedPayrollItems;
+                            return visibleLockedItems.length === 0 ? (
                               <tr>
                                 <td colSpan={41} className="text-center p-10 text-slate-400 font-extrabold text-xs">
-                                  هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.
+                                  {qTable
+                                    ? `هیچ پرسنلی مطابق جستجوی «${qTable}» یافت نشد.`
+                                    : 'هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.'}
                                 </td>
                               </tr>
-                            ) : displayedLockedPayrollItems.map((item, idx) => {
+                            ) : visibleLockedItems.map((item, idx) => {
                               const emp = personnelByCodeMap.get(item.employeeCode) || {
                                 firstName: 'پرسنل',
                                 lastName: item.employeeCode,
                                 employeeCode: item.employeeCode,
                                 insuranceCode: '-'
                               } as any;
+                              const isEmpDailyWage = Boolean(emp.isDailyWage);
+                              const isRowSelected = selectedPayrollRowEmpCode === item.employeeCode;
                               const customSortNum = payrollDisplaySortMode === 'insurance'
                                 ? normalizeSortOrderValue(emp.insuranceSortOrder)
                                 : payrollDisplaySortMode === 'saman'
@@ -19272,10 +19624,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               return (
                                 <tr 
                                   key={item.id || idx} 
-                                  onClick={() => setSelectedPayrollRowEmpCode(item.employeeCode)}
-                                  className={`transition-all cursor-pointer divide-x divide-slate-200 ${
-                                    selectedPayrollRowEmpCode === item.employeeCode
-                                      ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
+                                  onClick={() => setSelectedPayrollRowEmpCode(prev => prev === item.employeeCode ? '' : item.employeeCode)}
+                                  className={`transition-colors cursor-pointer divide-x divide-slate-200 ${
+                                    isRowSelected
+                                      ? 'bg-sky-100/80 outline outline-2 outline-sky-500 outline-offset-[-2px] z-20 relative font-bold'
                                       : 'hover:bg-slate-50 bg-emerald-50/10'
                                   }`}
                                 >
@@ -19301,7 +19653,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   <td className="px-2 py-3 text-center text-slate-600 font-mono border-l">{toPersianDigits(emp.insuranceCode || '-')}</td>
                                   <td
                                     className={`sticky right-0 z-10 px-2 py-3 font-bold text-slate-900 text-right border-l border-slate-200 w-[96px] min-w-[96px] max-w-[96px] truncate ${
-                                      selectedPayrollRowEmpCode === item.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                      isRowSelected ? 'bg-sky-100' : 'bg-white'
                                     }`}
                                     title={emp.firstName}
                                   >
@@ -19309,24 +19661,34 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   </td>
                                   <td
                                     className={`sticky right-[96px] z-10 px-2.5 py-3 font-bold text-slate-900 text-right border-l border-slate-300 min-w-[135px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.12)] ${
-                                      selectedPayrollRowEmpCode === item.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                      isRowSelected ? 'bg-sky-100' : 'bg-white'
                                     }`}
                                   >
-                                    {emp.lastName}
-                                    {item.isInsuranceOnly && (
+                                    <div>
+                                      {emp.lastName}
+                                      {item.isInsuranceOnly && (
+                                        <span
+                                          className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-900 border border-cyan-300 text-[9px] font-black"
+                                          title={`طلب بیمه ۳۰٪ بازیافتی از شخص: ${formatWithCommas(item.insuranceReceivableFromEmployee || item.totalInsurance30 || 0)} ریال`}
+                                        >
+                                          صرفاً بیمه
+                                        </span>
+                                      )}
+                                      {depInfo.isDeparted && (
+                                        <span
+                                          className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
+                                          title={depInfo.departureDate ? `ترک کار در تاریخ ${toPersianDigits(depInfo.departureDate)}` : 'ترک کار — محاسبه کارکرد تا سقف روزهای حضور با جبران کسری از اضافه‌کار/تعطیل‌کاری و مرخصی'}
+                                        >
+                                          ترک کار{depInfo.departureDate ? `: ${toPersianDigits(depInfo.departureDate)}` : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {isEmpDailyWage && (
                                       <span
-                                        className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-900 border border-cyan-300 text-[9px] font-black"
-                                        title={`طلب بیمه ۳۰٪ بازیافتی از شخص: ${formatWithCommas(item.insuranceReceivableFromEmployee || item.totalInsurance30 || 0)} ریال`}
+                                        className="mt-1 block w-fit px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-black leading-tight"
+                                        title="نوع محاسبات دستمزد: روزمزد کارگاهی (مبلغ اضافه‌کار، تعطیل‌کاری و جمعه‌کاری برابر صفر محاسبه می‌شود)"
                                       >
-                                        صرفاً بیمه
-                                      </span>
-                                    )}
-                                    {depInfo.isDeparted && (
-                                      <span
-                                        className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
-                                        title={depInfo.departureDate ? `ترک کار در تاریخ ${toPersianDigits(depInfo.departureDate)}` : 'ترک کار — محاسبه کارکرد تا سقف روزهای حضور با جبران کسری از اضافه‌کار/تعطیل‌کاری و مرخصی'}
-                                      >
-                                        ترک کار{depInfo.departureDate ? `: ${toPersianDigits(depInfo.departureDate)}` : ''}
+                                        روزمزد
                                       </span>
                                     )}
                                   </td>
@@ -19361,9 +19723,33 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                                   {/* Group 5: Job allowance, overtime & holiday additions (4 cols) */}
                                   <td className="px-2 py-3 text-center font-mono border-l bg-indigo-50/10">{formatWithCommas(item.jobAllowance || 0)}</td>
-                                  <td className="px-2 py-3 text-center font-mono border-l bg-indigo-50/10">{formatWithCommas(item.overtimePay || item.overtimeHoursAmount || 0)}</td>
-                                  <td className="px-2 py-3 text-center font-mono border-l bg-indigo-50/10">{formatWithCommas(item.fridayWorkPay || 0)}</td>
-                                  <td className="px-2 py-3 text-center font-mono border-l bg-indigo-50/10">{formatWithCommas(item.holidayWorkPay || 0)}</td>
+                                  <td
+                                    className={`px-2 py-3 text-center font-mono border-l bg-indigo-50/10 ${isEmpDailyWage && (item.overtimePay || item.overtimeHoursAmount || 0) === 0 ? 'text-slate-400' : ''}`}
+                                    title={isEmpDailyWage && (item.overtimePay || item.overtimeHoursAmount || 0) === 0 ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست)' : undefined}
+                                  >
+                                    {formatWithCommas(item.overtimePay || item.overtimeHoursAmount || 0)}
+                                    {isEmpDailyWage && (item.overtimePay || item.overtimeHoursAmount || 0) === 0 && (
+                                      <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    className={`px-2 py-3 text-center font-mono border-l bg-indigo-50/10 ${isEmpDailyWage && (item.fridayWorkPay || 0) === 0 ? 'text-slate-400' : ''}`}
+                                    title={isEmpDailyWage && (item.fridayWorkPay || 0) === 0 ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست)' : undefined}
+                                  >
+                                    {formatWithCommas(item.fridayWorkPay || 0)}
+                                    {isEmpDailyWage && (item.fridayWorkPay || 0) === 0 && (
+                                      <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    className={`px-2 py-3 text-center font-mono border-l bg-indigo-50/10 ${isEmpDailyWage && (item.holidayWorkPay || 0) === 0 ? 'text-slate-400' : ''}`}
+                                    title={isEmpDailyWage && (item.holidayWorkPay || 0) === 0 ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست)' : undefined}
+                                  >
+                                    {formatWithCommas(item.holidayWorkPay || 0)}
+                                    {isEmpDailyWage && (item.holidayWorkPay || 0) === 0 && (
+                                      <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                    )}
+                                  </td>
 
                                   {/* جمع حقوق و اضافات */}
                                   <td className="px-2 py-3 text-left font-mono font-bold border-l">{formatWithCommas(totalGross)}</td>
@@ -19479,17 +19865,29 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                 </tr>
                               );
                             })
-                        ) : displayedActivePayrollRows.length === 0 ? (
+                        })() : (() => {
+                            const qTable = payrollTableSearchQuery.trim();
+                            const visibleActiveRows = qTable
+                              ? displayedActivePayrollRows.filter((row) => {
+                                  const hay = `${row.employee?.firstName || ''} ${row.employee?.lastName || ''} ${row.employee?.employeeCode || ''} ${row.employee?.insuranceCode || ''}`;
+                                  return matchPersianString(hay, qTable);
+                                })
+                              : displayedActivePayrollRows;
+                            return visibleActiveRows.length === 0 ? (
                             <tr>
                               <td colSpan={41} className="text-center p-12 text-slate-400 font-extrabold text-sm">
-                                {isInsuranceOnlyFilterEffective && attendancePayrollCalculations.rows.length > 0
-                                  ? 'هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.'
-                                  : 'هیچ داده محاسبه حقوقی برای این دوره یافت نشد.'}
+                                {qTable
+                                  ? `هیچ پرسنلی مطابق جستجوی «${qTable}» یافت نشد.`
+                                  : isInsuranceOnlyFilterEffective && attendancePayrollCalculations.rows.length > 0
+                                    ? 'هیچ پرسنلی مطابق فیلتر فعلی (فقط بیمه‌شدگان) یافت نشد.'
+                                    : 'هیچ داده محاسبه حقوقی برای این دوره یافت نشد.'}
                               </td>
                             </tr>
-                        ) : (
-                          displayedActivePayrollRows.map((row, idx) => {
+                            ) : (
+                          visibleActiveRows.map((row, idx) => {
                             const liveEmp = personnelByCodeMap.get(row.employee?.employeeCode) || row.employee;
+                            const isEmpDailyWage = Boolean(liveEmp?.isDailyWage ?? row.employee?.isDailyWage);
+                            const isRowSelected = selectedPayrollRowEmpCode === row.employee.employeeCode;
                             const customSortNum = payrollDisplaySortMode === 'insurance'
                               ? normalizeSortOrderValue(liveEmp?.insuranceSortOrder)
                               : payrollDisplaySortMode === 'saman'
@@ -19498,10 +19896,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             return (
                             <tr 
                               key={row.employee.id} 
-                              onClick={() => setSelectedPayrollRowEmpCode(row.employee.employeeCode)}
-                              className={`transition-all cursor-pointer divide-x divide-slate-200 ${
-                                selectedPayrollRowEmpCode === row.employee.employeeCode
-                                  ? 'border border-white bg-transparent shadow-none outline outline-1 outline-white outline-offset-[-1px] z-20 relative font-bold'
+                              onClick={() => setSelectedPayrollRowEmpCode(prev => prev === row.employee.employeeCode ? '' : row.employee.employeeCode)}
+                              className={`transition-colors cursor-pointer divide-x divide-slate-200 ${
+                                isRowSelected
+                                  ? 'bg-sky-100/80 outline outline-2 outline-sky-500 outline-offset-[-2px] z-20 relative font-bold'
                                   : 'hover:bg-slate-50 bg-white'
                               }`}
                             >
@@ -19527,7 +19925,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               <td className="px-2 py-3 text-center text-slate-600 font-mono border-l">{toPersianDigits(row.employee.insuranceCode || '')}</td>
                               <td
                                 className={`sticky right-0 z-10 px-2 py-3 font-bold text-slate-900 text-right border-l border-slate-200 w-[96px] min-w-[96px] max-w-[96px] truncate ${
-                                  selectedPayrollRowEmpCode === row.employee.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                  isRowSelected ? 'bg-sky-100' : 'bg-white'
                                 }`}
                                 title={row.employee.firstName}
                               >
@@ -19535,22 +19933,32 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               </td>
                               <td
                                 className={`sticky right-[96px] z-10 px-2.5 py-3 font-bold text-slate-900 text-right border-l border-slate-300 min-w-[135px] shadow-[-4px_0_8px_-2px_rgba(15,23,42,0.12)] ${
-                                  selectedPayrollRowEmpCode === row.employee.employeeCode ? 'bg-slate-100' : 'bg-white'
+                                  isRowSelected ? 'bg-sky-100' : 'bg-white'
                                 }`}
                               >
-                                {row.employee.lastName}
-                                {(() => {
-                                  const depInfo = getPayrollDepartureBadgeInfo(row.employee, row.isDepartedNoLeavePad);
-                                  if (!depInfo.isDeparted) return null;
-                                  return (
-                                    <span
-                                      className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
-                                      title={depInfo.departureDate ? `ترک کار در تاریخ ${toPersianDigits(depInfo.departureDate)}` : 'ترک کار — محاسبه کارکرد تا سقف روزهای حضور با جبران کسری از اضافه‌کار/تعطیل‌کاری و مرخصی'}
-                                    >
-                                      ترک کار{depInfo.departureDate ? `: ${toPersianDigits(depInfo.departureDate)}` : ''}
-                                    </span>
-                                  );
-                                })()}
+                                <div>
+                                  {row.employee.lastName}
+                                  {(() => {
+                                    const depInfo = getPayrollDepartureBadgeInfo(row.employee, row.isDepartedNoLeavePad);
+                                    if (!depInfo.isDeparted) return null;
+                                    return (
+                                      <span
+                                        className="mr-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
+                                        title={depInfo.departureDate ? `ترک کار در تاریخ ${toPersianDigits(depInfo.departureDate)}` : 'ترک کار — محاسبه کارکرد تا سقف روزهای حضور با جبران کسری از اضافه‌کار/تعطیل‌کاری و مرخصی'}
+                                      >
+                                        ترک کار{depInfo.departureDate ? `: ${toPersianDigits(depInfo.departureDate)}` : ''}
+                                      </span>
+                                    );
+                                  })()}
+                                </div>
+                                {isEmpDailyWage && (
+                                  <span
+                                    className="mt-1 block w-fit px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-black leading-tight"
+                                    title="نوع محاسبات دستمزد: روزمزد کارگاهی (مبلغ اضافه‌کار، تعطیل‌کاری و جمعه‌کاری برابر صفر محاسبه می‌شود)"
+                                  >
+                                    روزمزد
+                                  </span>
+                                )}
                                 {(() => {
                                   const rowWorkDays = Number(row.userWorkDaysCount !== undefined ? row.userWorkDaysCount : row.daysWorkedCount) || 0;
                                   const rowInsDays = Number(row.userInsuranceDaysCount !== undefined ? row.userInsuranceDaysCount : row.daysWorkedCount) || 0;
@@ -19696,9 +20104,45 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                   </span>
                                 )}
                               </td>
-                              <td className="px-2 py-3 text-center text-slate-800 font-mono font-bold border-l bg-indigo-50/15" title={`${toPersianDigits(roundMinutesToHourHelper(row.finalOtMinutes))} ساعت × ${formatWithCommas(row.overtimeHourlyRateVal)} ریال = ${formatWithCommas(row.overtimePay)} ریال`}>{formatWithCommas(row.overtimePay)}</td>
-                              <td className="px-2 py-3 text-center text-slate-800 font-mono font-bold border-l bg-indigo-50/10" title={`${toPersianDigits(roundMinutesToHourHelper(row.finalFridayMinutes))} ساعت × ${formatWithCommas(row.fridayWorkHourlyRateVal)} ریال = ${formatWithCommas(row.fridayWorkPay)} ریال`}>{formatWithCommas(row.fridayWorkPay)}</td>
-                              <td className="px-2 py-3 text-center text-slate-800 font-mono font-bold border-l bg-indigo-50/15" title={`${toPersianDigits(roundMinutesToHourHelper(row.finalHolidayMinutes))} ساعت × ${formatWithCommas(row.holidayWorkHourlyRateVal)} ریال = ${formatWithCommas(row.totalHolidayWorkPay)} ریال`}>{formatWithCommas(row.totalHolidayWorkPay)}</td>
+                              <td
+                                className={`px-2 py-3 text-center font-mono font-bold border-l bg-indigo-50/15 ${isEmpDailyWage ? 'text-slate-400' : 'text-slate-800'}`}
+                                title={
+                                  isEmpDailyWage
+                                    ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست — مبلغ صفر)'
+                                    : `${toPersianDigits(roundMinutesToHourHelper(row.finalOtMinutes))} ساعت × ${formatWithCommas(row.overtimeHourlyRateVal)} ریال = ${formatWithCommas(row.overtimePay)} ریال`
+                                }
+                              >
+                                {formatWithCommas(row.overtimePay)}
+                                {isEmpDailyWage && (
+                                  <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                )}
+                              </td>
+                              <td
+                                className={`px-2 py-3 text-center font-mono font-bold border-l bg-indigo-50/10 ${isEmpDailyWage ? 'text-slate-400' : 'text-slate-800'}`}
+                                title={
+                                  isEmpDailyWage
+                                    ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست — مبلغ صفر)'
+                                    : `${toPersianDigits(roundMinutesToHourHelper(row.finalFridayMinutes))} ساعت × ${formatWithCommas(row.fridayWorkHourlyRateVal)} ریال = ${formatWithCommas(row.fridayWorkPay)} ریال`
+                                }
+                              >
+                                {formatWithCommas(row.fridayWorkPay)}
+                                {isEmpDailyWage && (
+                                  <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                )}
+                              </td>
+                              <td
+                                className={`px-2 py-3 text-center font-mono font-bold border-l bg-indigo-50/15 ${isEmpDailyWage ? 'text-slate-400' : 'text-slate-800'}`}
+                                title={
+                                  isEmpDailyWage
+                                    ? 'روزمزد کارگاهی (مشمول اضافه‌کار/تعطیل/جمعه نیست — مبلغ صفر)'
+                                    : `${toPersianDigits(roundMinutesToHourHelper(row.finalHolidayMinutes))} ساعت × ${formatWithCommas(row.holidayWorkHourlyRateVal)} ریال = ${formatWithCommas(row.totalHolidayWorkPay)} ریال`
+                                }
+                              >
+                                {formatWithCommas(row.totalHolidayWorkPay)}
+                                {isEmpDailyWage && (
+                                  <span className="block text-[8.5px] font-sans font-bold text-amber-700/80">عدم شمول</span>
+                                )}
+                              </td>
                               
                               {/* جمع حقوق و اضافات */}
                               <td className="px-2 py-3 text-left bg-emerald-50 text-emerald-950 font-mono font-black border-l text-[12px]">{formatWithCommas(row.totalGrossWithAdditions)}</td>
@@ -19826,7 +20270,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             </tr>
                             );
                           })
-                        )}
+                            );
+                          })()}
                       </tbody>
                       {/* TABLE FOOTER SHOWING SUM OF ALL COLUMNS FOR LOCKED MONTH */}
                       {lockedPayrollTotals && (
@@ -19978,6 +20423,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           return scoped.length > 0 ? scoped : (db.insuredSalaryItems || []);
         })();
         const scopedLeaveBuyoutItems = (db.leaveBuyoutSalaryItems || []).filter((item: any) => item.periodId === activePeriodId);
+        const scopedEidiItems = (db.eidiSalaryItems || []).filter((item: any) => item.periodId === activePeriodId);
+        const scopedSeveranceItems = (db.severanceSalaryItems || []).filter((item: any) => item.periodId === activePeriodId);
         const scopedTaxableItems = (() => {
           const scoped = (db.taxableSalaryItems || []).filter((item: any) => item.periodId === activePeriodId);
           return scoped.length > 0 ? scoped : (db.taxableSalaryItems || []);
@@ -19989,6 +20436,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           if (editingSeniorityId) handleCancelEditSeniority();
           setEditingInsuredItemId(null);
           setEditingLeaveBuyoutItemId(null);
+          setEditingEidiItemId(null);
+          setEditingSeveranceItemId(null);
           setEditingTaxableItemId(null);
         };
 
@@ -20010,6 +20459,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             setLeaveBuyoutItemStartDate(activePeriodStartDate);
             setLeaveBuyoutItemEndDate(activePeriodEndDate);
             setIsConstantFormOpen(true);
+          } else if (constantsSubTab === 'eidi') {
+            setEditingEidiItemId(null);
+            setEidiItemKey('dailyBaseSalary');
+            setEidiItemCustomName('');
+            setEidiItemStartDate(activePeriodStartDate);
+            setEidiItemEndDate(activePeriodEndDate);
+            setIsConstantFormOpen(true);
+          } else if (constantsSubTab === 'severance') {
+            setEditingSeveranceItemId(null);
+            setSeveranceItemKey('dailyBaseSalary');
+            setSeveranceItemCustomName('');
+            setSeveranceItemStartDate(activePeriodStartDate);
+            setSeveranceItemEndDate(activePeriodEndDate);
+            setIsConstantFormOpen(true);
           } else if (constantsSubTab === 'taxable') {
             setEditingTaxableItemId(null);
             setTaxableItemKey('dailyBaseSalary');
@@ -20030,6 +20493,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           baseRates: 'افزودن ثوابت جدید',
           insured: 'افزودن آیتم مشمول بیمه',
           leaveBuyout: 'افزودن آیتم بازخرید مرخصی',
+          eidi: 'افزودن آیتم مشمول عیدی',
+          severance: 'افزودن آیتم مشمول سنوات',
           taxable: 'افزودن آیتم مشمول مالیات',
           seniority: 'افزودن نرخ پایه سنوات'
         };
@@ -20088,6 +20553,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               { id: 'baseRates' as const, label: 'ثوابت پایه دستمزد', count: filteredRates.length, icon: <DollarSign className="h-3.5 w-3.5" /> },
               { id: 'insured' as const, label: 'آیتم‌های مشمول بیمه', count: scopedInsuredItems.length, icon: <ShieldCheck className="h-3.5 w-3.5" /> },
               { id: 'leaveBuyout' as const, label: 'آیتم‌های بازخرید مرخصی', count: scopedLeaveBuyoutItems.length, icon: <Clock className="h-3.5 w-3.5" /> },
+              { id: 'eidi' as const, label: 'آیتم‌های مشمول عیدی', count: scopedEidiItems.length, icon: <Gift className="h-3.5 w-3.5" /> },
+              { id: 'severance' as const, label: 'آیتم‌های مشمول سنوات', count: scopedSeveranceItems.length, icon: <Calendar className="h-3.5 w-3.5" /> },
               { id: 'taxable' as const, label: 'آیتم‌های مشمول مالیات', count: scopedTaxableItems.length, icon: <Receipt className="h-3.5 w-3.5" /> },
               { id: 'seniority' as const, label: 'نرخ حق پایه سنوات', count: filteredSeniorityRateRules.length, icon: <Award className="h-3.5 w-3.5" /> }
             ].map(tab => (
@@ -21287,6 +21754,294 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               </div>
             )
           )}
+
+          {/* SUB-TAB 3.5 & 3.6: EIDI & SEVERANCE SALARY ITEMS */}
+          {(constantsSubTab === 'eidi' || constantsSubTab === 'severance') && (() => {
+            const isEidiTab = constantsSubTab === 'eidi';
+            const scopedList = isEidiTab ? scopedEidiItems : scopedSeveranceItems;
+            const editingId = isEidiTab ? editingEidiItemId : editingSeveranceItemId;
+            const setEditingId = isEidiTab ? setEditingEidiItemId : setEditingSeveranceItemId;
+            const itemStartDate = isEidiTab ? eidiItemStartDate : severanceItemStartDate;
+            const setItemStartDate = isEidiTab ? setEidiItemStartDate : setSeveranceItemStartDate;
+            const itemEndDate = isEidiTab ? eidiItemEndDate : severanceItemEndDate;
+            const setItemEndDate = isEidiTab ? setEidiItemEndDate : setSeveranceItemEndDate;
+            const itemKey = isEidiTab ? eidiItemKey : severanceItemKey;
+            const setItemKey = isEidiTab ? setEidiItemKey : setSeveranceItemKey;
+            const setItemCustomName = isEidiTab ? setEidiItemCustomName : setSeveranceItemCustomName;
+            const handleSave = isEidiTab ? handleSaveEidiItem : handleSaveSeveranceItem;
+            const handleEdit = isEidiTab ? handleEditEidiItem : handleEditSeveranceItem;
+            const handleDelete = isEidiTab ? handleDeleteEidiItem : handleDeleteSeveranceItem;
+            const titleText = isEidiTab ? 'عیدی و پاداش' : 'سنوات';
+            const formulaHint = isEidiTab
+              ? 'فرمول: (جمع اقلام مشمول ۳۰ روزه × ۲ ÷ ۳۶۵) × روز کارکرد واقعی'
+              : 'فرمول: (جمع اقلام مشمول ۳۰ روزه ÷ ۳۶۵) × روز کارکرد واقعی';
+            const accentText = isEidiTab ? 'text-amber-600' : 'text-emerald-600';
+            const accentIconBg = isEidiTab ? 'bg-amber-50 text-amber-600 border-amber-100' : 'bg-emerald-50 text-emerald-600 border-emerald-100';
+            const accentBtn = isEidiTab ? 'bg-amber-600 hover:bg-amber-700' : 'bg-emerald-600 hover:bg-emerald-700';
+            const accentDarkText = isEidiTab ? 'text-amber-300' : 'text-emerald-300';
+            const accentDarkBadge = isEidiTab
+              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+              : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+            const accentDarkIconBg = isEidiTab
+              ? 'bg-amber-500/10 text-amber-400'
+              : 'bg-emerald-500/10 text-emerald-400';
+
+            const getAmountForAccrualItem = (key: string, itemYear: string, itemStart?: string) => {
+              const yr = itemYear || activeFiscalYearStr;
+              const periodRates = (db.salaryBaseRates || []).filter((r: any) => r.periodId === activePeriodId);
+              const activeRates = findSalaryBaseRateByDate(periodRates, itemStart, yr)
+                || findSalaryBaseRateByDate(db.salaryBaseRates || [], itemStart, yr)
+                || periodRates[0];
+              if (!activeRates) return 'تعریف نشده';
+              switch (key) {
+                case 'dailyBaseSalary':
+                  return `${toPersianDigits(formatWithCommas(activeRates.dailyBaseSalary * 30))} ریال (۳۰ روزه)`;
+                case 'dailyInsuranceSalary':
+                  return `${toPersianDigits(formatWithCommas(activeRates.dailyInsuranceSalary * 30))} ریال (۳۰ روزه)`;
+                case 'housingAllowance':
+                  return `${toPersianDigits(formatWithCommas(activeRates.housingAllowance))} ریال`;
+                case 'foodAllowance':
+                  return `${toPersianDigits(formatWithCommas(activeRates.foodAllowance))} ریال`;
+                case 'childAllowance':
+                  return `${toPersianDigits(formatWithCommas(activeRates.childAllowance))} ریال`;
+                case 'marriageAllowance':
+                  return `${toPersianDigits(formatWithCommas(activeRates.marriageAllowance))} ریال`;
+                case 'baseYearsRate':
+                  return 'پایه سنوات قرارداد (۳۰ روزه)';
+                case 'jobAllowance':
+                  return 'فوق‌العاده شغلی پرونده';
+                default:
+                  return 'ثبت شده';
+              }
+            };
+
+            return isConstantFormOpen ? (
+              <div className="max-w-3xl mx-auto bg-white p-6 rounded-3xl border border-slate-200/90 shadow-xl text-slate-800 space-y-5">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-4 gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className={`p-2 rounded-xl border ${accentIconBg}`}>
+                      {isEidiTab ? <Gift className="h-4 w-4" /> : <Calendar className="h-4 w-4" />}
+                    </span>
+                    <div>
+                      <h4 className="text-sm font-black text-slate-800">
+                        {editingId ? `اصلاح آیتم مشمول ${titleText}` : `تعریف آیتم مشمول محاسبه ${titleText} ماهانه`}
+                      </h4>
+                      <p className="text-[11px] text-slate-500 font-medium mt-0.5">{formulaHint}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingId(null);
+                      setItemKey('dailyBaseSalary');
+                      setItemCustomName('');
+                      setIsConstantFormOpen(false);
+                    }}
+                    className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs rounded-xl font-bold transition-all cursor-pointer border border-slate-200 flex items-center gap-1.5"
+                  >
+                    <ArrowRight className="h-3.5 w-3.5" />
+                    انصراف و بازگشت
+                  </button>
+                </div>
+
+                <form onSubmit={handleSave} className="space-y-4 font-sans text-right">
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="text-[10.5px] font-black text-slate-700">بازه زمانی تاریخ اعتبار آیتم <span className="text-rose-500">*</span></label>
+                      <div className="flex items-center gap-1">
+                        {(() => {
+                          const yr = activePeriodStartDate.slice(0, 4);
+                          const firstHalf = clampRangeToActivePeriod(`${yr}/01/01`, `${yr}/06/31`);
+                          const secondHalf = clampRangeToActivePeriod(`${yr}/07/01`, activePeriodEndDate);
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setItemStartDate(activePeriodStartDate);
+                                  setItemEndDate(activePeriodEndDate);
+                                }}
+                                className="px-2 py-0.5 text-[9.5px] font-bold rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer"
+                              >
+                                کل دوره
+                              </button>
+                              {firstHalf && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setItemStartDate(firstHalf.start);
+                                    setItemEndDate(firstHalf.end);
+                                  }}
+                                  className="px-2 py-0.5 text-[9.5px] font-bold rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
+                                >
+                                  ۶ ماه اول
+                                </button>
+                              )}
+                              {secondHalf && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setItemStartDate(secondHalf.start);
+                                    setItemEndDate(secondHalf.end);
+                                  }}
+                                  className="px-2 py-0.5 text-[9.5px] font-bold rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
+                                >
+                                  ۶ ماه دوم
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                    <div className="text-[10px] font-bold text-slate-500 flex items-center justify-between bg-white/80 px-2.5 py-1.5 rounded-lg border border-slate-200/70">
+                      <span>محدوده مجاز دوره کاری:</span>
+                      <span className={`font-mono ${accentText}`}>{toPersianDigits(activePeriodStartDate)} تا {toPersianDigits(activePeriodEndDate)}</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <ShamsiDatePicker
+                        label="از تاریخ (شروع اعتبار)"
+                        value={itemStartDate}
+                        onChange={(val) => setItemStartDate(val)}
+                        placeholder="انتخاب تاریخ شروع"
+                        labelClassName="block text-[10px] font-bold text-slate-600 mb-1"
+                        buttonClassName="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white font-mono font-bold text-slate-800 hover:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 flex items-center justify-between gap-1 cursor-pointer"
+                        popoverAlign="right"
+                        defaultYear={Number(activePeriodStartDate.slice(0, 4)) || 1405}
+                        minDate={activePeriodStartDate}
+                        maxDate={activePeriodEndDate}
+                      />
+                      <ShamsiDatePicker
+                        label="تا تاریخ (پایان اعتبار)"
+                        value={itemEndDate}
+                        onChange={(val) => setItemEndDate(val)}
+                        placeholder="انتخاب تاریخ پایان"
+                        labelClassName="block text-[10px] font-bold text-slate-600 mb-1"
+                        buttonClassName="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white font-mono font-bold text-slate-800 hover:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 flex items-center justify-between gap-1 cursor-pointer"
+                        popoverAlign="left"
+                        defaultYear={Number(activePeriodEndDate.slice(0, 4)) || 1405}
+                        minDate={activePeriodStartDate}
+                        maxDate={activePeriodEndDate}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">نام یا فیلد مرجع دستمزد</label>
+                    <SearchableSelect
+                      variant="light"
+                      value={itemKey}
+                      onChange={setItemKey}
+                      placeholder="انتخاب آیتم دستمزد..."
+                      searchPlaceholder="جستجوی آیتم دستمزد..."
+                      options={INSURED_ITEM_OPTIONS.map((opt) => ({
+                        value: opt.key,
+                        label: opt.defaultLabel,
+                      }))}
+                    />
+                    <p className="text-[10.5px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2 font-bold">
+                      توجه: اگر قصد دارید «پایه سنوات» یا سایر مزایا همراه با «حقوق پایه روزانه» در محاسبه لحاظ شوند، حتماً فیلد «حقوق پایه روزانه» را نیز به این لیست اضافه کنید.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(null);
+                        setItemKey('dailyBaseSalary');
+                        setItemCustomName('');
+                        setIsConstantFormOpen(false);
+                      }}
+                      className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs rounded-xl font-bold transition-all cursor-pointer border border-slate-200"
+                    >
+                      انصراف و بازگشت
+                    </button>
+                    <button
+                      type="submit"
+                      className={`px-7 py-2.5 text-white text-xs rounded-xl font-bold transition-all cursor-pointer shadow-md ${
+                        editingId ? 'bg-amber-500 hover:bg-amber-600' : accentBtn
+                      }`}
+                    >
+                      {editingId ? 'ذخیره تغییرات' : 'افزودن به لیست'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            ) : (
+              <div className="bg-slate-900/95 border border-slate-800 rounded-3xl p-5 space-y-4 shadow-xl">
+                <div className="flex items-center justify-between flex-wrap gap-2 border-b border-slate-800 pb-3">
+                  <div className="flex items-center gap-2">
+                    <span className={`p-1.5 rounded-lg ${accentDarkIconBg}`}>
+                      {isEidiTab ? <Gift className="h-4 w-4" /> : <Calendar className="h-4 w-4" />}
+                    </span>
+                    <h4 className="text-xs font-black text-white">آیتم‌های مشمول {titleText} ثبت‌شده ({toPersianDigits(scopedList.length)})</h4>
+                  </div>
+                  <span className="text-[10px] text-slate-400 font-bold">{formulaHint}</span>
+                </div>
+
+                {scopedList.length === 0 ? (
+                  <div className="bg-slate-950/60 p-8 rounded-2xl border border-dashed border-slate-800 text-center text-xs text-slate-400 font-bold leading-relaxed space-y-1.5">
+                    <div>پیکربندی اختصاصی وجود ندارد. پیش‌فرض قانونی اعمال می‌شود (فقط حقوق پایه ماهانه ۳۰ روزه).</div>
+                    <div className="text-[11px] text-slate-500">
+                      برای افزودن پایه سنوات یا سایر مزایا به محاسبه {titleText}، روی دکمه «افزودن آیتم مشمول {isEidiTab ? 'عیدی' : 'سنوات'}» کلیک کنید و تمام آیتم‌های موردنظر (شامل حقوق پایه روزانه و پایه سنوات) را ثبت نمایید.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 font-bold">
+                          <th className="py-2.5 px-3">عنوان آیتم دستمزد</th>
+                          <th className="py-2.5 px-3">بازه تاریخ اعتبار</th>
+                          <th className="py-2.5 px-3">مبلغ مرجع</th>
+                          <th className="py-2.5 px-3 text-center">عملیات</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {scopedList.map((item: any) => {
+                          const itemStart = item.startDate || (item.periodId ? `${item.periodId.substring(0, 4)}/01/01` : '1403/01/01');
+                          const itemEnd = item.endDate || (item.periodId ? `${item.periodId.substring(0, 4)}/12/29` : '1403/12/29');
+                          const itemYear = getJalaliYear(itemStart) || (item.periodId ? item.periodId.substring(0, 4) : '1403');
+                          return (
+                            <tr key={item.id} className="hover:bg-slate-800/40 transition-colors">
+                              <td className="py-3 px-3 font-bold text-white">{item.itemName}</td>
+                              <td className="py-3 px-3">
+                                <span className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-[10.5px] font-bold font-mono border ${accentDarkBadge}`}>
+                                  {toPersianDigits(itemStart)} تا {toPersianDigits(itemEnd)}
+                                </span>
+                              </td>
+                              <td className={`py-3 px-3 font-mono font-bold ${accentDarkText}`}>
+                                {getAmountForAccrualItem(item.itemKey, itemYear, itemStart)}
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                <div className="flex justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEdit(item)}
+                                    className="text-amber-400 hover:text-amber-300 text-[10.5px] px-2.5 py-1 bg-amber-500/10 hover:bg-amber-500/20 rounded-lg border border-amber-500/30 font-bold cursor-pointer transition-colors"
+                                  >
+                                    اصلاح
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDelete(item.id)}
+                                    className="text-rose-400 hover:text-rose-300 p-1.5 bg-rose-500/10 hover:bg-rose-500/20 rounded-lg border border-rose-500/30 cursor-pointer transition-colors"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* SUB-TAB 4: TAXABLE SALARY ITEMS */}
           {constantsSubTab === 'taxable' && (
@@ -23490,8 +24245,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           const isMarried = selectedEmployee ? (selectedEmployee.maritalStatus === 'متاهل' || selectedEmployee.isMarried) : false;
                           const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
                           const calMarriageAllowance = isMarried ? calMarriageRate : 0;
-                          const calMonthlyYears = Math.round(normalBaseMonthlySalary / 12);
-                          const calMonthlyEidi = Math.round((normalBaseMonthlySalary * 2) / 12);
+                          const dwBase30 = Math.round(standardDailyBase * 30);
+                          const dwDailyIns = parseFloat(toEnglishDigits(conDailyInsuranceSalary).replace(/,/g, '')) || (activeRates ? activeRates.dailyInsuranceSalary : standardDailyBase);
+                          const dwEsLookup = { contractStartDate: conStartDate, contractEndDate: conEndDate };
+                          const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+                            eidiConfig: getEidiSalaryItemsForContract(dwEsLookup, selectedEmployee, db, activePeriodId),
+                            severanceConfig: getSeveranceSalaryItemsForContract(dwEsLookup, selectedEmployee, db, activePeriodId),
+                            amounts: {
+                              baseMonthlySalary: dwBase30,
+                              dailyInsuranceMonthlySalary: dwDailyIns * 30,
+                              housingAllowance: calHousingAllowance,
+                              foodAllowance: calFoodAllowance,
+                              childAllowance: calChildAllowance,
+                              marriageAllowance: calMarriageAllowance,
+                              seniorityBase: Math.max(0, parseFloat(toEnglishDigits(conSeniorityBase).replace(/,/g, '')) || 0),
+                              jobAllowance: parseFloat(toEnglishDigits(conJobAllowance).replace(/,/g, '')) || 0,
+                            },
+                            workedDays: 30,
+                          });
 
                           const getJalaliDateDifferenceHelperLocal = (d1: string, d2: string) => {
                             if (!d1 || !d2) return null;
@@ -24012,8 +24783,24 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   const calMarriageRate = activeRates ? activeRates.marriageAllowance : 5000000;
                   const calMarriageAllowance = isMarried ? calMarriageRate : 0;
 
-                  const calMonthlyYears = Math.round(dispBaseSalary / 12);
-                  const calMonthlyEidi = Math.round((dispBaseSalary * 2) / 12);
+                  const cardBase30 = Math.round(parsedDailySalaryNum * 30);
+                  const cardDailyIns = parseFloat(toEnglishDigits(conDailyInsuranceSalary).replace(/,/g, '')) || (activeRates ? activeRates.dailyInsuranceSalary : parsedDailySalaryNum);
+                  const cardEsLookup = { contractStartDate: conStartDate, contractEndDate: conEndDate };
+                  const { monthlyYearsBenefit: calMonthlyYears, monthlyEidi: calMonthlyEidi } = computeEidiAndSeveranceMonthlyAmounts({
+                    eidiConfig: getEidiSalaryItemsForContract(cardEsLookup, selectedEmployee, db, activePeriodId),
+                    severanceConfig: getSeveranceSalaryItemsForContract(cardEsLookup, selectedEmployee, db, activePeriodId),
+                    amounts: {
+                      baseMonthlySalary: cardBase30,
+                      dailyInsuranceMonthlySalary: cardDailyIns * 30,
+                      housingAllowance: calHousingAllowance,
+                      foodAllowance: calFoodAllowance,
+                      childAllowance: calChildAllowance,
+                      marriageAllowance: calMarriageAllowance,
+                      seniorityBase: Math.max(0, parseFloat(toEnglishDigits(conSeniorityBase).replace(/,/g, '')) || 0),
+                      jobAllowance: parseFloat(toEnglishDigits(conJobAllowance).replace(/,/g, '')) || 0,
+                    },
+                    workedDays: viewBasisDays,
+                  });
 
                   // Dynamically calculate the seniority base from seniorityRateRules strictly using seniorityBaseStartDate
                   const tStartDate = conStartDate || selectedEmployee.contractStartDate || selectedEmployee.entryDate || '';
@@ -25254,11 +26041,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
         const calMonthlyYears = contractModalContractData?.calculatedMonthlyYears !== undefined
           ? contractModalContractData.calculatedMonthlyYears
-          : Math.round(calBaseSalary / 12);
+          : Math.round((calBaseSalary / 365) * 30);
 
         const calMonthlyEidi = contractModalContractData?.calculatedMonthlyEidi !== undefined
           ? contractModalContractData.calculatedMonthlyEidi
-          : Math.round((calBaseSalary * 2) / 12);
+          : Math.round(((calBaseSalary * 2) / 365) * 30);
 
         // Dynamic seniority calculation strictly based on seniorityBaseStartDate
         const seniorityStartStr = resolvePersonnelSeniorityStartDate(contractModalEmployee);

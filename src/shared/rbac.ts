@@ -826,6 +826,8 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   seniorityRateRules: ['payroll'],
   insuredSalaryItems: ['payroll'],
   leaveBuyoutSalaryItems: ['payroll'],
+  eidiSalaryItems: ['payroll'],
+  severanceSalaryItems: ['payroll'],
   attendanceRecords: ['payroll'],
   monthlyWorkdaySettings: ['payroll'],
   payrollSettings: ['payroll'],

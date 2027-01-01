@@ -961,6 +961,22 @@ export interface AppDatabase {
     itemKey: string;
     itemName: string;
   }[];
+  eidiSalaryItems?: {
+    id: string;
+    periodId?: string;
+    startDate?: string;
+    endDate?: string;
+    itemKey: string;
+    itemName: string;
+  }[];
+  severanceSalaryItems?: {
+    id: string;
+    periodId?: string;
+    startDate?: string;
+    endDate?: string;
+    itemKey: string;
+    itemName: string;
+  }[];
   attendanceRecords?: AttendanceRecord[];
   monthlyWorkdaySettings?: MonthlyWorkdaySetting[];
   payrollSettings?: any[];

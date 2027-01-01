@@ -54,7 +54,7 @@ export type PayrollSubTab =
 
 export type PayrollCalcSubSection = 'attendance_perf' | 'payroll_calc';
 export type PayrollEmployeesSubTab = 'roster' | 'departments' | 'personnel_categories';
-export type PayrollConstantsSubTab = 'baseRates' | 'insured' | 'leaveBuyout' | 'taxable' | 'seniority';
+export type PayrollConstantsSubTab = 'baseRates' | 'insured' | 'leaveBuyout' | 'eidi' | 'severance' | 'taxable' | 'seniority';
 
 export type PayrollNavGroup = 'monthly' | 'hr' | 'reports' | 'settings';
 
@@ -278,6 +278,20 @@ const QUICK_JUMP_ITEMS: ReadonlyArray<QuickJumpItem> = [
     groupLabel: 'تنظیمات و قوانین پایه',
     keywords: 'بازخرید مرخصی مانده',
     target: { activeTab: 'payrollConstants', constantsSubTab: 'leaveBuyout' },
+  },
+  {
+    id: 'qj-eidi',
+    label: 'اقلام مشمول عیدی و پاداش',
+    groupLabel: 'تنظیمات و قوانین پایه',
+    keywords: 'مشمول عیدی پاداش ماهانه پایان سال پایه سنوات',
+    target: { activeTab: 'payrollConstants', constantsSubTab: 'eidi' },
+  },
+  {
+    id: 'qj-severance',
+    label: 'اقلام مشمول سنوات',
+    groupLabel: 'تنظیمات و قوانین پایه',
+    keywords: 'مشمول سنوات پایان کار ماهانه پایه سنوات',
+    target: { activeTab: 'payrollConstants', constantsSubTab: 'severance' },
   },
   {
     id: 'qj-taxable',
